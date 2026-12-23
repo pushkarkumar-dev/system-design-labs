@@ -1,119 +1,95 @@
-// Benchmarks for the stream-processor lab.
+// Benchmarks for the versions of the stream processor. Run them from the root
+// of the repo:
 //
-// Run with:
+//	node tools/bench-run.mjs stream-processor --machine <name>
 //
-//	go test -bench=. -benchmem -benchtime=3s ./...
-//
-// Typical estimated results on an M2 MacBook Pro:
-//
-//	BenchmarkTumblingWindowProcess-10    8,500,000 ops/sec   ~118 ns/op
-//	BenchmarkSlidingWindowProcess-10     2,800,000 ops/sec   ~357 ns/op
-//	BenchmarkWindowFlush1000Keys-10        450,000 ops/sec  ~2222 ns/op
-//	BenchmarkTxnCoordinator2PC-10          180,000 ops/sec  ~5556 ns/op
+// The numbers belong to one machine and its disk, so there are none here.
 package bench_test
 
 import (
 	"fmt"
-	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/pushkar1005/system-design-labs/labs/stream-processor/pkg/stream"
 )
 
-// BenchmarkTumblingWindowProcess measures per-event throughput for tumbling window accumulation.
-// Target: >=5,000,000 events/sec (map write, no sorting).
-func BenchmarkTumblingWindowProcess(b *testing.B) {
-	tw := stream.NewTumblingWindow(time.Minute)
-	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+var begin = time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 
-	b.ResetTimer()
-	b.ReportAllocs()
+// event number i: one every millisecond, and the keys take turns.
+func event(i, keys int) stream.Event {
+	return stream.Event{
+		Time:  begin.Add(time.Duration(i) * time.Millisecond),
+		Key:   names[i%keys],
+		Value: 1,
+	}
+}
 
-	for i := 0; i < b.N; i++ {
-		tw.Process(stream.Event{
-			Key:       fmt.Sprintf("key-%d", i%100),
-			Value:     float64(i),
-			Timestamp: base, // same window — avoids boundary flushes
+var names = func() (all []string) {
+	for i := range 1000 {
+		all = append(all, fmt.Sprintf("shop-%d", i))
+	}
+	return all
+}()
+
+func BenchmarkAdd(b *testing.B) {
+	for _, keys := range []int{1, 1000} {
+		name := func(version string) string { return fmt.Sprintf("%s/keys-%d", version, keys) }
+
+		b.Run(name("v0"), func(b *testing.B) {
+			w := stream.NewArrivalWindows(time.Minute)
+			for i := range b.N {
+				e := event(i, keys)
+				w.Add(e, e.Time)
+			}
 		})
-	}
-}
-
-// BenchmarkSlidingWindowProcess measures per-event throughput for sliding window accumulation.
-// Sorted buffer insertion is O(log n), making this slower than tumbling.
-func BenchmarkSlidingWindowProcess(b *testing.B) {
-	cfg := stream.ProcessorConfig{
-		WindowSize:      5 * time.Minute,
-		WindowStep:      1 * time.Minute,
-		AllowedLateness: 5 * time.Second,
-	}
-	sp := stream.NewStreamProcessor(cfg)
-	sp.Start()
-	defer sp.Stop()
-
-	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for i := 0; i < b.N; i++ {
-		sp.Source <- stream.Event{
-			Key:       fmt.Sprintf("key-%d", i%100),
-			Value:     float64(i),
-			Timestamp: base.Add(time.Duration(i%300) * time.Second),
-		}
-	}
-}
-
-// BenchmarkWindowFlush1000Keys measures flush throughput when the window has 1000 distinct keys.
-// This exercises map iteration + WindowResult allocation + channel write.
-func BenchmarkWindowFlush1000Keys(b *testing.B) {
-	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for i := 0; i < b.N; i++ {
-		b.StopTimer()
-		tw := stream.NewTumblingWindow(time.Minute)
-		for k := 0; k < 1000; k++ {
-			tw.Process(stream.Event{
-				Key:       fmt.Sprintf("sensor-%04d", k),
-				Value:     float64(k),
-				Timestamp: base,
+		b.Run(name("v1"), func(b *testing.B) {
+			w := stream.NewEventWindows(time.Minute)
+			for i := range b.N {
+				w.Add(event(i, keys))
+			}
+		})
+		// With a step of 10 seconds every event counts in 6 windows.
+		for _, step := range []time.Duration{time.Minute, 10 * time.Second} {
+			b.Run(name("v2-step-"+step.String()), func(b *testing.B) {
+				w := stream.NewWindows(stream.Settings{Size: time.Minute, Step: step, Lag: 5 * time.Second})
+				for i := range b.N {
+					w.Add(event(i, keys))
+				}
 			})
 		}
-		b.StartTimer()
-		_ = tw.Flush()
 	}
 }
 
-// BenchmarkTxnCoordinator2PC measures 2PC commit throughput with in-memory checkpoint store.
-// The bottleneck is the atomic rename for the checkpoint file.
-func BenchmarkTxnCoordinator2PC(b *testing.B) {
-	dir, err := os.MkdirTemp("", "stream-bench-2pc-*")
-	if err != nil {
-		b.Fatal(err)
+// endless is a log that always has more events.
+type endless struct{}
+
+func (endless) Read(from int64, max int) (events []stream.Event, err error) {
+	for i := range max {
+		events = append(events, event(int(from)+i, 1000))
 	}
-	defer os.RemoveAll(dir)
+	return events, nil
+}
 
-	cpPath := dir + "/checkpoint.json"
-	coord := stream.NewTxnCoordinator(cpPath)
+type nowhere struct{}
 
-	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	events := []stream.Event{
-		{Key: "k", Value: 1, Timestamp: base},
-		{Key: "k", Value: 2, Timestamp: base.Add(time.Second)},
-	}
+func (nowhere) Write(stream.Output) error { return nil }
 
-	noop := func([]stream.WindowResult) error { return nil }
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for i := 0; i < b.N; i++ {
-		if err := coord.ProcessBatch(events, noop); err != nil {
-			b.Fatal(err)
-		}
+// One step of v3 is one checkpoint: two flushes. A bigger batch shares them.
+func BenchmarkStepV3(b *testing.B) {
+	for _, batch := range []int{1, 100, 10_000} {
+		b.Run(fmt.Sprintf("batch-%d", batch), func(b *testing.B) {
+			store := stream.NewFileStore(filepath.Join(b.TempDir(), "checkpoint.json"))
+			settings := stream.Settings{Size: time.Minute, Step: time.Minute, Lag: 5 * time.Second}
+			p := stream.NewProcessor(settings, endless{}, store, nowhere{}, batch)
+			b.ResetTimer()
+			for range b.N {
+				if _, err := p.Step(); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(batch)*float64(b.N)/b.Elapsed().Seconds(), "events/s")
+		})
 	}
 }

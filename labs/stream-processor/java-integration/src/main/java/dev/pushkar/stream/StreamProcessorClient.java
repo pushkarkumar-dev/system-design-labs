@@ -1,76 +1,67 @@
 package dev.pushkar.stream;
 
+import com.fasterxml.jackson.annotation.JsonFormat;
 import org.springframework.http.MediaType;
 import org.springframework.web.client.RestClient;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
-/**
- * HTTP client for the Go stream-processor service.
- *
- * <p>The Go processor exposes a minimal REST API for submitting events and
- * querying window results. This client wraps it with a typed Java interface,
- * mirroring the conceptual contract of a Kafka Streams input/output topic.
- *
- * <p>Kept intentionally under 60 lines to stay focused on the integration seam.
- */
+/** Sends events to the Go server, and gets the sums of the windows that have ended. */
 public class StreamProcessorClient {
 
     private final RestClient http;
 
     public StreamProcessorClient(String baseUrl) {
-        this.http = RestClient.builder()
-                .baseUrl(baseUrl)
-                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
-                .build();
+        this.http = RestClient.create(baseUrl);
     }
 
     /**
-     * Submit a single event to the processor.
+     * Makes a stream, or starts it again with nothing in it.
      *
-     * <p>Analogous to: {@code producer.send(new ProducerRecord<>("sensor-events", key, value))}
-     * in Kafka Streams — the event enters the input topic and flows through the stream topology.
+     * @param size length of a window
+     * @param step from one window to the next. As long as the window: no overlap
+     * @param lag  how long to wait for slow events
      */
-    public void sendEvent(String key, double value, Instant timestamp) {
-        http.post()
-                .uri("/events")
+    public void start(String stream, Duration size, Duration step, Duration lag) {
+        http.put()
+                .uri("/streams/{stream}", stream)
                 .contentType(MediaType.APPLICATION_JSON)
-                .body(Map.of(
-                        "key", key,
-                        "value", value,
-                        "timestamp", timestamp.toString()
-                ))
+                .body(Map.of("sizeSeconds", size.toSeconds(), "stepSeconds", step.toSeconds(),
+                        "lagSeconds", lag.toSeconds()))
                 .retrieve()
                 .toBodilessEntity();
     }
 
-    /**
-     * Query aggregated window results from the processor.
-     *
-     * <p>Analogous to reading from a Kafka Streams {@code KTable} output topic,
-     * or querying an interactive query store via {@code streams.store(...)}.
-     */
-    public List<WindowResultDto> queryResults(String key) {
-        return http.get()
-                .uri("/results/{key}", key)
+    public Answer add(String stream, Event... events) {
+        return http.post()
+                .uri("/streams/{stream}/events", stream)
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("events", events))
                 .retrieve()
-                .body(WindowResultListDto.class)
-                .results();
+                .body(Answer.class);
     }
 
-    /** DTO mirroring the Go WindowResult struct. */
-    public record WindowResultDto(
-            String windowStart,
-            String windowEnd,
-            String key,
-            int count,
-            double sum,
-            double min,
-            double max,
-            double avg
-    ) {}
+    /** All windows that have ended so far. */
+    public List<Result> results(String stream) {
+        return http.get()
+                .uri("/streams/{stream}/results", stream)
+                .retrieve()
+                .body(Results.class).results();
+    }
 
-    private record WindowResultListDto(List<WindowResultDto> results) {}
+    /** @param time when it happened, not when it is sent */
+    public record Event(@JsonFormat(shape = JsonFormat.Shape.STRING) Instant time, String key, long value) {}
+
+    public record Result(Instant start, Instant end, String key, int count, long sum) {}
+
+    /**
+     * @param ended windows that are complete now
+     * @param late  events whose windows were closed already. They are not counted
+     */
+    public record Answer(List<Result> ended, List<Event> late, Instant watermark) {}
+
+    record Results(List<Result> results) {}
 }

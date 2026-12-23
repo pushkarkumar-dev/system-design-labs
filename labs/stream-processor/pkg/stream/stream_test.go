@@ -1,551 +1,263 @@
-package stream_test
+package stream
 
 import (
 	"fmt"
-	"os"
-	"sync"
+	"math/rand/v2"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
-
-	"github.com/pushkar1005/system-design-labs/labs/stream-processor/pkg/stream"
 )
 
-// ---------------------------------------------------------------------------
-// v0 — TumblingWindow tests
-// ---------------------------------------------------------------------------
-
-// Test: events in the same window are grouped together.
-func TestTumblingWindow_SameWindowGrouped(t *testing.T) {
-	tw := stream.NewTumblingWindow(time.Minute)
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-
-	tw.Process(stream.Event{Key: "sensor", Value: 10, Timestamp: base})
-	tw.Process(stream.Event{Key: "sensor", Value: 20, Timestamp: base.Add(30 * time.Second)})
-
-	results := tw.Flush()
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(results))
-	}
-	r := results[0]
-	if r.Count != 2 {
-		t.Errorf("expected count=2, got %d", r.Count)
-	}
-	if r.Sum != 30 {
-		t.Errorf("expected sum=30, got %f", r.Sum)
-	}
-}
-
-// Test: event crossing window boundary triggers a new window.
-func TestTumblingWindow_BoundaryCreatesNewWindow(t *testing.T) {
-	tw := stream.NewTumblingWindow(time.Minute)
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-
-	tw.Process(stream.Event{Key: "k", Value: 1, Timestamp: base})
-	// This event is in the next window — crosses the boundary.
-	flushed := tw.Process(stream.Event{Key: "k", Value: 2, Timestamp: base.Add(61 * time.Second)})
-
-	// The crossing should have triggered a flush of the first window.
-	if len(flushed) != 1 {
-		t.Fatalf("expected flush of first window on boundary cross, got %d results", len(flushed))
-	}
-	if flushed[0].Count != 1 || flushed[0].Sum != 1 {
-		t.Errorf("first window: expected count=1 sum=1, got count=%d sum=%f", flushed[0].Count, flushed[0].Sum)
-	}
-
-	// Current window (second) should hold the second event.
-	results := tw.Flush()
-	if len(results) != 1 || results[0].Sum != 2 {
-		t.Errorf("second window: expected sum=2, got %v", results)
-	}
-}
-
-// Test: multi-key aggregation produces one result per key.
-func TestTumblingWindow_MultiKey(t *testing.T) {
-	tw := stream.NewTumblingWindow(time.Minute)
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-
-	tw.Process(stream.Event{Key: "a", Value: 5, Timestamp: base})
-	tw.Process(stream.Event{Key: "b", Value: 7, Timestamp: base.Add(10 * time.Second)})
-	tw.Process(stream.Event{Key: "a", Value: 3, Timestamp: base.Add(20 * time.Second)})
-
-	results := tw.Flush()
-	if len(results) != 2 {
-		t.Fatalf("expected 2 results (one per key), got %d", len(results))
-	}
-	byKey := map[string]stream.WindowResult{}
+// short writes results as "12:00 2x30": the window from 12:00 has 2 events with
+// the sum 30.
+func short(results []Result) string {
+	var all []string
 	for _, r := range results {
-		byKey[r.Key] = r
+		text := fmt.Sprintf("%s %dx%d", r.Start.Format("15:04:05"), r.Count, r.Sum)
+		all = append(all, strings.Replace(text, ":00 ", " ", 1))
 	}
-	if byKey["a"].Sum != 8 {
-		t.Errorf("key a: expected sum=8, got %f", byKey["a"].Sum)
-	}
-	if byKey["b"].Sum != 7 {
-		t.Errorf("key b: expected sum=7, got %f", byKey["b"].Sum)
-	}
+	return strings.Join(all, ", ")
 }
 
-// Test: flush emits correct min, max, avg.
-func TestTumblingWindow_MinMaxAvg(t *testing.T) {
-	tw := stream.NewTumblingWindow(time.Minute)
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-
-	vals := []float64{3, 1, 4, 1, 5, 9, 2, 6}
-	for i, v := range vals {
-		tw.Process(stream.Event{Key: "x", Value: v, Timestamp: base.Add(time.Duration(i) * time.Second)})
-	}
-
-	results := tw.Flush()
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(results))
-	}
-	r := results[0]
-	if r.Min != 1 {
-		t.Errorf("expected min=1, got %f", r.Min)
-	}
-	if r.Max != 9 {
-		t.Errorf("expected max=9, got %f", r.Max)
-	}
-	wantSum := 3 + 1 + 4 + 1 + 5 + 9 + 2 + 6.0
-	if r.Sum != wantSum {
-		t.Errorf("expected sum=%f, got %f", wantSum, r.Sum)
-	}
-	wantAvg := wantSum / float64(len(vals))
-	if r.Avg != wantAvg {
-		t.Errorf("expected avg=%f, got %f", wantAvg, r.Avg)
-	}
-}
-
-// Test: flushing an empty window emits nothing.
-func TestTumblingWindow_EmptyFlushEmitsNothing(t *testing.T) {
-	tw := stream.NewTumblingWindow(time.Minute)
-	results := tw.Flush()
-	if len(results) != 0 {
-		t.Errorf("expected empty flush, got %v", results)
-	}
-}
-
-// Test: concurrent producers do not race.
-func TestTumblingWindow_ConcurrentProducers(t *testing.T) {
-	tw := stream.NewTumblingWindow(time.Minute)
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-
-	var wg sync.WaitGroup
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func(n int) {
-			defer wg.Done()
-			for j := 0; j < 100; j++ {
-				tw.Process(stream.Event{
-					Key:       fmt.Sprintf("key-%d", n),
-					Value:     float64(j),
-					Timestamp: base.Add(time.Duration(j) * time.Second),
-				})
-			}
-		}(i)
-	}
-	wg.Wait()
-
-	results := tw.Flush()
-	// Should have one result per goroutine (10 keys).
-	if len(results) != 10 {
-		t.Errorf("expected 10 results, got %d", len(results))
-	}
-}
-
-// Test: late arrival before Flush is included (not dropped).
-func TestTumblingWindow_LateArrivalBeforeFlushIncluded(t *testing.T) {
-	tw := stream.NewTumblingWindow(time.Minute)
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-
-	tw.Process(stream.Event{Key: "z", Value: 10, Timestamp: base.Add(45 * time.Second)})
-	// Slightly earlier timestamp — still within the same window, arrives after.
-	tw.Process(stream.Event{Key: "z", Value: 5, Timestamp: base.Add(30 * time.Second)})
-
-	results := tw.Flush()
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(results))
-	}
-	if results[0].Count != 2 {
-		t.Errorf("expected count=2 (both events included), got %d", results[0].Count)
-	}
-}
-
-// Test: Aggregator goroutine correctly processes events and emits results.
-func TestAggregator_ProcessesEvents(t *testing.T) {
-	agg := stream.NewAggregator(100 * time.Millisecond)
-	agg.Start()
-
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	agg.Source <- stream.Event{Key: "m", Value: 99, Timestamp: base}
-
-	agg.Stop()
-
-	var results [][]stream.WindowResult
-	for r := range agg.Sink {
-		results = append(results, r)
-	}
-
-	total := 0
-	for _, batch := range results {
-		for _, r := range batch {
-			total += r.Count
-		}
-	}
-	if total != 1 {
-		t.Errorf("expected total count=1 across all results, got %d", total)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// v1 — SlidingWindow + Watermark tests
-// ---------------------------------------------------------------------------
-
-// Test: watermark advances with event time.
-func TestWatermark_AdvancesWithEventTime(t *testing.T) {
-	wm := stream.NewWatermark(5 * time.Second)
-
-	t0 := time.Date(2026, 1, 1, 0, 1, 0, 0, time.UTC)
-	wmTime, advanced := wm.Advance(t0)
-	if !advanced {
-		t.Error("expected watermark to advance on first event")
-	}
-
-	// Watermark = t0 - 5s
-	expectedWM := t0.Add(-5 * time.Second)
-	if !wmTime.Equal(expectedWM) {
-		t.Errorf("expected watermark=%v, got %v", expectedWM, wmTime)
-	}
-}
-
-// Test: event within allowed lateness is NOT marked late.
-func TestWatermark_EventWithinLateness_NotLate(t *testing.T) {
-	wm := stream.NewWatermark(5 * time.Second)
-
-	t0 := time.Date(2026, 1, 1, 0, 1, 0, 0, time.UTC)
-	wm.Advance(t0)
-
-	// This event is 4 seconds before t0: exactly within the 5s allowed lateness.
-	lateEvent := t0.Add(-4 * time.Second)
-	if wm.IsLate(lateEvent) {
-		t.Error("event within allowed lateness should NOT be marked late")
-	}
-}
-
-// Test: event beyond allowed lateness IS late.
-func TestWatermark_EventBeyondLateness_IsLate(t *testing.T) {
-	wm := stream.NewWatermark(3 * time.Second)
-
-	t0 := time.Date(2026, 1, 1, 0, 1, 0, 0, time.UTC)
-	wm.Advance(t0)
-
-	// Watermark = t0 - 3s. An event at t0-10s is before the watermark.
-	tooLate := t0.Add(-10 * time.Second)
-	if !wm.IsLate(tooLate) {
-		t.Error("event beyond allowed lateness should be marked late")
-	}
-}
-
-// Test: too-late events go to LateSink.
-func TestStreamProcessor_TooLateEventGoesToLateSink(t *testing.T) {
-	cfg := stream.ProcessorConfig{
-		WindowSize:      5 * time.Minute,
-		WindowStep:      1 * time.Minute,
-		AllowedLateness: 3 * time.Second,
-	}
-	sp := stream.NewStreamProcessor(cfg)
-	sp.Start()
-	defer sp.Stop()
-
-	t0 := time.Date(2026, 1, 1, 0, 10, 0, 0, time.UTC)
-
-	// First advance watermark to t0.
-	sp.Source <- stream.Event{Key: "x", Value: 1, Timestamp: t0}
-
-	// Now send a too-late event (10 seconds before t0, beyond 3s lateness).
-	sp.Source <- stream.Event{Key: "x", Value: 99, Timestamp: t0.Add(-10 * time.Second)}
-
-	// Give goroutines time to process.
-	time.Sleep(50 * time.Millisecond)
-
-	select {
-	case late, ok := <-sp.LateSink:
-		if !ok {
-			t.Fatal("LateSink closed prematurely")
-		}
-		if late.Value != 99 {
-			t.Errorf("expected late event value=99, got %f", late.Value)
-		}
-	case <-time.After(200 * time.Millisecond):
-		t.Error("expected too-late event in LateSink but none arrived")
-	}
-}
-
-// Test: sliding window fires every step covering last size duration.
-func TestStreamProcessor_SlidingWindowFiresEveryStep(t *testing.T) {
-	cfg := stream.ProcessorConfig{
-		WindowSize:      4 * time.Second,
-		WindowStep:      2 * time.Second,
-		AllowedLateness: 500 * time.Millisecond,
-	}
-	sp := stream.NewStreamProcessor(cfg)
-	sp.Start()
-
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-
-	// Send events spanning 6 seconds.
-	for i := 0; i < 6; i++ {
-		sp.Source <- stream.Event{
-			Key:       "sensor",
-			Value:     float64(i),
-			Timestamp: base.Add(time.Duration(i) * time.Second),
-		}
-	}
-
-	// Advance watermark past all windows by sending a far-future event.
-	sp.Source <- stream.Event{
-		Key:       "sensor",
-		Value:     0,
-		Timestamp: base.Add(20 * time.Second),
-	}
-
-	time.Sleep(100 * time.Millisecond)
-	sp.Stop()
-
-	var results []stream.WindowResult
-	for r := range sp.Sink {
-		results = append(results, r)
-	}
-
-	// We expect at least 2 overlapping windows to have fired.
-	if len(results) < 2 {
-		t.Errorf("expected at least 2 sliding window results, got %d", len(results))
-	}
-}
-
-// Test: events in overlapping sliding windows are correctly included in both.
-func TestStreamProcessor_OverlappingWindowsShareEvents(t *testing.T) {
-	cfg := stream.ProcessorConfig{
-		WindowSize:      6 * time.Second,
-		WindowStep:      3 * time.Second,
-		AllowedLateness: 500 * time.Millisecond,
-	}
-	sp := stream.NewStreamProcessor(cfg)
-	sp.Start()
-
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-
-	// An event at t=4s falls in both [0,6) and [3,9) windows.
-	sp.Source <- stream.Event{Key: "s", Value: 42, Timestamp: base.Add(4 * time.Second)}
-
-	// Advance watermark past both windows.
-	sp.Source <- stream.Event{Key: "s", Value: 0, Timestamp: base.Add(30 * time.Second)}
-
-	time.Sleep(100 * time.Millisecond)
-	sp.Stop()
-
-	var count42 int
-	for r := range sp.Sink {
-		if r.Key == "s" && r.Max == 42 {
-			count42++
-		}
-	}
-	// The event at t=4 should appear in at least one window (may appear in two with step alignment).
-	if count42 == 0 {
-		t.Error("expected event value=42 to appear in at least one sliding window result")
-	}
-}
-
-// ---------------------------------------------------------------------------
-// v2 — Exactly-once / 2PC tests
-// ---------------------------------------------------------------------------
-
-func tempCheckpointPath(t *testing.T) string {
+func expect(t *testing.T, got []Result, want string) {
 	t.Helper()
-	f, err := os.CreateTemp("", "stream-checkpoint-*.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.Close()
-	os.Remove(f.Name()) // Remove so CheckpointStore starts fresh.
-	t.Cleanup(func() { os.Remove(f.Name()); os.Remove(f.Name() + ".tmp") })
-	return f.Name()
-}
-
-// Test: checkpoint persists across restarts.
-func TestCheckpointStore_PersistsAcrossRestarts(t *testing.T) {
-	path := tempCheckpointPath(t)
-	cs := stream.NewCheckpointStore(path)
-
-	cp := stream.Checkpoint{SourceOffset: 42, OutputCommitted: true}
-	if err := cs.Save(cp); err != nil {
-		t.Fatalf("save: %v", err)
-	}
-
-	// Simulate restart — create a new store pointing to the same path.
-	cs2 := stream.NewCheckpointStore(path)
-	loaded, err := cs2.Load()
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
-	if loaded.SourceOffset != 42 {
-		t.Errorf("expected offset=42, got %d", loaded.SourceOffset)
-	}
-	if !loaded.OutputCommitted {
-		t.Error("expected OutputCommitted=true")
+	if short(got) != want {
+		t.Fatalf("got  %s\nwant %s", short(got), want)
 	}
 }
 
-// Test: 2PC does not duplicate output on clean commit.
-func TestTxnCoordinator_NoduplicateOnCleanCommit(t *testing.T) {
-	path := tempCheckpointPath(t)
-	coord := stream.NewTxnCoordinator(path)
+func event(happened string, value int64) Event {
+	return Event{clock(happened), "shop", value}
+}
 
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	events := []stream.Event{
-		{Key: "k", Value: 1, Timestamp: base},
-		{Key: "k", Value: 2, Timestamp: base.Add(time.Second)},
-	}
+// ── v0 ──────────────────────────────────────────────────────────────────────
 
-	var sinkCalls int
-	sink := func(results []stream.WindowResult) error {
-		sinkCalls++
-		return nil
+func TestV0_ASlowEventLandsInTheWrongMinute(t *testing.T) {
+	w := NewArrivalWindows(time.Minute)
+	var ended []Result
+	for _, a := range Example {
+		ended = append(ended, w.Add(a.Event, a.At)...)
 	}
+	// 40 belongs to 12:00, 60 to 12:01, and 80 to 12:00
+	expect(t, ended, "12:00 2x30, 12:01 3x120, 12:02 3x210")
+}
 
-	if err := coord.ProcessBatch(events, sink); err != nil {
-		t.Fatalf("ProcessBatch: %v", err)
+func TestV0_ReadAgainLaterTheSumsAreDifferent(t *testing.T) {
+	w := NewArrivalWindows(time.Minute)
+	for _, a := range Example {
+		w.Add(a.Event, clock("18:30:00"))
 	}
+	expect(t, w.Tick(clock("18:31:00")), "18:30 9x450")
+}
 
-	// Second ProcessBatch with new events — should not re-emit first batch.
-	events2 := []stream.Event{
-		{Key: "k", Value: 3, Timestamp: base.Add(2 * time.Second)},
-	}
-	if err := coord.ProcessBatch(events2, sink); err != nil {
-		t.Fatalf("ProcessBatch2: %v", err)
-	}
+func TestV0_TheClockClosesAWindowWithoutAnEvent(t *testing.T) {
+	w := NewArrivalWindows(time.Minute)
+	w.Add(event("12:00:10", 10), clock("12:00:10"))
+	expect(t, w.Tick(clock("12:00:59")), "")
+	expect(t, w.Tick(clock("12:01:00")), "12:00 1x10")
+	expect(t, w.Tick(clock("12:02:00")), "")
+}
 
-	if sinkCalls != 2 {
-		t.Errorf("expected 2 sink calls (one per batch), got %d", sinkCalls)
+// ── v1 ──────────────────────────────────────────────────────────────────────
+
+func addAll(add func(Event) ([]Result, bool), events ...Event) (ended []Result, late []int64) {
+	for _, e := range events {
+		r, tooLate := add(e)
+		ended = append(ended, r...)
+		if tooLate {
+			late = append(late, e.Value)
+		}
+	}
+	return ended, late
+}
+
+func example() (events []Event) {
+	for _, a := range Example {
+		events = append(events, a.Event)
+	}
+	return events
+}
+
+func TestV1_TheMinuteIsRightButTwoSecondsAreTooLate(t *testing.T) {
+	ended, late := addAll(NewEventWindows(time.Minute).Add, example()...)
+	expect(t, ended, "12:00 2x30, 12:01 3x140, 12:02 1x70")
+	if !slices.Equal(late, []int64{40, 80}) {
+		t.Errorf("late: %v, want 40 and 80", late)
 	}
 }
 
-// Test: at-least-once processor can produce duplicates on simulated crash.
-func TestAtLeastOnceProcessor_DuplicatesOnCrash(t *testing.T) {
-	path := tempCheckpointPath(t)
-	proc := stream.NewAtLeastOnceProcessor(path)
+func TestV1_AWindowEndsBeforeTheNextMinute(t *testing.T) {
+	w := NewEventWindows(time.Minute)
+	ended, _ := addAll(w.Add, event("12:00:00", 1), event("12:00:59", 2))
+	expect(t, ended, "")
+	ended, _ = addAll(w.Add, event("12:01:00", 4))
+	expect(t, ended, "12:00 2x3")
+}
 
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	events := []stream.Event{
-		{Key: "x", Value: 10, Timestamp: base},
-	}
-
-	var outputs [][]stream.WindowResult
-	sink := func(results []stream.WindowResult) error {
-		outputs = append(outputs, results)
-		// Simulate crash after writing output but before committing offset:
-		// do NOT save the checkpoint here — the processor will do it after we return.
-		// We can simulate a crash by forcibly resetting the checkpoint after the first call.
-		return nil
-	}
-
-	// First run: output written, offset committed.
-	if err := proc.ProcessBatch(events, sink); err != nil {
-		t.Fatalf("first ProcessBatch: %v", err)
-	}
-
-	// Simulate crash: reset checkpoint to before commit.
-	cs := stream.NewCheckpointStore(path)
-	cs.Save(stream.Checkpoint{SourceOffset: 0, OutputCommitted: false})
-
-	// Second run with the same events (simulating restart from uncommitted offset).
-	proc2 := stream.NewAtLeastOnceProcessor(path)
-	if err := proc2.ProcessBatch(events, sink); err != nil {
-		t.Fatalf("second ProcessBatch: %v", err)
-	}
-
-	// At-least-once: the same events were processed twice -> at least 2 outputs.
-	if len(outputs) < 2 {
-		t.Errorf("expected at-least-once to produce >=2 outputs (duplicate on simulated crash), got %d", len(outputs))
+func TestV1_InsideAWindowTheOrderDoesNotMatter(t *testing.T) {
+	ended, late := addAll(NewEventWindows(time.Minute).Add,
+		event("12:00:50", 1), event("12:00:05", 2), event("12:00:30", 4), event("12:01:00", 8))
+	expect(t, ended, "12:00 3x7")
+	if late != nil {
+		t.Errorf("late: %v", late)
 	}
 }
 
-// Test: TxnCoordinator offset advances correctly across multiple batches.
-func TestTxnCoordinator_OffsetAdvances(t *testing.T) {
-	path := tempCheckpointPath(t)
-	coord := stream.NewTxnCoordinator(path)
-
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	noop := func([]stream.WindowResult) error { return nil }
-
-	batch1 := []stream.Event{
-		{Key: "k", Value: 1, Timestamp: base},
-		{Key: "k", Value: 2, Timestamp: base.Add(time.Second)},
-	}
-	if err := coord.ProcessBatch(batch1, noop); err != nil {
-		t.Fatal(err)
-	}
-	off1, _ := coord.CurrentOffset()
-	if off1 != 2 {
-		t.Errorf("expected offset=2 after first batch, got %d", off1)
-	}
-
-	batch2 := []stream.Event{
-		{Key: "k", Value: 3, Timestamp: base.Add(2 * time.Second)},
-	}
-	if err := coord.ProcessBatch(batch2, noop); err != nil {
-		t.Fatal(err)
-	}
-	off2, _ := coord.CurrentOffset()
-	if off2 != 3 {
-		t.Errorf("expected offset=3 after second batch, got %d", off2)
+func TestV1_AnEmptyYearHasNoResults(t *testing.T) {
+	w := NewEventWindows(time.Second)
+	begin := time.Now()
+	ended, _ := addAll(w.Add, event("12:00:00", 1), Event{clock("12:00:00").AddDate(3, 0, 0), "shop", 2})
+	expect(t, ended, "12:00 1x1")
+	if took := time.Since(begin); took > time.Second {
+		t.Errorf("a jump of three years took %v", took)
 	}
 }
 
-// Test: concurrent TxnCoordinator instances on different checkpoint files don't interfere.
-func TestTxnCoordinator_ConcurrentProcessors_DontInterfere(t *testing.T) {
-	path1 := tempCheckpointPath(t)
-	path2 := tempCheckpointPath(t)
+func TestV1_EveryKeyHasItsOwnSum(t *testing.T) {
+	ended, _ := addAll(NewEventWindows(time.Minute).Add,
+		Event{clock("12:00:01"), "tea", 1}, Event{clock("12:00:02"), "coffee", 2},
+		Event{clock("12:00:03"), "tea", 4}, event("12:01:00", 8))
+	if len(ended) != 2 || ended[0].Key != "coffee" || ended[0].Sum != 2 || ended[1].Key != "tea" || ended[1].Sum != 5 {
+		t.Errorf("got %+v", ended)
+	}
+}
 
-	coord1 := stream.NewTxnCoordinator(path1)
-	coord2 := stream.NewTxnCoordinator(path2)
+// ── v2 ──────────────────────────────────────────────────────────────────────
 
-	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	noop := func([]stream.WindowResult) error { return nil }
+var fiveSeconds = Settings{Size: time.Minute, Step: time.Minute, Lag: 5 * time.Second}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
+func TestV2_ItWaitsForSlowEvents(t *testing.T) {
+	ended, late := addAll(NewWindows(fiveSeconds).Add, example()...)
+	expect(t, ended, "12:00 3x70, 12:01 3x140, 12:02 1x70")
+	if !slices.Equal(late, []int64{80}) {
+		t.Errorf("late: %v, want 80", late)
+	}
+}
 
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 10; i++ {
-			events := []stream.Event{{Key: "p1", Value: float64(i), Timestamp: base.Add(time.Duration(i) * time.Second)}}
-			if err := coord1.ProcessBatch(events, noop); err != nil {
-				t.Errorf("coord1 batch %d: %v", i, err)
+func TestV2_AWindowClosesWithTheFirstEventAfterTheLag(t *testing.T) {
+	w := NewWindows(fiveSeconds)
+	ended, _ := addAll(w.Add, event("12:00:10", 1), event("12:01:00", 2), event("12:01:04", 4))
+	expect(t, ended, "")
+	ended, late := addAll(w.Add, event("12:00:59", 8)) // 5 seconds behind, and still in time
+	expect(t, ended, "")
+	if late != nil {
+		t.Errorf("late: %v", late)
+	}
+	ended, _ = addAll(w.Add, event("12:01:05", 16))
+	expect(t, ended, "12:00 2x9")
+}
+
+// The watermark is at 12:00:25. The event is older, but its window is open.
+func TestV2_OlderThanTheWatermarkIsNotTooLate(t *testing.T) {
+	w := NewWindows(fiveSeconds)
+	_, late := addAll(w.Add, event("12:00:30", 1), event("12:00:24", 2), event("12:00:00", 4))
+	if late != nil {
+		t.Errorf("late: %v", late)
+	}
+	ended, _ := addAll(w.Add, event("12:01:05", 8))
+	expect(t, ended, "12:00 3x7")
+}
+
+func TestV2_WindowsCanOverlap(t *testing.T) {
+	w := NewWindows(Settings{Size: 30 * time.Second, Step: 10 * time.Second})
+	ended, _ := addAll(w.Add, event("12:00:25", 1), event("12:00:35", 2), event("12:01:30", 4))
+	expect(t, ended, "12:00 1x1, 12:00:10 2x3, 12:00:20 2x3, 12:00:30 1x2")
+}
+
+// Two of its three windows are closed. It counts in the third.
+func TestV2_LateForSomeWindowsIsNotLate(t *testing.T) {
+	w := NewWindows(Settings{Size: 30 * time.Second, Step: 10 * time.Second})
+	addAll(w.Add, event("12:00:45", 1))
+	ended, late := addAll(w.Add, event("12:00:25", 2), event("12:01:00", 4))
+	expect(t, ended, "12:00:20 2x3, 12:00:30 1x1")
+	if late != nil {
+		t.Errorf("late: %v", late)
+	}
+}
+
+// Slow events, but none of them more than the lag. Then no event is lost, and
+// every sum is right.
+func TestV2_WithinTheLagNothingIsLost(t *testing.T) {
+	for seed := range uint64(40) {
+		random := rand.New(rand.NewPCG(seed, 0))
+		s := Settings{Size: 30 * time.Second, Step: 10 * time.Second, Lag: 7 * time.Second}
+		w := NewWindows(s)
+		truth := map[string]int64{}
+		got := map[string]int64{}
+		name := func(start time.Time, key string) string { return start.Format(time.TimeOnly) + key }
+		now := clock("12:00:00")
+		for i := range 300 {
+			now = now.Add(time.Duration(random.IntN(2000)) * time.Millisecond)
+			e := Event{
+				Time:  now.Add(-time.Duration(random.IntN(7001)) * time.Millisecond),
+				Key:   fmt.Sprint(random.IntN(3)),
+				Value: int64(i),
+			}
+			if i == 299 {
+				e.Time = now.Add(time.Hour) // closes everything
+			}
+			for start := clock("11:59:00"); i < 299 && start.Before(e.Time.Add(1)); start = start.Add(s.Step) {
+				if start.Add(s.Size).After(e.Time) {
+					truth[name(start, e.Key)] += e.Value
+				}
+			}
+			ended, late := w.Add(e)
+			if late {
+				t.Fatalf("seed %d: event %d was too late", seed, i)
+			}
+			for _, r := range ended {
+				if _, twice := got[name(r.Start, r.Key)]; twice {
+					t.Fatalf("seed %d: two results for %+v", seed, r)
+				}
+				got[name(r.Start, r.Key)] = r.Sum
 			}
 		}
-	}()
-
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 10; i++ {
-			events := []stream.Event{{Key: "p2", Value: float64(i), Timestamp: base.Add(time.Duration(i) * time.Second)}}
-			if err := coord2.ProcessBatch(events, noop); err != nil {
-				t.Errorf("coord2 batch %d: %v", i, err)
-			}
+		if !reflect.DeepEqual(got, truth) {
+			t.Fatalf("seed %d: got %v, want %v", seed, got, truth)
 		}
-	}()
+	}
+}
 
-	wg.Wait()
+func TestV2_SettingsThatMakeNoSense(t *testing.T) {
+	for _, s := range []Settings{
+		{Size: time.Minute},
+		{Size: time.Minute, Step: -1},
+		{Size: time.Minute, Step: time.Hour},
+		{Size: time.Minute, Step: time.Minute, Lag: -1},
+	} {
+		if s.Check() == nil {
+			t.Errorf("%+v was accepted", s)
+		}
+	}
+	if err := fiveSeconds.Check(); err != nil {
+		t.Error(err)
+	}
+}
 
-	off1, err1 := coord1.CurrentOffset()
-	off2, err2 := coord2.CurrentOffset()
-	if err1 != nil || err2 != nil {
-		t.Fatalf("offset errors: %v, %v", err1, err2)
+// Three things that v2 cannot do.
+func TestV2_WithoutNewEventsTheLastWindowStaysOpen(t *testing.T) {
+	w := NewWindows(fiveSeconds)
+	addAll(w.Add, event("12:00:10", 1), event("12:01:04", 2))
+	// Hours pass, and no event comes. Nothing here looks at a clock.
+	if n := len(w.sums.open); n != 2 {
+		t.Errorf("%d windows are open, want 2", n)
 	}
-	if off1 != 10 {
-		t.Errorf("coord1 expected offset=10, got %d", off1)
+}
+
+func TestV2_OneWrongClockClosesEverything(t *testing.T) {
+	w := NewWindows(fiveSeconds)
+	ended, late := addAll(w.Add, event("12:00:10", 1), event("18:00:00", 2), // this phone is six hours ahead
+		event("12:00:20", 4), event("12:00:30", 8))
+	expect(t, ended, "12:00 1x1")
+	if !slices.Equal(late, []int64{4, 8}) {
+		t.Errorf("late: %v, want 4 and 8", late)
 	}
-	if off2 != 10 {
-		t.Errorf("coord2 expected offset=10, got %d", off2)
-	}
+}
+
+func TestV2_ACrashTakesTheOpenWindowsAway(t *testing.T) {
+	before, _ := addAll(NewWindows(fiveSeconds).Add, example()[:5]...)
+	after, _ := addAll(NewWindows(fiveSeconds).Add, example()[5:]...) // starts again, and goes on reading
+	expect(t, append(before, after...), "12:00 3x70, 12:01 1x60, 12:02 1x70")
 }

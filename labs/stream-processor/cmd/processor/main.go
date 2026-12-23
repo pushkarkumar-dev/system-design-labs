@@ -1,184 +1,110 @@
-// Command processor is a CLI demo for the stream-processor lab.
+// Command processor sends the same nine sales through all four versions and
+// prints the sums of each minute:
 //
-// Usage:
+//	go run ./cmd/processor
 //
-//	go run ./cmd/processor          # run the full demo
-//	go run ./cmd/processor --stage v0   # tumbling window demo
-//	go run ./cmd/processor --stage v1   # sliding window + watermark demo
-//	go run ./cmd/processor --stage v2   # exactly-once 2PC demo
+// Nothing here waits for a real minute. The time comes with the events.
 package main
 
 import (
-	"flag"
 	"fmt"
+	"io"
+	"log"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/pushkar1005/system-design-labs/labs/stream-processor/pkg/stream"
 )
 
+var settings = stream.Settings{Size: time.Minute, Step: time.Minute, Lag: 5 * time.Second}
+
 func main() {
-	stage := flag.String("stage", "all", "which stage to demo: v0, v1, v2, or all")
-	flag.Parse()
-
-	switch *stage {
-	case "v0", "all":
-		demoV0()
-		if *stage == "v0" {
-			return
-		}
+	dir, err := os.MkdirTemp("", "stream-processor")
+	if err != nil {
+		log.Fatal(err)
 	}
-
-	switch *stage {
-	case "v1", "all":
-		demoV1()
-		if *stage == "v1" {
-			return
-		}
-	}
-
-	switch *stage {
-	case "v2", "all":
-		demoV2()
-	default:
-		fmt.Fprintf(os.Stderr, "unknown stage %q\n", *stage)
-		os.Exit(1)
+	defer os.RemoveAll(dir)
+	if err := demo(os.Stdout, filepath.Join(dir, "checkpoint.json")); err != nil {
+		log.Fatal(err)
 	}
 }
 
-// demoV0 shows tumbling window aggregation over synthetic sensor events.
-func demoV0() {
-	fmt.Println("=== v0: Tumbling Window Aggregation ===")
-	tw := stream.NewTumblingWindow(time.Minute)
-
-	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	events := []stream.Event{
-		{Key: "sensor-A", Value: 23.1, Timestamp: base.Add(10 * time.Second)},
-		{Key: "sensor-A", Value: 24.5, Timestamp: base.Add(30 * time.Second)},
-		{Key: "sensor-B", Value: 18.0, Timestamp: base.Add(45 * time.Second)},
-		{Key: "sensor-A", Value: 22.8, Timestamp: base.Add(55 * time.Second)},
-		// Next window
-		{Key: "sensor-A", Value: 25.0, Timestamp: base.Add(90 * time.Second)},
-		{Key: "sensor-B", Value: 19.2, Timestamp: base.Add(100 * time.Second)},
+func demo(out io.Writer, checkpoint string) error {
+	fmt.Fprintln(out, "happened  arrived   value")
+	for _, a := range stream.Example {
+		fmt.Fprintf(out, "%s  %s  %d\n", a.Time.Format(time.TimeOnly), a.At.Format(time.TimeOnly), a.Value)
 	}
 
-	for _, e := range events {
-		if results := tw.Process(e); len(results) > 0 {
-			printResults("auto-flush on boundary", results)
+	fmt.Fprintln(out, "\nv0  the minute in which a sale arrives")
+	v0 := stream.NewArrivalWindows(time.Minute)
+	for _, a := range stream.Example {
+		show(out, v0.Add(a.Event, a.At))
+	}
+
+	fmt.Fprintln(out, "\nv1  the minute in which it happened")
+	v1 := stream.NewEventWindows(time.Minute)
+	for _, a := range stream.Example {
+		ended, late := v1.Add(a.Event)
+		show(out, ended)
+		showLate(out, a.Event, late)
+	}
+
+	fmt.Fprintln(out, "\nv2  with a watermark, 5 seconds behind the newest sale")
+	v2 := stream.NewWindows(settings)
+	for _, a := range stream.Example {
+		ended, late := v2.Add(a.Event)
+		show(out, ended)
+		showLate(out, a.Event, late)
+	}
+
+	fmt.Fprintln(out, "\nv2  the same, but it crashes after the fifth sale")
+	v2 = stream.NewWindows(settings)
+	for i, a := range stream.Example {
+		if i == 5 {
+			v2 = stream.NewWindows(settings) // all it knew was in memory
+		}
+		ended, _ := v2.Add(a.Event)
+		show(out, ended)
+	}
+
+	fmt.Fprintln(out, "\nv3  the same crash, with a checkpoint")
+	var tape stream.Tape
+	for _, a := range stream.Example {
+		tape = append(tape, a.Event)
+	}
+	table := &stream.Table{}
+	store := stream.NewFileStore(checkpoint)
+	first := stream.NewProcessor(settings, tape, store, table, 1)
+	for range 5 {
+		if _, err := first.Step(); err != nil {
+			return err
 		}
 	}
-	if results := tw.Flush(); len(results) > 0 {
-		printResults("final flush", results)
+	second := stream.NewProcessor(settings, tape, store, table, 1) // the first one is gone
+	for more := true; more; {
+		var err error
+		if more, err = second.Step(); err != nil {
+			return err
+		}
 	}
-	fmt.Println()
+	ended, late := table.Rows()
+	show(out, ended)
+	for _, e := range late {
+		showLate(out, e, true)
+	}
+	return nil
 }
 
-// demoV1 shows sliding window + watermark with late event handling.
-func demoV1() {
-	fmt.Println("=== v1: Sliding Windows + Watermarks ===")
-
-	cfg := stream.ProcessorConfig{
-		WindowSize:      30 * time.Second,
-		WindowStep:      10 * time.Second,
-		AllowedLateness: 5 * time.Second,
+func show(out io.Writer, ended []stream.Result) {
+	for _, r := range ended {
+		fmt.Fprintf(out, "    %s to %s  %d sales, sum %d\n",
+			r.Start.Format("15:04"), r.End.Format("15:04"), r.Count, r.Sum)
 	}
-	sp := stream.NewStreamProcessor(cfg)
-	sp.Start()
-
-	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-
-	// Normal events.
-	for i := 0; i < 40; i++ {
-		sp.Source <- stream.Event{
-			Key:       "temperature",
-			Value:     float64(20 + i%10),
-			Timestamp: base.Add(time.Duration(i) * time.Second),
-		}
-	}
-
-	// Slightly late event within allowed lateness.
-	sp.Source <- stream.Event{Key: "temperature", Value: 99, Timestamp: base.Add(3 * time.Second)}
-
-	// Advance watermark far ahead to flush mature windows.
-	sp.Source <- stream.Event{Key: "temperature", Value: 0, Timestamp: base.Add(5 * time.Minute)}
-
-	// Too-late event.
-	sp.Source <- stream.Event{Key: "temperature", Value: -999, Timestamp: base.Add(-10 * time.Second)}
-
-	time.Sleep(100 * time.Millisecond)
-	sp.Stop()
-
-	var results []stream.WindowResult
-	for r := range sp.Sink {
-		results = append(results, r)
-	}
-
-	var late []stream.Event
-	for {
-		select {
-		case e := <-sp.LateSink:
-			late = append(late, e)
-		default:
-			goto done
-		}
-	}
-done:
-
-	fmt.Printf("  Sliding windows emitted: %d results\n", len(results))
-	fmt.Printf("  Late events routed to side output: %d\n", len(late))
-	fmt.Println()
 }
 
-// demoV2 shows exactly-once processing via 2PC with checkpoint.
-func demoV2() {
-	fmt.Println("=== v2: Exactly-Once via Two-Phase Commit ===")
-
-	cpPath := "/tmp/stream-processor-demo-checkpoint.json"
-	defer os.Remove(cpPath)
-	defer os.Remove(cpPath + ".tmp")
-
-	coord := stream.NewTxnCoordinator(cpPath)
-
-	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-
-	var totalWritten int
-	sink := func(results []stream.WindowResult) error {
-		totalWritten++
-		for _, r := range results {
-			fmt.Printf("  [sink] key=%s count=%d sum=%.1f avg=%.2f\n",
-				r.Key, r.Count, r.Sum, r.Avg)
-		}
-		return nil
-	}
-
-	batches := [][]stream.Event{
-		{
-			{Key: "orders", Value: 150.0, Timestamp: base},
-			{Key: "orders", Value: 220.0, Timestamp: base.Add(5 * time.Second)},
-			{Key: "payments", Value: 370.0, Timestamp: base.Add(10 * time.Second)},
-		},
-		{
-			{Key: "orders", Value: 80.0, Timestamp: base.Add(15 * time.Second)},
-			{Key: "payments", Value: 210.0, Timestamp: base.Add(20 * time.Second)},
-		},
-	}
-
-	for i, batch := range batches {
-		if err := coord.ProcessBatch(batch, sink); err != nil {
-			fmt.Fprintf(os.Stderr, "batch %d failed: %v\n", i, err)
-			os.Exit(1)
-		}
-		off, _ := coord.CurrentOffset()
-		fmt.Printf("  Batch %d committed. Source offset now: %d\n", i+1, off)
-	}
-
-	fmt.Printf("\n  Total sink calls: %d (no duplicates — 2PC guaranteed)\n\n", totalWritten)
-}
-
-func printResults(label string, results []stream.WindowResult) {
-	for _, r := range results {
-		fmt.Printf("  [%s] key=%s count=%d min=%.1f max=%.1f avg=%.2f [%s to %s]\n",
-			label, r.Key, r.Count, r.Min, r.Max, r.Avg,
-			r.WindowStart.Format("15:04:05"), r.WindowEnd.Format("15:04:05"))
+func showLate(out io.Writer, e stream.Event, late bool) {
+	if late {
+		fmt.Fprintf(out, "    too late: %d from %s\n", e.Value, e.Time.Format(time.TimeOnly))
 	}
 }
