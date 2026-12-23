@@ -128,7 +128,7 @@ export const cell = (r) => [`${r.gave}/${r.of}`, r.gave > 0, `${r.gave} of ${r.o
 export function verdict(r) {
   if (r.wrong) return { text: `**${some(r.wrong, 'answer')} went wrong.** GPT-2 took the notes of other people for its own.`, bad: true };
   if (r.broken) return { text: `**Passed over, until the patience ran out.** ${r.passed} people who came later went in first.`, bad: true };
-  if (r.how) return { text: r.how === 'wrong' ? '**All answers are right this time.** Did the memory get full?' : '**Nobody was passed over for long.** Who needs the most room at once?' };
+  if (r.how) return { text: r.how === 'wrong' ? '**All answers are right this time.** Did the memory get full?' : r.harm === 'letter' ? '**Nobody was passed over for long this time.** Enough blocks got free in time.' : '**Nobody was passed over for long.** Who needs the most room at once?' };
   return { text: `**${r.gave ? `${r.gave} of ${r.of} gave up.` : 'Nobody gave up.'}** ${HARM[r.harm].why[r.version]}`, bad: r.gave > 0, go: r.version + 1 };
 }
 export const found = (r) => (r.wrong ? `${r.wrong === 1 ? 'One answer' : `${r.wrong} answers`} went wrong` : `${r.broken === 1 ? 'Somebody' : `${r.broken} people`} waited for nothing`);
