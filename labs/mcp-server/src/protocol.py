@@ -1,271 +1,113 @@
-# protocol.py — MCP message types and JSON-RPC 2.0 primitives.
-#
-# The Model Context Protocol (MCP) is built on JSON-RPC 2.0. Every message is
-# either a Request (has id + method), a Response (has id, result or error),
-# or a Notification (has method, no id — fire-and-forget).
-#
-# MCP protocol version: 2024-11-05 (current stable)
+"""The part of the Model Context Protocol that this lab speaks, version 2026-07-28.
+
+Every message is one JSON object, in the shape of JSON-RPC 2.0:
+
+    a request       {"id": 1, "method": "tools/call", "params": {...}}     wants an answer
+    its answer      {"id": 1, "result": {...}}  or  {"id": 1, "error": {...}}
+    a notification  {"method": "notifications/progress", "params": {...}}  wants none
+
+There is no greeting. Until 2025 a client had to say "initialize" first, and the server had
+to remember what it said. Now every request says in "_meta" which version it speaks and
+what its client can do. So a server does not have to remember anything about its clients.
+"""
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any
+
+VERSION = "2026-07-28"
+MCP = "io.modelcontextprotocol/"  # stands in front of the names that MCP puts into "_meta"
+
+NOT_JSON = -32700
+NO_REQUEST = -32600
+NO_METHOD = -32601
+BAD_PARAMS = -32602
+OUR_FAULT = -32603
+HEADERS_DIFFER = -32020
+CLIENT_CANNOT = -32021
+OTHER_VERSION = -32022
 
 
-# ---------------------------------------------------------------------------
-# JSON-RPC 2.0 envelope types
-# ---------------------------------------------------------------------------
+class Refused(Exception):
+    """This message gets an error as its answer."""
 
-JSONRPC_VERSION = "2.0"
-MCP_PROTOCOL_VERSION = "2024-11-05"
-
-
-@dataclass
-class JsonRpcRequest:
-    """An incoming JSON-RPC request (has an id — expects a response)."""
-    method: str
-    id: int | str | None
-    params: dict[str, Any] = field(default_factory=dict)
-    jsonrpc: str = JSONRPC_VERSION
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "JsonRpcRequest":
-        return cls(
-            method=data["method"],
-            id=data.get("id"),
-            params=data.get("params", {}),
-            jsonrpc=data.get("jsonrpc", JSONRPC_VERSION),
-        )
-
-    def to_dict(self) -> dict:
-        return {
-            "jsonrpc": self.jsonrpc,
-            "id": self.id,
-            "method": self.method,
-            "params": self.params,
-        }
+    def __init__(self, code: int, message: str, data: Any = None):
+        super().__init__(message)
+        self.error = {"code": code, "message": message}
+        if data is not None:
+            self.error["data"] = data
 
 
-@dataclass
-class JsonRpcResponse:
-    """An outgoing JSON-RPC response (matches the request id)."""
-    id: int | str | None
-    result: Any = None
-    error: Optional[dict] = None
-    jsonrpc: str = JSONRPC_VERSION
-
-    def to_dict(self) -> dict:
-        d: dict = {"jsonrpc": self.jsonrpc, "id": self.id}
-        if self.error is not None:
-            d["error"] = self.error
-        else:
-            d["result"] = self.result
-        return d
-
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict())
+def parse(text: str | bytes) -> dict[str, Any]:
+    """The message in a text, if it is one."""
+    try:
+        message = json.loads(text)
+    except ValueError:
+        raise Refused(NOT_JSON, "this is not JSON") from None
+    if not isinstance(message, dict) or not isinstance(message.get("method"), str):
+        raise Refused(NO_REQUEST, "a message is a JSON object with a method")
+    if "id" in message and type(message["id"]) not in (int, str):
+        raise Refused(NO_REQUEST, "the id has to be a number or a text")
+    if not isinstance(message.setdefault("params", {}), dict):
+        raise Refused(BAD_PARAMS, "params has to be a JSON object")
+    return message
 
 
-@dataclass
-class JsonRpcNotification:
-    """A JSON-RPC notification (no id — client does not expect a response)."""
-    method: str
-    params: dict[str, Any] = field(default_factory=dict)
-    jsonrpc: str = JSONRPC_VERSION
-
-    def to_dict(self) -> dict:
-        return {
-            "jsonrpc": self.jsonrpc,
-            "method": self.method,
-            "params": self.params,
-        }
-
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict())
+def look_at_meta(params: dict[str, Any]) -> None:
+    """Does the client speak our version, and does it say what it can do?"""
+    meta = params.get("_meta", {})
+    version = meta.get(MCP + "protocolVersion")
+    if version is None or not isinstance(meta.get(MCP + "clientCapabilities"), dict):
+        # An old client reads this too, and it cannot know why we say no.
+        raise Refused(BAD_PARAMS, f"_meta has to name the version and the capabilities. This server speaks {VERSION}")
+    if version != VERSION:
+        raise Refused(OTHER_VERSION, "Unsupported protocol version", {"supported": [VERSION], "requested": version})
 
 
-# ---------------------------------------------------------------------------
-# JSON-RPC error codes (standard + MCP-specific)
-# ---------------------------------------------------------------------------
-
-class ErrorCode:
-    PARSE_ERROR = -32700
-    INVALID_REQUEST = -32600
-    METHOD_NOT_FOUND = -32601
-    INVALID_PARAMS = -32602
-    INTERNAL_ERROR = -32603
-
-    # MCP-specific error codes (in the -32000 to -32099 range)
-    TOOL_NOT_FOUND = -32001
-    RESOURCE_NOT_FOUND = -32002
-    PROMPT_NOT_FOUND = -32003
-    SCHEMA_VALIDATION_FAILED = -32004
-    UNAUTHORIZED = -32005
+def answer(message: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    who = {MCP + "serverInfo": {"name": "lab-server", "version": "1.0.0"}}
+    return {"jsonrpc": "2.0", "id": message["id"], "result": {"resultType": "complete", **result, "_meta": who}}
 
 
-def make_error(code: int, message: str, data: Any = None) -> dict:
-    """Build a JSON-RPC error object."""
-    err: dict = {"code": code, "message": message}
-    if data is not None:
-        err["data"] = data
-    return err
+def refusal(message: dict[str, Any], refused: Refused) -> dict[str, Any]:
+    """Without an id if there is none: then nobody could read the message."""
+    number = {"id": message["id"]} if "id" in message else {}
+    return {"jsonrpc": "2.0", **number, "error": refused.error}
 
 
-def make_response(req_id: int | str | None, result: Any) -> JsonRpcResponse:
-    return JsonRpcResponse(id=req_id, result=result)
+def notification(method: str, params: dict[str, Any]) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "method": method, "params": params}
 
 
-def make_error_response(
-    req_id: int | str | None, code: int, message: str, data: Any = None
-) -> JsonRpcResponse:
-    return JsonRpcResponse(id=req_id, error=make_error(code, message, data))
+def request(number: int, method: str, params: dict[str, Any], can: dict[str, Any], token: Any = None) -> dict[str, Any]:
+    """What a client sends. With a token, it wants to hear about the progress."""
+    meta = {
+        MCP + "protocolVersion": VERSION,
+        MCP + "clientInfo": {"name": "lab-client", "version": "1.0.0"},
+        MCP + "clientCapabilities": can,
+    }
+    if token is not None:
+        meta["progressToken"] = token
+    return {"jsonrpc": "2.0", "id": number, "method": method, "params": {**params, "_meta": meta}}
 
 
-# ---------------------------------------------------------------------------
-# MCP capability and server-info types
-# ---------------------------------------------------------------------------
-
-@dataclass
-class ServerInfo:
-    name: str
-    version: str
-
-    def to_dict(self) -> dict:
-        return {"name": self.name, "version": self.version}
+TYPES = {"string": str, "integer": int, "number": (int, float), "boolean": bool}
 
 
-@dataclass
-class Capabilities:
-    """MCP capability advertisement. Each key declares a supported feature."""
-    tools: bool = True
-    resources: bool = False
-    prompts: bool = False
-    sampling: bool = False
-    roots: bool = False
-    logging: bool = False
-
-    def to_dict(self) -> dict:
-        d: dict = {}
-        if self.tools:
-            d["tools"] = {"listChanged": False}
-        if self.resources:
-            d["resources"] = {"subscribe": False, "listChanged": False}
-        if self.prompts:
-            d["prompts"] = {"listChanged": False}
-        if self.sampling:
-            d["sampling"] = {}
-        if self.roots:
-            d["roots"] = {"listChanged": False}
-        if self.logging:
-            d["logging"] = {}
-        return d
-
-
-# ---------------------------------------------------------------------------
-# Tool, Resource, Prompt definitions
-# ---------------------------------------------------------------------------
-
-@dataclass
-class ToolDefinition:
-    """Describes a callable tool exposed by the MCP server."""
-    name: str
-    description: str
-    input_schema: dict  # JSON Schema object for the tool's input
-
-    def to_dict(self) -> dict:
-        return {
-            "name": self.name,
-            "description": self.description,
-            "inputSchema": self.input_schema,
-        }
-
-
-@dataclass
-class ResourceDefinition:
-    """Describes a resource exposed by the MCP server."""
-    uri: str
-    name: str
-    description: str
-    mime_type: str = "text/plain"
-
-    def to_dict(self) -> dict:
-        return {
-            "uri": self.uri,
-            "name": self.name,
-            "description": self.description,
-            "mimeType": self.mime_type,
-        }
-
-
-@dataclass
-class PromptArgument:
-    name: str
-    description: str
-    required: bool = True
-
-    def to_dict(self) -> dict:
-        return {
-            "name": self.name,
-            "description": self.description,
-            "required": self.required,
-        }
-
-
-@dataclass
-class PromptDefinition:
-    """Describes a reusable prompt template exposed by the MCP server."""
-    name: str
-    description: str
-    arguments: list[PromptArgument] = field(default_factory=list)
-
-    def to_dict(self) -> dict:
-        return {
-            "name": self.name,
-            "description": self.description,
-            "arguments": [a.to_dict() for a in self.arguments],
-        }
-
-
-# ---------------------------------------------------------------------------
-# Schema validation (minimal — validates type constraints from JSON Schema)
-# ---------------------------------------------------------------------------
-
-_TYPE_MAP = {
-    "string": str,
-    "number": (int, float),
-    "integer": int,
-    "boolean": bool,
-    "array": list,
-    "object": dict,
-}
-
-
-def validate_input(schema: dict, data: dict) -> list[str]:
-    """
-    Minimal JSON Schema validation. Returns a list of error messages.
-    Only validates 'required' presence and basic 'type' constraints.
-    A production implementation would use jsonschema library.
-    """
-    errors: list[str] = []
-    properties = schema.get("properties", {})
-    required = schema.get("required", [])
-
-    for field_name in required:
-        if field_name not in data:
-            errors.append(f"Missing required field: '{field_name}'")
-
-    for field_name, value in data.items():
-        if field_name not in properties:
-            continue  # additionalProperties allowed
-        prop_schema = properties[field_name]
-        expected_type = prop_schema.get("type")
-        if expected_type and expected_type in _TYPE_MAP:
-            expected = _TYPE_MAP[expected_type]
-            if not isinstance(value, expected):
-                errors.append(
-                    f"Field '{field_name}' must be {expected_type}, "
-                    f"got {type(value).__name__}"
-                )
-
-    return errors
+def check(arguments: Any, schema: dict[str, Any]) -> None:
+    """The part of JSON Schema that this lab needs: names, required ones, simple types."""
+    if not isinstance(arguments, dict):
+        raise ValueError("the arguments have to be a JSON object")
+    known = schema.get("properties", {})
+    for name in schema.get("required", []):
+        if name not in arguments:
+            raise ValueError(f"the argument {name!r} is missing")
+    for name, value in arguments.items():
+        if name not in known:
+            raise ValueError(f"no argument {name!r}, there are: {', '.join(known) or 'none'}")
+        wanted = known[name]["type"]
+        # In Python, True is also the number 1. In JSON it is not.
+        fits = isinstance(value, TYPES[wanted]) and (wanted == "boolean" or not isinstance(value, bool))
+        if not fits:
+            raise ValueError(f"the argument {name!r} has to be of type {wanted}, not {json.dumps(value)}")

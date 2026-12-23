@@ -29,7 +29,9 @@ const LABS: Record<string, LabStatusInfo> = {
   'io-model': { status: 'partial', caveat: 'Partial: v0 to v2 are tested on macOS; the epoll path and the v3 io_uring server have never run on a real Linux machine.' },
   'kv-cache': { status: 'not-llm', caveat: 'Not an LLM KV cache: this lab is a Redis-style key-value cache. Use llm-inference for attention KV caching.' },
   'lora-finetune': { status: 'proof', caveat: 'It learns on a toy model of 4,096 weights; the GPT-2 path is tested on a tiny random GPT-2, not on the real weights.' },
+  'mcp-server': { status: 'proof', caveat: 'The GPU cluster behind its tools is invented, and one shared token opens every tool.' },
   'message-queue': { status: 'proof', caveat: 'Jobs are kept in memory on one machine, so a restart loses them.' },
+  'model-quantizer': { status: 'proof', caveat: 'It turns the small file back into floats before GPT-2 runs, so it shows size and quality, not speed.' },
   'pubsub': { status: 'proof', caveat: 'One broker with everything in memory, so a restart loses the messages.' },
   'speculative-decoding': { status: 'partial', caveat: 'Partial: the models are small tables over 14 words, and times are computed from set costs, so no real speedup is measured.' },
   'tcp-stack': { status: 'partial', caveat: 'Partial: the protocol is tested on a simulated network; the program for a real one, through a Linux TUN device, has never run.' },
@@ -38,10 +40,8 @@ const LABS: Record<string, LabStatusInfo> = {
 const REBUILT: Record<string, LabStatusInfo> = {
   'rag': { status: 'proof', caveat: '' },
   'embedding-pipeline': { status: 'proof', caveat: '' },
-  'mcp-server': { status: 'proof', caveat: '' },
   'transformer': { status: 'proof', caveat: '' },
   'llm-eval': { status: 'proof', caveat: 'The eval harness is real; the bundled server answers with a mock LLM.' },
-  'model-quantizer': { status: 'partial', caveat: 'Partial: sizes and GPT-2 weight error are measured; the perplexity figures are an illustration, not a measurement.' },
   'multimodal-server': { status: 'partial', caveat: 'Partial: every model call in this lab is a stub.' },
   'prompt-optimization': { status: 'partial', caveat: 'Partial: the optimizer runs against a mock LLM, so its accuracy numbers say nothing about real models.' },
 };

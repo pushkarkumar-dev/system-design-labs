@@ -1,72 +1,58 @@
 package dev.pushkar.mcp;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.ai.mcp.client.McpSyncClient;
-import org.springframework.ai.mcp.client.stdio.StdioClientTransport;
-import org.springframework.ai.mcp.client.stdio.ServerParameters;
+import io.modelcontextprotocol.client.transport.ServerParameters;
+import io.modelcontextprotocol.modern.McpSchema.ElicitResult;
+import io.modelcontextprotocol.modern.client.McpSyncClient;
+import io.modelcontextprotocol.modern.client.transport.HttpClientMcpTransport;
+import io.modelcontextprotocol.modern.client.transport.McpClientTransport;
+import io.modelcontextprotocol.modern.client.transport.McpHttpRequestCustomizer;
+import io.modelcontextprotocol.modern.client.transport.StdioMcpClientTransport;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
 
-import java.util.Arrays;
+import java.util.Map;
 
-/**
- * Auto-configuration for the MCP client.
- *
- * Creates a McpSyncClient connected to our Python MCP server via stdio transport.
- * The Python process is spawned as a subprocess; its stdin/stdout become the
- * MCP transport channel.
- *
- * Wiring:
- *   McpProperties   (from application.yml: mcp.server-command, mcp.working-dir)
- *   McpSyncClient   (Spring AI — handles the MCP protocol + stdio transport)
- *   McpClient       (our wrapper — list tools, call tools, read resources)
- */
-@Configuration
+/** Gives every application with this module on its classpath an {@link McpClient}. */
+@AutoConfiguration
 @EnableConfigurationProperties(McpProperties.class)
 public class McpAutoConfiguration {
 
-    private static final Logger log = LoggerFactory.getLogger(McpAutoConfiguration.class);
-
-    /**
-     * McpSyncClient configured with stdio transport pointing to our Python server.
-     *
-     * The ServerParameters builder sets:
-     *   command:  python3 (or the configured serverCommand)
-     *   args:     -m src.example_server (the Python MCP server module)
-     *   workDir:  labs/mcp-server (relative to repo root)
-     *
-     * McpSyncClient.Builder.build() runs the initialize handshake automatically.
-     * If the Python process fails to start, this bean creation throws an exception
-     * and the application fails to start — fail-fast is the correct behavior.
-     */
-    @Bean(destroyMethod = "close")
-    public McpSyncClient mcpSyncClient(McpProperties props) {
-        log.info("Connecting to MCP server via stdio: {} {}", props.getServerCommand(), props.getServerArgs());
-
-        String[] argsArray = props.getServerArgs().split("\\s+");
-
-        ServerParameters serverParams = ServerParameters.builder(props.getServerCommand())
-                .args(argsArray)
-                .build();
-
-        StdioClientTransport transport = new StdioClientTransport(serverParams);
-
-        McpSyncClient client = McpSyncClient.builder()
-                .transport(transport)
-                .build();
-
-        // Run the MCP initialize handshake
-        client.initialize();
-
-        log.info("MCP client initialized. Server: {}", client.getServerInfo().name());
-        return client;
+    /** Spring closes it at the end, and with it the server, if that is our child. */
+    @Bean
+    @ConditionalOnMissingBean
+    public McpClientTransport mcpTransport(McpProperties mcp) {
+        if (mcp.url() == null) {
+            var server = ServerParameters.builder(mcp.python())
+                    .args("-m", "src.example_server")
+                    .addEnvVar("PYTHONPATH", mcp.folder())
+                    .build();
+            return StdioMcpClientTransport.builder(server).start();
+        }
+        var http = HttpClientMcpTransport.builder(mcp.url());
+        if (mcp.token() != null) {
+            http.requestCustomizer(McpHttpRequestCustomizer.fromSync(
+                    (request, headers, context) -> headers.set("Authorization", "Bearer " + mcp.token())));
+        }
+        return http.build();
     }
 
-    /** High-level McpClient wrapper bean. */
+    /** As long as nobody can be asked, the answer to every question is no. */
     @Bean
-    public McpClient mcpClient(McpSyncClient syncClient) {
-        return new McpClient(syncClient);
+    @ConditionalOnMissingBean
+    public McpUser mcpUser() {
+        return question -> false;
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public McpClient mcpClient(McpClientTransport transport, McpUser user) {
+        McpSyncClient server = io.modelcontextprotocol.modern.client.McpClient.sync(transport)
+                .formElicitation(form -> user.agrees(form.message())
+                        ? ElicitResult.accept(Map.of())
+                        : ElicitResult.decline())
+                .build();
+        return new McpClient(server);
     }
 }

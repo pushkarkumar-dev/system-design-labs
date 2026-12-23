@@ -1,47 +1,24 @@
 package dev.pushkar.mcp;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 
 /**
- * Configuration properties for the MCP client.
+ * Where the MCP server is.
  *
- * Set these in application.yml:
- *   mcp:
- *     server-command: python
- *     server-args: -m src.example_server
- *     server-url: http://localhost:8080   # for HTTP transport
- *     transport: stdio                     # stdio or http
+ * <pre>
+ * mcp:
+ *   url: http://localhost:8080/mcp   # v1, v2 or v3 of this lab, already running
+ *   token: ...                       # if the server wants one
+ * </pre>
+ *
+ * Without a url, the server is started as a child of this program (v0): the module of
+ * the lab, with the folder that it lives in.
  */
 @ConfigurationProperties(prefix = "mcp")
-public class McpProperties {
-
-    /** Python executable (default: python3) */
-    private String serverCommand = "python3";
-
-    /** Arguments to the server command (default: -m src.example_server) */
-    private String serverArgs = "-m src.example_server";
-
-    /** HTTP server URL (for HTTP/SSE transport) */
-    private String serverUrl = "http://localhost:8080";
-
-    /** Transport type: "stdio" (subprocess) or "http" (remote server) */
-    private String transport = "stdio";
-
-    /** Working directory for the subprocess (default: labs/mcp-server) */
-    private String workingDir = "labs/mcp-server";
-
-    public String getServerCommand() { return serverCommand; }
-    public void setServerCommand(String serverCommand) { this.serverCommand = serverCommand; }
-
-    public String getServerArgs() { return serverArgs; }
-    public void setServerArgs(String serverArgs) { this.serverArgs = serverArgs; }
-
-    public String getServerUrl() { return serverUrl; }
-    public void setServerUrl(String serverUrl) { this.serverUrl = serverUrl; }
-
-    public String getTransport() { return transport; }
-    public void setTransport(String transport) { this.transport = transport; }
-
-    public String getWorkingDir() { return workingDir; }
-    public void setWorkingDir(String workingDir) { this.workingDir = workingDir; }
-}
+public record McpProperties(
+        String url,
+        String token,
+        @DefaultValue("python3") String python,
+        @DefaultValue("..") String folder
+) {}

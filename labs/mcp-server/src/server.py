@@ -1,137 +1,164 @@
-# server.py — McpServer unified class + transport factory.
-#
-# This is the public API for the MCP server framework. It wraps v0/v1/v2 behind
-# a single McpServer class that can run either stdio or HTTP transport based on
-# config.
-#
-# Usage:
-#   # stdio mode (for Claude Desktop / subprocess clients)
-#   server = McpServer(name="my-server", transport="stdio", roots=["/home/user/projects"])
-#   server.run()
-#
-#   # HTTP mode (for remote / multi-client scenarios)
-#   server = McpServer(name="my-server", transport="http", port=8080)
-#   server.run()
+"""What the server answers, and nothing about how the messages travel.
+
+All four versions use this class. They differ in how a message gets here (v0, v1) and in
+what a tool can do while it runs (v2, v3).
+
+A server offers three kinds of things. The difference is who picks them:
+- tools: the language model decides to call them
+- resources: the app attaches them, like files
+- prompts: the user picks them, like a menu
+"""
 
 from __future__ import annotations
 
 import sys
-from typing import Any
+import traceback
+from dataclasses import dataclass
+from pathlib import Path
+from string import Formatter
+from typing import Any, Awaitable, Callable
 
-from .v0_stdio import McpStdioServer, mcp_tool
-from .v1_http import McpHttpServer, create_app, mcp_prompt, mcp_resource
-from .v2_advanced import (
-    AuthMiddleware,
-    LoggingMiddleware,
-    McpMiddleware,
-    McpServer as _McpServerV2,
-)
+from src.protocol import BAD_PARAMS, NO_METHOD, OUR_FAULT, VERSION
+from src.protocol import Refused, answer, check, look_at_meta, refusal
+
+# The lists of this server never change, so everybody may keep them for an hour.
+KEEP = {"ttlMs": 3_600_000, "cacheScope": "public"}
 
 
-class McpServer:
-    """
-    Unified MCP server class. Delegates to the appropriate transport.
+@dataclass
+class Tool:
+    function: Callable[..., Awaitable[str]]  # gets the call and the arguments, gives back a text
+    schema: dict[str, Any]
 
-    Parameters:
-        name:        Server name (reported in initialize response)
-        version:     Server version string
-        transport:   "stdio" or "http"
-        port:        HTTP port (default 8080, only used when transport="http")
-        roots:       List of filesystem root paths the server accesses
-        auth_token:  Bearer token for HTTP transport auth (None = no auth)
-        debug:       Enable request/response logging middleware
-    """
+    def describe(self) -> dict[str, Any]:
+        return {
+            "name": self.function.__name__,
+            "description": self.function.__doc__,
+            "inputSchema": self.schema,
+        }
 
-    def __init__(
-        self,
-        name: str = "mcp-server",
-        version: str = "0.1.0",
-        transport: str = "stdio",
-        port: int = 8080,
-        roots: list[str] | None = None,
-        auth_token: str | None = None,
-        debug: bool = False,
-    ) -> None:
-        self.transport = transport
-        self.port = port
-        self.name = name
-        self.version = version
 
-        # Build middleware list
-        middlewares: list[McpMiddleware] = []
-        self._logging_middleware: LoggingMiddleware | None = None
-        self._auth_middleware: AuthMiddleware | None = None
+@dataclass
+class Text:
+    """A resource or a prompt: a text with a name."""
 
-        if auth_token:
-            self._auth_middleware = AuthMiddleware(auth_token)
-            middlewares.append(self._auth_middleware)
+    name: str
+    description: str
+    text: str
 
-        if debug:
-            self._logging_middleware = LoggingMiddleware()
-            middlewares.append(self._logging_middleware)
 
-        # Create the v2 server (has all capabilities)
-        self._server = _McpServerV2(
-            name=name,
-            version=version,
-            roots=roots or [],
-            middlewares=middlewares,
-        )
+class Call:
+    """What a tool can do while it runs. In v0 and v1 that is nothing."""
 
-    def run(self) -> None:
-        """Start the server using the configured transport."""
-        if self.transport == "stdio":
-            self._run_stdio()
-        elif self.transport == "http":
-            self._run_http()
-        else:
-            raise ValueError(f"Unknown transport: {self.transport!r}. Use 'stdio' or 'http'.")
+    async def progress(self, done: int, total: int) -> None:
+        """Says how far we are. Nobody hears it before v2."""
 
-    def _run_stdio(self) -> None:
-        """Run the stdio transport loop (blocking)."""
-        import json
+    async def ask(self, question: str) -> bool:
+        """Asks the user. Before v3 there is no way to do that, so the tool just goes on."""
+        return True
 
-        while True:
-            try:
-                line = sys.stdin.readline()
-                if not line:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
 
-                message = json.loads(line)
-                response = self._server.handle(message)
-                if response is not None:
-                    sys.stdout.write(response.to_json() + "\n")
-                    sys.stdout.flush()
+class Server:
+    def __init__(self, tools: list[Tool], resources: list[Text] = [], prompts: list[Text] = [], folder: Path = Path(".")):
+        self.tools = {tool.function.__name__: tool for tool in tools}
+        self.resources = {resource.name: resource for resource in resources}
+        self.prompts = {prompt.name: prompt for prompt in prompts}
+        self.folder = folder.resolve()  # the only place where a tool may read
+        self.methods = {
+            "server/discover": self.discover,
+            "tools/list": self.list_tools,
+            "tools/call": self.call_tool,
+            "resources/list": self.list_resources,
+            "resources/read": self.read_resource,
+            "prompts/list": self.list_prompts,
+            "prompts/get": self.get_prompt,
+        }
 
-            except KeyboardInterrupt:
-                break
-            except Exception as exc:
-                import traceback
-                msg = json.dumps({"jsonrpc": "2.0", "id": None,
-                                  "error": {"code": -32603, "message": str(exc)}})
-                sys.stdout.write(msg + "\n")
-                sys.stdout.flush()
-
-    def _run_http(self) -> None:
-        """Run the HTTP/SSE transport via uvicorn (blocking)."""
+    async def handle(self, message: dict[str, Any], call: Call) -> dict[str, Any] | None:
+        """One message in, one answer out. A notification gets none."""
+        if "id" not in message:
+            return None
+        params = message["params"]
         try:
-            import uvicorn
-        except ImportError as exc:
-            raise ImportError("uvicorn is required for HTTP transport: pip install uvicorn") from exc
+            look_at_meta(params)
+            method = self.methods.get(message["method"])
+            if method is None:
+                raise Refused(NO_METHOD, f"no method {message['method']!r}")
+            result = await method(params, call)
+        except Refused as refused:
+            return refusal(message, refused)
+        except Exception:
+            # The client learns that it was us, and nothing about our files and lines.
+            traceback.print_exc(file=sys.stderr)
+            return refusal(message, Refused(OUR_FAULT, "something went wrong in the server"))
+        return answer(message, result)
 
-        app, _ = create_app(self._server, auth_middleware=self._auth_middleware)
-        uvicorn.run(app, host="0.0.0.0", port=self.port, log_level="info")
+    # ---- the methods ----
 
-    @property
-    def request_log(self) -> list[dict]:
-        """Return the logging middleware's request log (empty if debug=False)."""
-        if self._logging_middleware:
-            return self._logging_middleware.log
-        return []
+    async def discover(self, params: dict, call: Call) -> dict:
+        can = {"tools": {}, "resources": {}, "prompts": {}}
+        return {"supportedVersions": [VERSION], "capabilities": can, **KEEP}
 
-    def handle(self, message: dict) -> Any:
-        """Directly handle a message (useful for testing)."""
-        return self._server.handle(message)
+    async def list_tools(self, params: dict, call: Call) -> dict:
+        return {"tools": [tool.describe() for tool in self.tools.values()], **KEEP}
+
+    async def call_tool(self, params: dict, call: Call) -> dict:
+        tool = pick(self.tools, params.get("name"), "tool")
+        arguments = params.get("arguments", {})
+        try:
+            check(arguments, tool.schema)
+            arguments = self.stay_inside(arguments, tool.schema)
+            text, failed = await tool.function(call, **arguments), False
+        except Refused:
+            raise
+        except Exception as error:
+            # Not an error of the protocol: the model reads this and can correct itself.
+            text, failed = str(error), True
+        return {"content": [{"type": "text", "text": text}], "isError": failed}
+
+    def stay_inside(self, arguments: dict[str, Any], schema: dict[str, Any]) -> dict[str, Any]:
+        """Every argument that the schema calls a path has to lie in our folder. The tool gets
+        the real place, after ".." and links, and never the text that the model wrote."""
+        checked = dict(arguments)
+        for name, value in arguments.items():
+            if schema["properties"][name].get("format") == "path":
+                real = (self.folder / value).resolve()
+                if not real.is_relative_to(self.folder):
+                    raise ValueError(f"{value} is outside the folder of this server")
+                checked[name] = real
+        return checked
+
+    async def list_resources(self, params: dict, call: Call) -> dict:
+        found = [{"uri": r.name, "name": r.description, "mimeType": "text/plain"} for r in self.resources.values()]
+        return {"resources": found, **KEEP}
+
+    async def read_resource(self, params: dict, call: Call) -> dict:
+        resource = pick(self.resources, params.get("uri"), "resource")
+        return {"contents": [{"uri": resource.name, "mimeType": "text/plain", "text": resource.text}], **KEEP}
+
+    async def list_prompts(self, params: dict, call: Call) -> dict:
+        found = [
+            {"name": p.name, "description": p.description, "arguments": [{"name": name, "required": True} for name in blanks(p.text)]}
+            for p in self.prompts.values()
+        ]
+        return {"prompts": found, **KEEP}
+
+    async def get_prompt(self, params: dict, call: Call) -> dict:
+        prompt = pick(self.prompts, params.get("name"), "prompt")
+        given = params.get("arguments", {})
+        for name in blanks(prompt.text):
+            if name not in given:
+                raise Refused(BAD_PARAMS, f"the argument {name!r} is missing")
+        text = prompt.text.format(**given)
+        return {"messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
+
+
+def pick(things: dict[str, Any], name: Any, kind: str) -> Any:
+    if name not in things:
+        raise Refused(BAD_PARAMS, f"no {kind} {name!r}")
+    return things[name]
+
+
+def blanks(text: str) -> list[str]:
+    """The names in curly brackets."""
+    return [name for _, name, _, _ in Formatter().parse(text) if name]
