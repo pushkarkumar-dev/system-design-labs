@@ -87,15 +87,15 @@ export function createStage(canvas, o) {
     const head = pos(clamp(q, 0, 1), lift, [0, 0]); if (!head.seen) return; const z = Math.max(11.2, fs * 1.02);
     if (trip.what === 'page' && trip.n === 1) { g.fillStyle = PAPER; g.beginPath(); g.roundRect(head.x - z * 1.25, head.y - z * .8, z * 2.5, z * 1.6, 3); g.fill(); g.font = `800 ${z}px ${MONO}`; g.textAlign = 'center'; g.fillStyle = INK; g.fillText(score(trip.score), head.x, head.y + z * .36); }
     else if (trip.what === 'purge') { if (trip.to === 'region' || trip.to === 0) plate('forget', head.x, head.y - z * .9, z * .92, PINK, BLOOD); }
-    else if (trip.n > 1 && q > .08 && q < .8) plate(trip.what === 'page' ? `${trip.n} pages` : `${trip.n} questions`, head.x, head.y - z * 1.3, z, SHADE, '#E3E8EC');
+    else if (trip.n > 1 && q > .08 && q < .8) { const text = trip.what === 'page' ? `${trip.n} pages` : `${trip.n} questions`, box = P().home; g.font = `700 ${z}px Archivo`; const half = g.measureText(text).width / 2 + z * .5, low = head.y - z * 2.1 < api.Y(box[1] + box[3]); plate(text, low ? Math.max(head.x, api.X(box[0] + box[2]) + half + 5) : head.x, head.y - z * 1.3, z, SHADE, '#E3E8EC'); }
   }
   /* ---------- the panels ---------- */
   function home(G, s, t) {
     const { g, X, Y, U, V, words, plate, fs, pad } = api, [x0, y0, w0, h0] = P().home, x = X(x0), y = Y(y0), w = U(w0), h = V(h0), k = pad.k, down = at(s.world.downs, t), asked = (s.world.dropped || 0) + s.world.asks.filter((a) => a <= t).length, small = pad.narrow;
     g.beginPath(); g.roundRect(x, y, w, h, 8 * k); g.fillStyle = 'rgba(7,13,20,.86)'; g.fill(); g.lineWidth = s.focus === 'server' ? 2.6 : 1.2; g.strokeStyle = s.focus === 'server' ? YELLOW : 'rgba(150,182,214,.4)'; g.stroke();
     const p = G.on(HOME); g.setLineDash([3, 4]); g.strokeStyle = 'rgba(190,214,238,.55)'; g.lineWidth = 1.2; g.beginPath(); g.moveTo(x + w, y + h * .5); g.lineTo(p.x - 9 * k, p.y - 14 * k); g.stroke(); g.setLineDash([]);
-    const z = Math.max(11.2, fs); words('Lisbon', x + w / 2, y + z * 1.35, 700, z, PAPER, 'center'); if (down) plate('down', x + w / 2, y + z * 2.3, Math.max(11.5, z), PINK, BLOOD); else if (!small) words('knows the score', x + w / 2, y + z * 2.6, 500, z * .95, SOFT, 'center');
-    const big = clamp(h * (small ? .24 : .19), 17, 46), sy = y + h * (small ? .53 : .56); g.font = `800 ${big}px ${MONO}`; g.textAlign = 'center'; g.fillStyle = down ? '#7D8894' : PAPER; g.fillText(score(at(s.world.scores, t)), x + w / 2, sy);
+    const z = Math.max(11.2, fs); words('Lisbon', x + w / 2, y + z * 1.35, 700, z, PAPER, 'center'); if (down) plate('down', x + w / 2, small ? y + h * .45 : y + z * 2.3, Math.max(11.5, z), PINK, BLOOD); else if (!small) words('knows the score', x + w / 2, y + z * 2.6, 500, z * .95, SOFT, 'center');
+    const big = clamp(h * (small ? .24 : .19), 17, 46), sy = y + h * (small ? .53 : .56); g.font = `800 ${big}px ${MONO}`; g.textAlign = 'center'; g.fillStyle = down ? '#7D8894' : PAPER; if (!(small && down)) g.fillText(score(at(s.world.scores, t)), x + w / 2, sy);
     const num = clamp(h * .14, 14, 30), by = y + h - (small ? 8 : 12) * k; g.fillStyle = 'rgba(150,182,214,.25)'; g.fillRect(x + 8 * k, by - num * 1.25, w - 16 * k, 1);
     const label = small ? 'asked' : 'times asked'; g.font = `500 ${z}px Archivo`; const lw = g.measureText(label).width; g.font = `800 ${num}px ${MONO}`; const nw = g.measureText(String(asked)).width, left = x + w / 2 - (lw + nw + 7) / 2;
     words(String(asked), left, by, 800, num, asked > 1 ? rgba(ASK) : PAPER, 'left', MONO); words(label, left + nw + 7, by, 500, z, SOFT);

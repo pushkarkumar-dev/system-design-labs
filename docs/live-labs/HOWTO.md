@@ -25,7 +25,7 @@ A visitor opens the page and something happens at once. They guess what comes ne
 | `src/live/labs/<slug>/live.js` | The same system under traffic, and what breaks it |
 | `src/live/labs/<slug>/code.js` | Which lines of the lab's source the page shows |
 | `src/live/labs/<slug>/check.mjs` | Cases that the lab's real code has to agree with |
-| `src/content/labs/<slug>.mdx` | The text below |
+| `src/content/labs/<slug>.mdx` | The text: the idea from zero, then everything about building it |
 
 Each JavaScript file starts with a comment that says what it is for. Compact code is fine, as in the log's files.
 
@@ -130,9 +130,9 @@ end = { say: '<b>No broken promise.</b> But the queue grows.', go: 'Next: v2, sh
 
 ## The text below
 
-900 to 1,500 words. What the machine shows, the text does not say again. Chapters (`##`), always these and in this order:
+1,600 to 2,600 words. Chapters (`##`), always these and in this order:
 
-1. `<Tldr>` with 5 to 7 points: this becomes the tab "In short".
+1. **What is …?** The idea from zero, see below. It is the first thing a visitor reads, and its start stands beside the machine in the tab "Idea".
 2. **Run it on your computer:** clone, test, demo, with the real output.
 3. **Write it yourself:** one `###` for each version: which function to write, in which file, which test turns green. One `<Pitfall title="…">` where people really fall in.
 4. **Test yourself:** 4 to 6 `<Curveball question="…">`, the kind an interviewer asks next.
@@ -140,11 +140,30 @@ end = { say: '<b>No broken promise.</b> But the queue grows.', go: 'Next: v2, sh
 6. **What the toy leaves out:** a table with at least five rows.
 7. **Where to go deeper:** real systems to read, and the next labs.
 
+- After the first chapter: what the machine shows, the text does not say again.
 - At most 300 words in a row without code, a table, a picture or a question.
 - Plain English, short sentences. No dashes, no "just", "simply" or "obviously", no advertising.
 - **A number is measured (machine, date, command) or it is not there.** Facts about real systems have a link to the source, and you have read it.
 - "What surprised me" is the owner's: leave the hidden note where the log has it.
 - In the front matter: true line counts, `updatedAt`, `benchmarks: []` unless a row has a machine and a date.
+
+## The first chapter: the idea from zero
+
+The animation is not enough. Many visitors have never heard of the topic. This chapter is for them: they read it in five minutes and can then explain the idea to a friend. The Write-Ahead Log is the pattern.
+
+Its name is a question: `## What is a write-ahead log?` Then, 500 to 1,000 words in this order:
+
+- **The answer first**, in two to four plain sentences without a heading: what it is, what it does, and what you get from it. No technical word that is not explained in the same sentence. The tab "Idea" shows exactly this.
+- `### Why you need it`: a scene from daily life, the same one as in the machine, with the same people and numbers. First the simple way, then what goes wrong with it.
+- `### How it works`: step by step, one worked example with small numbers that a reader can follow in their head. One or two more headings are fine when the lab has a second idea ("What happens after a crash").
+- `### What each version solves`: a table with v0 to v3, what is new, and what is still wrong.
+- `### Words you need`: `<Words>` with 5 to 14 entries, `- **Record**: one line in the log.` Every technical word of the stories and of this chapter is in it, in words that need no other technical word. It stands beside the machine too.
+- `### Where you meet it`: two to four real systems, each with a link to a page that says so and that you have read. Then the interview question that this idea answers.
+- `<Tldr>` with 5 to 7 points as the end.
+
+**Pictures come from the machine:** `<Look v={1} from="Cem pays 12" to="The torn piece" />` on a line of its own shows some steps of a story, and plays them in place. `from` and `to` are the first words of the sentences of two steps. Two to five for each lab, 2 to 6 steps each, right after the paragraph that explains them. On a big screen the picture stands beside the text, so the text never says "below" and never ends with a colon before it.
+
+Short sentences, at most 14 words on average. Tables have at most three columns here, because of the phones.
 
 ## Does the page do what the code does?
 

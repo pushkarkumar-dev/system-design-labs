@@ -10,7 +10,7 @@ export const lab = {
   versions: [
     { name: 'memory only', say: 'Documents with any fields, held in the memory of the program.' },
     { name: 'a file', say: 'The documents are written to a file as typed bytes. A find reads all of them.' },
-    { name: 'an index', say: 'A second list, sorted by the value. A find reads only what is on it.' },
+    { name: 'an index', say: 'A second list, with a tab for each value. A find reads only what is behind it.' },
     { name: 'the shortest list', say: 'With two lists that fit, it asks how long each is and takes the shorter.' },
   ],
   code: CODE, pieces: PIECES, stage: createStage, stories,

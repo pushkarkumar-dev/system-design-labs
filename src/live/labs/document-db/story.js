@@ -74,7 +74,7 @@ function v1() {
   };
 }
 
-/* ---------- v2: a second list, sorted by the value ---------- */
+/* ---------- v2: a second list, with a tab for each value ---------- */
 function v2() {
   const store = start(2), shapes = wallOf(store);
   store.createIndex('city');
@@ -86,7 +86,7 @@ function v2() {
   const activeTabs = tabs(store, 'active', { pick: true }), limaNow = tabs(store, 'city'), base = { shapes, stone: true };
   return {
     steps: [
-      { key: true, say: 'Nia asks for Lima again. This time there is a second list, sorted by city: an **index**.', at: ['v2-build', 'index.add('], sound: 'ride', view: { ...base, q: who(words({ city: 'Lima' })), registers: [fresh], build: true } },
+      { key: true, say: 'Nia asks for Lima again. This time there is a second list, with a tab for each city: an **index**.', at: ['v2-build', 'index.add('], sound: 'ride', view: { ...base, q: who(words({ city: 'Lima' })), registers: [fresh], build: true } },
       { say: 'Each tab holds the numbers of its members. Under **Lima** there are three: 1, 388 and 731.', at: ['v2-build', 'value) = document.get'], sound: 'step', view: { ...base, q: who(words({ city: 'Lima' })), registers: [cityTabs], threads: { field: 'city', v: 'Lima', ids: lima.read }, hot: lima.read } },
       { key: true, say: `The find opens one tab and reads only those. **Read ${lima.read.length}, found ${lima.found.length}.**`, at: ['v2-list', 'found.read += 1'], sound: 'yes', view: { ...base, q: who(words({ city: 'Lima' })), registers: [cityTabs], threads: { field: 'city', v: 'Lima', ids: lima.read }, ...seen(lima, 'city') } },
       { say: 'A save has to keep the list right, too. Ana moves to Rome: her number **leaves Lima** and goes under Rome.', at: ['v2-save', 'index.remove('], sound: 'step', view: { ...base, registers: [moved], threads: { field: 'city', v: 'Rome', ids: [1] }, hot: [1], marks: [{ id: 1, text: 'Ana' }] } },

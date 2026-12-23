@@ -42,9 +42,9 @@ export function createStage(canvas, o = {}) {
   /* the point that is being written, in words */
   function card(api, x, y, w, h) {
     const { g, pad, view, words, fs } = api, c = view.ts.card, k = pad.k; if (!c) return; panel(g, x, y, w, h, k);
-    const big = clamp(h * .3, 13, 30 * k), small = Math.max(11, fs * .92), note = c.note && h > big + small * 2.6;
+    const big = clamp(h * .3, 13, 30 * k), small = Math.max(11, fs * .92), note = c.note && h * .56 > small * 3, second = !note && c.bad ? c.note : c.time;
     words(c.value, x + w / 2, y + h * (note ? .44 : .5), 800, big, rgba(blend(VALUE, WHITE, .35)), 'center');
-    words(c.time, x + w / 2, y + h * (note ? .44 : .5) + small * 1.35, 600, small, rgba(blend(TIME, WHITE, .3)), 'center');
+    words(second, x + w / 2, y + h * (note ? .44 : .5) + small * 1.35, 600, small, rgba(blend(TIME, WHITE, .3)), 'center');
     if (note) words(c.note, x + w / 2, y + h - small * .5, 500, small, SOFT, 'center');
   }
 

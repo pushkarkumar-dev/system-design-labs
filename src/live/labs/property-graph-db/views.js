@@ -9,7 +9,7 @@ export function squareView(l, town, sq, { press = false, start = 0, picking = fa
     const owner = mine[e.from]++, [x, y] = l.people[e.from], size = own ? [l.piece.w, l.piece.h] : [l.list.w, l.list.h - .06];
     bricks.push({
       k: 'e' + e.id, size, at: own ? [x - l.piece.w / 2, y + l.piece.down + owner * l.piece.h] : [l.list.at[0], l.list.at[1] + i * l.list.h],
-      text: own ? `knows ${NAMES[e.to]}` : `${NAMES[e.from]} knows ${NAMES[e.to]}`, short: own ? NAMES[e.to] : `${NAMES[e.from]}, ${NAMES[e.to]}`,
+      text: own ? `knows ${NAMES[e.to]}` : l.narrow ? `${NAMES[e.from]}, ${NAMES[e.to]}` : `${NAMES[e.from]} knows ${NAMES[e.to]}`, short: own ? NAMES[e.to] : `${NAMES[e.from]}, ${NAMES[e.to]}`,
       enter: fresh ? 'drop' : undefined, press: press ? 'cut:' + e.id : undefined,
     });
   });

@@ -8,6 +8,7 @@
      the missions   the changed line breaks a promise when the steps in `solve` are taken, and the untouched code never does.
                     No button wins a mission by breaking the untouched code as well
      the text       at most 300 words in a row without code, a table, a picture or a question; no number without a machine and a date
+     the idea       the first chapter explains it from zero: tools/labs/idea.mjs
      its own        src/live/labs/<slug>/check.mjs, for example cases that the lab's real code has to agree with (--write renews them)
    --prove breaks every lab on purpose in memory and fails when nobody notices. */
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
@@ -15,6 +16,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import yaml from 'js-yaml';
 import { fakeBrowser, fakeCanvas } from './labs/canvas.mjs';
+import { idea } from './labs/idea.mjs';
 import { readCode } from '../src/lib/live/code.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..'), args = process.argv.slice(2), write = args.includes('--write'), prove = args.includes('--prove'), wanted = args.filter((a) => !a.startsWith('--'));
@@ -119,7 +121,7 @@ function text(fail, lab, slug) {
 /* ---------- all labs ---------- */
 async function check(slug, change = null, only = null) {
   const errors = [], seen = new Set(), fail = (where, what) => { const key = where.replace(/ on .*/, '') + what; if (!seen.has(key)) { seen.add(key); errors.push(`${where}: ${what}`); } }; let { lab } = await import(pathToFileURL(join(labsDir, slug, 'lab.js'))); if (change) lab = change(lab); let total = 0;
-  for (const [name, run] of Object.entries({ shape: () => shape(fail, lab, slug), source: () => source(fail, lab, slug), stories: () => stories(fail, lab, change ? [ROOMS[0]] : ROOMS), traffic: () => traffic(fail, lab), guesses: () => guesses(fail, lab), missions: () => missions(fail, lab), text: () => { total = text(fail, lab, slug); } })) if (!only || only === name) try { run(); } catch (e) { fail(name, e.stack.split('\n').slice(0, 3).join(' ')); }
+  for (const [name, run] of Object.entries({ shape: () => shape(fail, lab, slug), source: () => source(fail, lab, slug), stories: () => stories(fail, lab, change ? [ROOMS[0]] : ROOMS), traffic: () => traffic(fail, lab), guesses: () => guesses(fail, lab), missions: () => missions(fail, lab), text: () => { total = text(fail, lab, slug); }, idea: () => { const body = readFileSync(join(content, slug + '.mdx'), 'utf8').replace(/^---\n[\s\S]*?\n---\n/, ''); idea(fail, lab, body, { painter, picture }); } })) if (!only || only === name) try { run(); } catch (e) { fail(name, e.stack.split('\n').slice(0, 3).join(' ')); }
   const own = join(labsDir, slug, 'check.mjs'); if (!change && existsSync(own)) try { await (await import(pathToFileURL(own))).default({ lab, fail, write, root }); } catch (e) { fail('check.mjs', e.stack.split('\n').slice(0, 3).join(' ')); } return { errors, total };
 }
 /* what a careless hand could do to a lab. Each of them has to be noticed */
@@ -134,6 +136,7 @@ const HANDS = [
   ['a sentence that is too long, with an arrow', 'stories', (lab) => step(lab, (x, i) => i === 1 && { ...x, say: x.say + ' → ' + 'and so on '.repeat(14) })],
   ['a machine that stops with an error', 'traffic', (lab) => ({ ...lab, live: (o) => { const m = lab.live(o), tick = m.tick; let t = 0; m.tick = (dt) => { if ((t += dt) > 3) throw new Error('on purpose'); tick(dt); }; return m; } })],
   ['a question that comes back after every answer', 'guesses', (lab) => ({ ...lab, live: (o) => { const m = lab.live(o), tell = m.tell; let hurt = false; for (const h of lab.harm) { const f = m[h.id]; m[h.id] = (...a) => { hurt = true; return f.apply(m, a); }; } m.tell = (c) => { const t = tell.call(m, c); return hurt && c.guessing ? { ...t, text: 'What will happen now?', ask: true, acts: [['Yes', () => {}], ['No', () => {}]] } : t; }; return m; } })],
+  ['a picture in the text whose steps are gone', 'idea', (lab) => step(lab, (x) => ({ ...x, say: 'Now ' + x.say }))],
   ['words that hang out of the picture', 'stories', (lab) => ({ ...lab, stage: (c, o) => { const s = lab.stage(c, o), get = c.getContext('2d'), set = s.set; s.set = (...a) => { set(...a); get.words = []; }; const fill = get.fillText.bind(get); let n = 0; get.fillText = (t, x, y) => fill(t, x + c.width * [.3, .45, .6][n++ % 3], y); return s; } })],
 ];
 

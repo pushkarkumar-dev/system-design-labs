@@ -40,7 +40,7 @@ function episode(version) {
     if (now.piles) for (const w of KINDS) { const n = WORDS.filter((x) => x === w).length, [px, py] = home(w); labels.push({ k: 'x' + w, at: [px + .04, py - (n > 1 ? .52 : .14)], text: n > 1 ? `${n} times` : 'once', align: 'left', tone: n > 1 ? 'gold' : 'plain' }); }
 
     /* at the bottom, what goes into the model: one place for each token, or the new message, or how much work it was */
-    const B = slim ? { x: .22, y: 4.62, w: .52 } : { x: 2.95, y: 5.62, w: .62 };
+    const B = slim ? { x: .22, y: version ? 4.62 : 4.95, w: .52 } : { x: 2.95, y: 5.62, w: .62 };
     if (!slim) boxes.push({ k: 'model', at: [1.4, 6.2], kind: 'brain', name: 'The model', act: now.act ?? .25, tag: now.tag });
     if (now.news) {
       let x = B.x; labels.push({ k: 'newsname', at: [x, B.y - .2], text: now.newsName || 'A new message', align: 'left', tone: 'plain' });

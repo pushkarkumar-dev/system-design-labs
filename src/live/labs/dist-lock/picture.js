@@ -15,7 +15,7 @@ export function scene(s) {
       const y = row(i); boxes.push({ k: p.id, at: [D.person[0], y], kind: 'person', size: narrow ? .78 : 1, name: NAME[p.id], off: p.state !== undefined, tag: p.state === 'asleep' && !narrow ? ['asleep', 'dark'] : p.state === 'crashed' ? ['crashed', 'bad'] : undefined, press: p.press });
       if (p.slip) bricks.push({ k: `slip_${p.id}`, at: [D.slip[0], y - D.slip[1] - (narrow ? .1 : 0)], size: [D.slip[2], D.slip[3]], text: p.slip[0], short: p.slip[1] ?? p.slip[0], hurt: p.bad ? 1 : 0, enter: 'drop' });
     });
-    boxes.push({ k: 'hook', at: D.hook, kind: 'hook', name: 'Lock server', short: 'Locks', focus: s.focus === 'hook' });
+    boxes.push({ k: 'hook', at: D.hook, kind: 'hook', name: narrow && people.length > 2 ? 'Locks' : 'Lock server', short: 'Locks', focus: s.focus === 'hook' });
     for (const key of bank.keys()) {
       if (key.on !== 'hook' && !people.some((p) => p.id === key.on)) continue;
       const at = key.on === 'hook' ? [D.hook[0], D.hook[1] + .02] : [D.hand, row(seat(key.on)) + .02];

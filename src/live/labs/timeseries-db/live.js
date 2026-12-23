@@ -112,7 +112,7 @@ export function createLive({ version = 0, signal = 'same', how = {}, same = null
     const bitsSoFar = skip + strips.reduce((s, q) => s + q.t.length + q.v.length, 0);
     return { size, quick: true, ts: {
       curve: { pts: shownPoints.map((q) => [q.i - base, q.p.value]), slots, y: [lo - margin, hi + margin], now: shownPoints.at(-1).i - base, gaps, tags: tags.slice(-1) },
-      card: { value: Math.abs(now.value) < 1 && now.value !== 0 ? String(Math.round(now.value * 1000) / 1000) : String(now.value), time: clock(now.time), note: last.good ? '' : 'reads back wrong' },
+      card: { value: Math.abs(now.value) < 1 && now.value !== 0 ? String(Math.round(now.value * 1000) / 1000) : String(now.value), time: clock(now.time), note: last.good ? '' : 'reads back wrong', bad: !last.good },
       rows: [row('time', last.packed.time, { bad: !last.good }), row('value', last.packed.value)],
       wall: { strips: strips.slice(), skip, total: bitsWord(bitsSoFar), per: per(bitsSoFar, n), fresh, bad: wrong > 0 },
     } };

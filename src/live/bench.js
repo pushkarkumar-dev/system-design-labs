@@ -1,12 +1,12 @@
 /* The top of a lab page: watch one version step by step (or guess first), put it under traffic and break it, take a mission.
    Copied from pushkar1005.github.io, system-design/src/live/bench.js, and changed for labs. The marked line of code comes
    from dsa-assets/run/app.js there. Nothing in this file knows what a lab does: that is in labs/<slug>/lab.js. */
+import { ICON, looks } from './look.js';
 import { createSound } from './sound.js';
 
 const LABS = import.meta.glob('./labs/*/lab.js');
 const $ = (id) => document.getElementById(id);
 const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;'), rich = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
-const ICON = { play: '<svg viewBox="0 0 18 18" aria-hidden="true"><path d="M4 2l12 7-12 7z"/></svg>', pause: '<svg viewBox="0 0 18 18" aria-hidden="true"><path d="M3 2h4v14H3zM11 2h4v14h-4z"/></svg>' };
 /* the right button, but this time nothing broke: some mistakes only show at the wrong moment */
 const CLOSE = 'Nothing broke this time, but you are close. Press it again, at another moment or with another answer.';
 const TICK = '<svg class="tick" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6.4l2.8 2.8L10 3.4"/></svg><span class="vh">, solved</span>';
@@ -16,7 +16,7 @@ export async function mount() {
   const root = $('bench'); if (!root) return; const slug = root.dataset.slug, { lab } = await LABS[`./labs/${slug}/lab.js`]();
   const calm = matchMedia('(prefers-reduced-motion: reduce)').matches, all = (q, el = root) => [...el.querySelectorAll(q)], on = (el, ev, fn) => el.addEventListener(ev, fn);
   const stage = lab.stage($('liveStage'), { calm }), sound = createSound(), last = lab.versions.length - 1, told = {}, harms = new Set(lab.harm.map((h) => h.id));
-  let mode = 'follow', open = 'Code', v = 0, story = null, step = 0, playing = false, wait = 0, speed = 1, ended = false, ringing = 0;
+  let mode = 'follow', open = 'Idea', v = 0, story = null, step = 0, playing = false, wait = 0, speed = 1, ended = false, ringing = 0;
   const steps = () => story.steps, phone = () => innerWidth <= 640, up = () => { if (phone()) scrollTo({ top: $('tabs').getBoundingClientRect().top + scrollY - 6, behavior: calm ? 'auto' : 'smooth' }); };
   const books = $('books'), here = books.querySelector('[aria-current]'); if (here) books.scrollLeft = here.offsetLeft - books.offsetLeft - 48;
 
@@ -110,12 +110,14 @@ export async function mount() {
   function hint(yes, words = task.m.hint) { const t = root.querySelector(`.task[data-of="${task.i}"] .tip`), p = t.querySelector('p'); p.textContent = yes ? words : ''; t.querySelector('button').setAttribute('aria-expanded', String(yes)); }
 
   /* ---------- tabs ---------- */
-  const TABS = ['Code', 'Break', 'Mission', 'Short'];
+  const TABS = ['Idea', 'Code', 'Break', 'Mission'];
   function tab(name) {
-    for (const n of TABS) { const t = $('tab' + n); t.setAttribute('aria-selected', String(n === name)); t.tabIndex = n === name ? 0 : -1; $('pane' + n).hidden = n !== name; } root.dataset.tab = name.toLowerCase(); const was = open; open = name; if (name === 'Short') { play(false); return; } if (name === was) return;
+    for (const n of TABS) { const t = $('tab' + n); t.setAttribute('aria-selected', String(n === name)); t.tabIndex = n === name ? 0 : -1; $('pane' + n).hidden = n !== name; } root.dataset.tab = name.toLowerCase(); const was = open; open = name; if (name === was) return;
+    /* the idea is there to look something up: the machine goes on with what it does */
+    if (name === 'Idea') { if (phone()) $('paneIdea').scrollIntoView({ block: 'nearest', behavior: calm ? 'auto' : 'smooth' }); return; }
     const before = mode; mode = name === 'Code' ? 'follow' : 'break'; root.dataset.mode = mode; $('deckFollow').hidden = mode !== 'follow'; $('deckBreak').hidden = mode === 'follow'; $('made').textContent = $('made').dataset[mode]; if (task && name !== 'Mission') { leave(); if (name === 'Break') run(); }
     if (mode === 'break') { play(false); ask = null; $('now').textContent = ''; if (before !== 'break') { run(); up(); } if (name === 'Mission' && !task) { const first = lab.missions.findIndex((_, k) => !solved()[k]); start(Math.max(0, first)); } }
-    else if (before !== 'follow') { sound.quiet(); machine = null; show(v); }
+    else if (before !== 'follow') { sound.quiet(); machine = null; show(v); } else if (!ask) light(steps()[step].at);
   }
   TABS.forEach((n) => on($('tab' + n), 'click', () => tab(n)));
   on($('tabs'), 'keydown', (e) => { const i = TABS.findIndex((n) => $('tab' + n) === document.activeElement); if (i < 0 || !/Arrow(Left|Right)/.test(e.key)) return; const n = TABS[(i + (e.key === 'ArrowRight' ? 1 : TABS.length - 1)) % TABS.length]; tab(n); $('tab' + n).focus(); e.stopPropagation(); });
@@ -140,9 +142,6 @@ export async function mount() {
   });
   /* on a small phone the lower part of the picture hides behind the controls: whoever uses them gets to see all of it */
   on(root, 'click', (e) => { if (!phone() || !e.target.closest('.deck, .vers')) return; const pic = root.querySelector('.view').getBoundingClientRect(); if (pic.top > 0 && pic.bottom > root.querySelector('.deck').getBoundingClientRect().top + 4) up(); });
-  on($('readOn'), 'click', (e) => { const a = $('main-content'); if (!a) return; e.preventDefault(); scrollTo({ top: a.getBoundingClientRect().top + scrollY - 12, behavior: calm ? 'auto' : 'smooth' }); });
-  /* "In short" is the text's own summary */
-  const short = document.querySelector('[data-tldr] ul'); if (short) $('short').replaceChildren(short.cloneNode(true)); else $('tabShort').hidden = true;
 
   /* ---------- the clock ---------- */
   let slow = 0;
@@ -153,6 +152,6 @@ export async function mount() {
     machine.tick(dt); if (!calm) stage.set(machine.view(stage.room)); else if ((slow += dt) > 1 || machine.busy !== told.busy) { slow = 0; told.busy = machine.busy; stage.set(machine.view(stage.room), { instant: true }); }
     heard(); if ((lately -= dt) < 0) { lately = .22; tell(); }
   });
-  table(); ticks(); board(); await Promise.race([document.fonts.load('700 15px Archivo'), new Promise((r) => setTimeout(r, 1200))]);
+  table(); ticks(); board(); looks(lab, calm); await Promise.race([document.fonts.load('700 15px Archivo'), new Promise((r) => setTimeout(r, 1200))]);
   stage.start(); show(0); if (!calm) play(true); window.__lab = { stage, sound, tab, go, play, show, start, harm, answer, get machine() { return machine; }, get step() { return step; }, get v() { return v; }, get ask() { return ask; }, get task() { return task; }, get mode() { return mode; } }; window.__ready = true;
 }
