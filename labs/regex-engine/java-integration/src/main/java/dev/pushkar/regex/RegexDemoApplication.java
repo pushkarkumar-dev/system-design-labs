@@ -1,56 +1,50 @@
 package dev.pushkar.regex;
 
+import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
-import org.springframework.boot.context.event.ApplicationReadyEvent;
-import org.springframework.boot.context.properties.EnableConfigurationProperties;
-import org.springframework.context.event.EventListener;
+import org.springframework.context.annotation.Bean;
+
+import java.util.regex.Pattern;
 
 /**
- * Entry point for the Regex Engine JVM Perspective demo.
- *
- * <p>On startup, runs the ReDoS demo so you can see the difference between
- * java.util.regex (backtracking) and our Rust NFA/DFA engine in the logs.
- *
- * <p>Start with: {@code mvn spring-boot:run}
- * Then visit: {@code http://localhost:8080/actuator/health}
+ * The attack from the lab against {@code java.util.regex}.
+ * Run it with: mvn spring-boot:run
  */
 @SpringBootApplication
-@EnableConfigurationProperties(RegexProperties.class)
 public class RegexDemoApplication {
 
-    private final ReDoSDemo demo;
-
-    public RegexDemoApplication(ReDoSDemo demo) {
-        this.demo = demo;
-    }
+    /** All three take any number of a's, and nothing else. */
+    static final String[] PATTERNS = {"^(a+)+$", "^((a+)+)+$", "^(a|aa)+$"};
 
     public static void main(String[] args) {
         SpringApplication.run(RegexDemoApplication.class, args);
     }
 
-    /**
-     * Run the JVM perspective demos after the context is fully started.
-     * Output appears in the application log alongside Spring Boot startup.
-     */
-    @EventListener(ApplicationReadyEvent.class)
-    public void runDemos() {
-        System.out.println("\n=== Regex Engine: JVM Perspective Demos ===\n");
+    /** How often the search reads a character of n a's and a b. */
+    static long reads(String pattern, int n) {
+        var text = new CountedText("a".repeat(n) + "b", Long.MAX_VALUE);
+        Pattern.compile(pattern).matcher(text).find();
+        return text.reads();
+    }
 
-        System.out.println("--- Demo 1: Pattern pre-compilation (the production mistake) ---");
-        demo.preCompilePattern();
+    @Bean
+    CommandLineRunner demo(SafeRegex safe) {
+        return args -> {
+            System.out.println("How often java.util.regex reads a character of n a's and a b");
+            System.out.printf("%-14s%10s%10s%10s%10s%n", "", "n = 10", "n = 11", "n = 12", "n = 16");
+            for (var pattern : PATTERNS) {
+                System.out.printf("%-14s%10d%10d%10d%10d%n", pattern,
+                        reads(pattern, 10), reads(pattern, 11), reads(pattern, 12), reads(pattern, 16));
+            }
 
-        System.out.println("\n--- Demo 2: Named capture groups ---");
-        demo.namedGroups();
-
-        System.out.println("\n--- Demo 3: ReDoS with java.util.regex ---");
-        System.out.println("WARNING: this will be SLOW for large inputs.");
-        System.out.println("Capped at 15 chars to avoid hanging the demo.");
-        demo.javaBacktrackingReDoS();
-
-        System.out.println("\n--- Demo 4: Backtracking mitigation with timeout guard ---");
-        demo.backtrackingMitigation();
-
-        System.out.println("\n=== Demo complete. Server is ready. ===\n");
+            System.out.println("With a limit:");
+            for (var text : new String[] {"a".repeat(60), "a".repeat(60) + "b"}) {
+                for (var pattern : PATTERNS) {
+                    System.out.printf("%-14s in a^60%-3s %s%n", pattern,
+                            text.endsWith("b") ? "b" : "", safe.find(Pattern.compile(pattern), text));
+                }
+            }
+        };
     }
 }

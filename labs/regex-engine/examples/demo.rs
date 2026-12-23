@@ -1,91 +1,60 @@
-//! Quick demo: v0 (NFA construction), v1 (simulation), v2 (DFA + ReDoS).
+//! The same searches with all three versions, and how much work they were.
 //! Run with: cargo run --example demo
 
-use std::time::Instant;
-use regex_engine::{v1, v2};
+use regex_engine::{v0, v1, v2, Engine};
+
+/// The answer, and how often the engine looked at a state.
+fn search(engine: &mut impl Engine, text: &str) -> String {
+    match engine.is_match(text) {
+        Ok(true) => format!("yes, {}", engine.looks()),
+        Ok(false) => format!("no, {}", engine.looks()),
+        Err(_) => "gave up".into(),
+    }
+}
+
+fn row(what: &str, pattern: &str, text: &str) {
+    let mut v2 = v2::Engine::new(pattern).unwrap();
+    println!(
+        "{what:<40}{:<16}{:<16}{:<16}{:<16}{} lists, {} steps",
+        search(&mut v0::Engine::new(pattern).unwrap(), text),
+        search(&mut v1::Engine::new(pattern).unwrap(), text),
+        search(&mut v2, text),
+        search(&mut v2, text),
+        v2.lists(),
+        v2.steps(),
+    );
+}
 
 fn main() {
-    println!("=== regex-engine demo ===\n");
+    let [v0, v1, v2, again] = ["v0", "v1", "v2", "v2 again"];
+    println!("{:<40}{v0:<16}{v1:<16}{v2:<16}{again:<16}in the table of v2", "");
 
-    // ─── v1: NFA simulation ───────────────────────────────────────────────
-    println!("--- v1: NFA simulation ---");
+    println!("\nA normal pattern: {}", r"^\w+@\w+\.\w+$");
+    row("ann@example.com", r"^\w+@\w+\.\w+$", "ann@example.com");
+    row("ann at example.com", r"^\w+@\w+\.\w+$", "ann at example.com");
 
-    let cases = [
-        ("^[a-z]+$",       "hello",        true),
-        ("^[a-z]+$",       "Hello",        false),
-        ("^colou?r$",      "color",        true),
-        ("^colou?r$",      "colour",       true),
-        ("^colou?r$",      "colouur",      false),
-        (r"^\d{3}-\d{4}$", "555-1234",     false), // \d{n} not supported — shows limitation
-        ("^(foo|bar)+$",   "foobarfoo",    true),
-        ("^(foo|bar)+$",   "foobaz",       false),
-        (r"^\w+@\w+\.\w+$","user@x.com",   true),
-        (r"^\w+@\w+\.\w+$","not-an-email", false),
-    ];
+    println!("\nThe attack: ^(a+)+$");
+    for n in [5, 10, 11, 12, 20] {
+        row(&format!("{n} times a, then b"), "^(a+)+$", &("a".repeat(n) + "b"));
+    }
+    row("60 times a, and no b", "^(a+)+$", &"a".repeat(60));
 
-    for (pattern, text, expected) in &cases {
-        match v1::is_match(pattern, text) {
-            Ok(result) => {
-                let status = if result == *expected { "OK" } else { "FAIL" };
-                println!("  [{}] {} ~ \"{}\" => {}", status, pattern, text, result);
-            }
-            Err(e) => println!("  [ERR] {} ~ \"{}\" => {}", pattern, text, e),
-        }
+    println!("\nA search from every character: [a-z]+[0-9]");
+    for n in [100, 200, 400] {
+        row(&format!("{n} letters"), "[a-z]+[0-9]", &"a".repeat(n));
     }
 
-    // ─── v2: NFA vs DFA throughput ────────────────────────────────────────
-    println!("\n--- v2: NFA vs DFA throughput ---");
-
-    let pattern = "^[a-z0-9]+@[a-z]+\\.[a-z]+$";
-    let text = "user@example.com";
-    let iters = 100_000;
-
-    let nfa_result_check = v1::is_match(pattern, text).unwrap();
-    println!("  Pattern: {}  Text: {}  Match: {}", pattern, text, nfa_result_check);
-
-    // NFA throughput
-    let t0 = Instant::now();
-    for _ in 0..iters {
-        let _ = v1::is_match(pattern, text);
+    println!("\nMany lists: a, then n times [ab], then c");
+    let mut dice: u32 = 1;
+    let mut letter = || {
+        dice = dice.wrapping_mul(1103515245).wrapping_add(12345);
+        if dice >> 16 & 1 == 0 { 'a' } else { 'b' }
+    };
+    let text: String = (0..20_000).map(|_| letter()).collect();
+    for n in [2, 4, 8, 12] {
+        let pattern = "a".to_string() + &"[ab]".repeat(n) + "c";
+        row(&format!("n = {n}, 3000 letters"), &pattern, &text[..3000]);
     }
-    let nfa_elapsed = t0.elapsed();
-    let nfa_mps = iters as f64 / nfa_elapsed.as_secs_f64() / 1_000_000.0;
-    println!("  NFA: {} iters in {:?}  =>  {:.2}M matches/sec", iters, nfa_elapsed, nfa_mps);
-
-    // DFA build + throughput
-    let mut re = v2::Regex::new(pattern).unwrap();
-    let t1 = Instant::now();
-    re.build_dfa();
-    let build_time = t1.elapsed();
-    println!("  DFA construction: {:?}  ({} states)", build_time, re.dfa_state_count().unwrap_or(0));
-
-    let t2 = Instant::now();
-    for _ in 0..iters {
-        let _ = re.is_match_dfa(text);
-    }
-    let dfa_elapsed = t2.elapsed();
-    let dfa_mps = iters as f64 / dfa_elapsed.as_secs_f64() / 1_000_000.0;
-    println!("  DFA: {} iters in {:?}  =>  {:.2}M matches/sec", iters, dfa_elapsed, dfa_mps);
-
-    // ─── v2: ReDoS immunity ────────────────────────────────────────────────
-    println!("\n--- ReDoS immunity demo ---");
-    println!("  Pattern: (a+)+   -- the classic ReDoS attack pattern");
-    println!("  A backtracking engine explores 2^(N-1) paths for N input chars.");
-    println!("  Our NFA runs all paths simultaneously in O(M*N).\n");
-
-    for &n in &[10usize, 20, 25, 28] {
-        let result = v2::redos_demo(n);
-        let attack: String = "a".repeat(n) + "b";
-        println!("  N={:2} | Input: {:>32} | NFA: {:>8?} | DFA match: {:>6?} | backtracker paths: ~{}",
-            n,
-            &attack[..attack.len().min(32)],
-            result.nfa_elapsed,
-            result.dfa_match_elapsed,
-            result.backtracking_ops,
-        );
-    }
-
-    println!("\n  A backtracking engine on N=30 would take ~30 seconds.");
-    println!("  Our engine: nanoseconds. The difference is algorithmic, not just fast hardware.");
-    println!("\nDone.");
+    let pattern = "a".to_string() + &"[ab]".repeat(12) + "c";
+    row("n = 12, 20000 letters: too many", &pattern, &text);
 }

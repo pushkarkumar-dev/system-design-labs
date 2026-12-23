@@ -1,116 +1,41 @@
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use regex_engine::{v1, v2};
+//! How long does one search take? The pattern is compiled before.
 
-/// Benchmark: NFA vs DFA match throughput on a simple email-like pattern.
-fn bench_match_throughput(c: &mut Criterion) {
-    let pattern = "^[a-z0-9]+@[a-z]+\\.[a-z]+$";
-    let text = "user@example.com";
-    let mut group = c.benchmark_group("regex-match");
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
+use regex_engine::{v0, v1, v2, Engine};
 
-    // Pre-build DFA outside the timed loop
-    let mut re_dfa = v2::Regex::new(pattern).unwrap();
-    re_dfa.build_dfa();
-
-    group.throughput(Throughput::Elements(1));
-
-    group.bench_function("nfa-simulation", |b| {
-        b.iter(|| v1::is_match(black_box(pattern), black_box(text)).unwrap())
-    });
-
-    group.bench_function("dfa-match", |b| {
-        b.iter(|| re_dfa.is_match_dfa(black_box(text)))
-    });
-
+fn compare(c: &mut Criterion, name: &str, pattern: &str, texts: &[(usize, String)]) {
+    let mut group = c.benchmark_group(name);
+    for (size, text) in texts {
+        let mut v0 = v0::Engine::new(pattern).unwrap();
+        // A look costs the same however many there are, so v0 may run on.
+        v0.max_looks = usize::MAX;
+        group.bench_function(BenchmarkId::new("v0", size), |b| b.iter(|| v0.is_match(text)));
+        let mut v1 = v1::Engine::new(pattern).unwrap();
+        group.bench_function(BenchmarkId::new("v1", size), |b| b.iter(|| v1.is_match(text)));
+        // The table is full after the first round, so this measures the lookups.
+        let mut v2 = v2::Engine::new(pattern).unwrap();
+        group.bench_function(BenchmarkId::new("v2", size), |b| b.iter(|| v2.is_match(text)));
+    }
     group.finish();
 }
 
-/// Benchmark: DFA construction time vs NFA state count.
-fn bench_dfa_construction(c: &mut Criterion) {
-    let patterns = [
-        "^[a-z]+$",
-        "^[a-z0-9]+@[a-z]+\\.[a-z]+$",
-        "^(foo|bar|baz)+$",
-        "^[a-zA-Z0-9._-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,4}$",
-    ];
-
-    let mut group = c.benchmark_group("dfa-construction");
-
-    for pattern in &patterns {
-        group.bench_with_input(
-            BenchmarkId::from_parameter(pattern),
-            pattern,
-            |b, &p| {
-                b.iter(|| {
-                    let mut re = v2::Regex::new(black_box(p)).unwrap();
-                    re.build_dfa();
-                    black_box(re.dfa_state_count())
-                })
-            },
-        );
-    }
-
-    group.finish();
+/// A pattern that is harmless for all three.
+fn email(c: &mut Criterion) {
+    let text = "ann@example.com".to_string();
+    compare(c, "email", r"^\w+@\w+\.\w+$", &[(text.len(), text)]);
 }
 
-/// Benchmark: NFA on various input lengths (shows O(M*N) scaling).
-fn bench_nfa_input_length(c: &mut Criterion) {
-    let pattern = "^[a-z]+$";
-    let lengths = [10usize, 100, 1000, 10000];
-    let mut group = c.benchmark_group("nfa-input-length");
-
-    for &len in &lengths {
-        let text: String = "a".repeat(len);
-        group.throughput(Throughput::Bytes(len as u64));
-        group.bench_with_input(
-            BenchmarkId::from_parameter(len),
-            &text,
-            |b, t| {
-                b.iter(|| v1::is_match(black_box(pattern), black_box(t.as_str())).unwrap())
-            },
-        );
-    }
-
-    group.finish();
+/// Every further `a` doubles the work of v0.
+fn attack(c: &mut Criterion) {
+    let texts = [10, 12, 14, 16].map(|n| (n, "a".repeat(n) + "b"));
+    compare(c, "attack", "^(a+)+$", &texts);
 }
 
-/// Benchmark: ReDoS pattern timing — proves immunity.
-/// (a+)+ on "aaa...b" — backtracker would be exponential.
-fn bench_redos_immunity(c: &mut Criterion) {
-    let pattern = "^(a+)+$";
-    let input_sizes = [10usize, 15, 20, 25];
-    let mut group = c.benchmark_group("redos-immunity");
-
-    for &n in &input_sizes {
-        let text: String = "a".repeat(n) + "b";
-        group.throughput(Throughput::Elements(1));
-        group.bench_with_input(
-            BenchmarkId::new("nfa", n),
-            &text,
-            |b, t| b.iter(|| v1::is_match(black_box(pattern), black_box(t.as_str())).unwrap()),
-        );
-    }
-
-    // Also bench DFA after pre-build
-    let mut re_dfa = v2::Regex::new(pattern).unwrap();
-    re_dfa.build_dfa();
-
-    for &n in &input_sizes {
-        let text: String = "a".repeat(n) + "b";
-        group.bench_with_input(
-            BenchmarkId::new("dfa", n),
-            &text,
-            |b, t| b.iter(|| re_dfa.is_match_dfa(black_box(t.as_str()))),
-        );
-    }
-
-    group.finish();
+/// A long text without a match, and a pattern that can begin everywhere.
+fn long_text(c: &mut Criterion) {
+    let texts = [100, 1000].map(|n| (n, "a".repeat(n)));
+    compare(c, "long-text", "[a-z]+[0-9]", &texts);
 }
 
-criterion_group!(
-    benches,
-    bench_match_throughput,
-    bench_dfa_construction,
-    bench_nfa_input_length,
-    bench_redos_immunity,
-);
+criterion_group!(benches, email, attack, long_text);
 criterion_main!(benches);

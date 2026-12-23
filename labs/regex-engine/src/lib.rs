@@ -1,111 +1,34 @@
-//! # Regex Engine — Thompson NFA to DFA
+//! # Regex engine
 //!
-//! Three staged implementations, each in its own module:
+//! Three ways to answer the same question: does this pattern match somewhere
+//! in this text?
 //!
-//! - `v0` — NFA construction from a regex AST (parse + compile to NFA fragments)
-//! - `v1` — NFA simulation with epsilon-closure and anchor support
-//! - `v2` — NFA→DFA via subset construction; ReDoS immunity demo
+//! - [`v0`]: try one way, and go back if it fails. Quick on most patterns, and
+//!   hopeless on a few
+//! - [`v1`]: follow all ways at once, and read every character only once
+//! - [`v2`]: remember every step of v1, so that it is done only once
 //!
-//! All stages share the same `Ast` and `NfaState` types defined here.
+//! All three run on the same machine of small states. [`pattern`] reads the
+//! pattern, and [`nfa`] builds the machine.
 
+pub mod nfa;
+pub mod pattern;
 pub mod v0;
 pub mod v1;
 pub mod v2;
 
-/// Regex abstract syntax tree node.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Ast {
-    /// Literal character
-    Literal(char),
-    /// `.` matches any character except newline
-    AnyChar,
-    /// `[abc]` or `[a-z]` character class
-    Class { ranges: Vec<(char, char)>, negated: bool },
-    /// `^` anchor — match only at text start
-    StartAnchor,
-    /// `$` anchor — match only at text end
-    EndAnchor,
-    /// `e*` — zero or more repetitions
-    Star(Box<Ast>),
-    /// `e+` — one or more repetitions
-    Plus(Box<Ast>),
-    /// `e?` — zero or one repetition
-    Question(Box<Ast>),
-    /// `e1e2` — concatenation
-    Concat(Box<Ast>, Box<Ast>),
-    /// `e1|e2` — alternation
-    Alternation(Box<Ast>, Box<Ast>),
-}
+/// The search took too long, so there is no answer. Only v0 gives up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GaveUp;
 
-/// NFA state identifier — just an index into the states Vec.
-pub type StateId = usize;
+/// What every version can do, so that the same search runs on all of them.
+pub trait Engine: Sized {
+    /// Returns a message if the pattern is wrong or not supported.
+    fn new(pattern: &str) -> Result<Self, String>;
 
-/// A single NFA state.
-#[derive(Debug, Clone)]
-pub enum NfaState {
-    /// Match a single character (or any char / character class via the matcher fn).
-    Literal {
-        matcher: CharMatcher,
-        next: StateId,
-    },
-    /// Epsilon split: follow both `next1` and `next2` without consuming a character.
-    Split {
-        next1: StateId,
-        next2: StateId,
-    },
-    /// Match state — the NFA accepts if this state is active at end of input.
-    Match,
-    /// Dead state (placeholder for building NFA fragments).
-    Dead,
-}
+    /// Does the pattern match somewhere in the text?
+    fn is_match(&mut self, text: &str) -> Result<bool, GaveUp>;
 
-/// How to match a single character.
-#[derive(Debug, Clone)]
-pub enum CharMatcher {
-    Exact(char),
-    AnyExceptNewline,
-    Class { ranges: Vec<(char, char)>, negated: bool },
-}
-
-impl CharMatcher {
-    pub fn matches(&self, c: char) -> bool {
-        match self {
-            CharMatcher::Exact(expected) => c == *expected,
-            CharMatcher::AnyExceptNewline => c != '\n',
-            CharMatcher::Class { ranges, negated } => {
-                let in_class = ranges.iter().any(|(lo, hi)| c >= *lo && c <= *hi);
-                if *negated { !in_class } else { in_class }
-            }
-        }
-    }
-}
-
-/// The NFA: a collection of states plus a start state.
-#[derive(Debug, Clone)]
-pub struct Nfa {
-    pub states: Vec<NfaState>,
-    pub start: StateId,
-    /// Index of the single Match state (there is always exactly one).
-    pub accept: StateId,
-}
-
-impl Nfa {
-    pub fn new() -> Self {
-        let mut states = Vec::new();
-        // State 0 = Dead placeholder (overwritten during construction)
-        states.push(NfaState::Dead);
-        // State 1 = Match state
-        states.push(NfaState::Match);
-        Nfa { states, start: 0, accept: 1 }
-    }
-
-    pub fn add_state(&mut self, s: NfaState) -> StateId {
-        let id = self.states.len();
-        self.states.push(s);
-        id
-    }
-}
-
-impl Default for Nfa {
-    fn default() -> Self { Self::new() }
+    /// The work of the last search: how often it looked at a state.
+    fn looks(&self) -> usize;
 }
