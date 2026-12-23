@@ -1,544 +1,401 @@
-//! v1 — Cypher-lite query language: parser and QueryPlan.
+//! From text to a pattern. The language is a small part of Cypher:
 //!
-//! Supported patterns:
-//!   MATCH (n:Label) RETURN n
-//!   MATCH (n:Label {prop: "value"}) RETURN n
-//!   MATCH (n:Label)-[r:TYPE]->(m:Label) RETURN n, m
-//!   MATCH (n:Label)-[:TYPE*min..max]->(m:Label) WHERE n.prop = "value" RETURN m
+//! ```text
+//! MATCH (a:Person {name: "Alice"}) RETURN a
+//! MATCH (a:Person)-[:KNOWS*1..3]->(b:Person) WHERE a.name = $name RETURN DISTINCT b.name
+//! ```
+//!
+//! One node, or two nodes with edges between them. Edges are followed only in their
+//! own direction. `*1..3` means 1 to 3 edges in a row, `*2` exactly 2, `*` any number.
+//! Conditions are always `=`, joined by AND. `$name` stands for a parameter.
+//! What the parser doesn't understand is an error and never left out.
 
-use std::collections::HashMap;
-use crate::Value;
+use crate::{Edge, Node, Properties, Result, Value};
 
-/// A predicate used in WHERE clauses and inline property filters.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Predicate {
-    /// Property equals a literal value. `(alias, prop_name, value)`
-    Eq(String, String, Value),
+pub struct Query {
+    pub start: NodePattern,
+    /// The edges and the node at their end, if the pattern has them.
+    pub hops: Option<Hops>,
+    pub columns: Vec<Column>,
+    /// Leave out rows that are there already.
+    pub distinct: bool,
 }
 
-/// A node pattern extracted from the MATCH clause.
-#[derive(Debug, Clone)]
+/// `(a:Person {name: "Alice"})`. The conditions of WHERE are put in here too.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NodePattern {
-    pub alias: String,
+    pub name: String,
     pub label: Option<String>,
-    pub props: HashMap<String, Value>,
+    pub wanted: Vec<(String, Value)>,
 }
 
-/// A relationship pattern extracted from the MATCH clause.
-#[derive(Debug, Clone)]
-pub struct RelPattern {
-    pub alias: Option<String>,
-    pub rel_type: Option<String>,
-    pub min_hops: usize,
-    pub max_hops: usize,
+/// `-[:KNOWS*1..3]->(b)`
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hops {
+    pub kind: Option<String>,
+    pub min: usize,
+    pub max: usize,
+    pub end: NodePattern,
 }
 
-/// The high-level query plan produced by the parser.
-/// Each variant is a logical operation the executor will carry out.
-#[derive(Debug, Clone)]
-pub enum QueryPlan {
-    /// Scan all nodes with the given label.
-    ScanNodes(String),
-    /// Filter results using a predicate.
-    Filter(Box<QueryPlan>, Predicate),
-    /// Traverse from source nodes via a relationship type with hop range.
-    Traverse {
-        source: Box<QueryPlan>,
-        rel_type: Option<String>,
-        min_hops: usize,
-        max_hops: usize,
-    },
-    /// Project specific aliases into the result set.
-    Project(Box<QueryPlan>, Vec<String>),
-    /// Match a full (node)-[rel]->(node) path pattern.
-    PathMatch {
-        from_label: Option<String>,
-        from_props: HashMap<String, Value>,
-        rel_type: Option<String>,
-        min_hops: usize,
-        max_hops: usize,
-        to_label: Option<String>,
-        where_pred: Option<Predicate>,
-        return_aliases: Vec<String>,
-        from_alias: String,
-        to_alias: String,
-    },
+#[derive(Debug, Clone, PartialEq)]
+pub struct Column {
+    /// What the column is called: `b.name`
+    pub title: String,
+    /// Whether it is about the node at the end.
+    pub of_end: bool,
+    /// `None`: the whole node.
+    pub property: Option<String>,
 }
 
-/// Errors from the mini Cypher parser.
-#[derive(Debug)]
-pub enum ParseError {
-    UnexpectedToken(String),
-    MissingClause(String),
-}
-
-impl std::fmt::Display for ParseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ParseError::UnexpectedToken(t) => write!(f, "Unexpected token: {}", t),
-            ParseError::MissingClause(c) => write!(f, "Missing clause: {}", c),
-        }
+impl Hops {
+    /// Whether these hops may use the edge. The end is checked separately.
+    pub fn fit(&self, edge: &Edge) -> bool {
+        self.kind.as_ref().is_none_or(|kind| *kind == edge.kind)
     }
 }
 
-/// Parse a Cypher-lite query string into a `QueryPlan`.
-///
-/// Supported grammar (simplified):
-/// ```
-/// query        ::= match_clause [where_clause] return_clause
-/// match_clause ::= "MATCH" pattern
-/// pattern      ::= node_pat ["-[" rel_pat "]->" node_pat]
-/// node_pat     ::= "(" alias [":" label] ["{" prop_list "}"] ")"
-/// rel_pat      ::= [alias] [":" type ["*" int ".." int]]
-/// where_clause ::= "WHERE" alias "." prop "=" value
-/// return_clause::= "RETURN" alias ["," alias]*
-/// ```
-pub fn parse(query: &str) -> Result<QueryPlan, ParseError> {
-    let tokens = tokenize(query);
-    let mut pos = 0;
-
-    // Expect MATCH
-    expect_keyword(&tokens, &mut pos, "MATCH")?;
-
-    // Parse from-node pattern: (alias[:Label][{props}])
-    let from_node = parse_node_pattern(&tokens, &mut pos)?;
-
-    // Check whether there's a relationship pattern next
-    if pos < tokens.len() && tokens[pos] == "-[" {
-        // Relationship: -[alias:TYPE*min..max]->
-        pos += 1; // consume "-["
-        let rel = parse_rel_pattern(&tokens, &mut pos)?;
-        // Expect "]->"
-        if pos < tokens.len() && tokens[pos] == "]->" {
-            pos += 1;
-        }
-        // Parse to-node pattern
-        let to_node = parse_node_pattern(&tokens, &mut pos)?;
-
-        // Optional WHERE clause
-        let where_pred = if pos < tokens.len() && tokens[pos].eq_ignore_ascii_case("WHERE") {
-            pos += 1;
-            Some(parse_predicate(&tokens, &mut pos)?)
-        } else {
-            None
-        };
-
-        // RETURN
-        expect_keyword(&tokens, &mut pos, "RETURN")?;
-        let return_aliases = parse_return_list(&tokens, &mut pos);
-
-        return Ok(QueryPlan::PathMatch {
-            from_label: from_node.label,
-            from_props: from_node.props,
-            rel_type: rel.rel_type,
-            min_hops: rel.min_hops,
-            max_hops: rel.max_hops,
-            to_label: to_node.label,
-            where_pred,
-            return_aliases,
-            from_alias: from_node.alias,
-            to_alias: to_node.alias,
-        });
+impl NodePattern {
+    pub fn fits(&self, node: &Node) -> bool {
+        let label = self.label.as_ref().is_none_or(|label| node.labels.contains(label));
+        label && self.wanted.iter().all(|(name, value)| node.properties.get(name) == Some(value))
     }
-
-    // Simple node-only query: MATCH (n:Label [{props}]) [WHERE ...] RETURN n
-    let where_pred = if pos < tokens.len() && tokens[pos].eq_ignore_ascii_case("WHERE") {
-        pos += 1;
-        Some(parse_predicate(&tokens, &mut pos)?)
-    } else {
-        None
-    };
-
-    expect_keyword(&tokens, &mut pos, "RETURN")?;
-    let return_aliases = parse_return_list(&tokens, &mut pos);
-
-    let label = from_node.label.ok_or_else(|| {
-        ParseError::MissingClause("node label required for MATCH".into())
-    })?;
-
-    let mut plan: QueryPlan = QueryPlan::ScanNodes(label);
-
-    // Apply inline property filters
-    for (prop, val) in from_node.props {
-        plan = QueryPlan::Filter(
-            Box::new(plan),
-            Predicate::Eq(from_node.alias.clone(), prop, val),
-        );
-    }
-
-    // Apply WHERE predicate
-    if let Some(pred) = where_pred {
-        plan = QueryPlan::Filter(Box::new(plan), pred);
-    }
-
-    plan = QueryPlan::Project(Box::new(plan), return_aliases);
-    Ok(plan)
 }
 
-// ── Tokenizer ─────────────────────────────────────────────────────────────────
+pub fn parse(text: &str, parameters: &Properties) -> Result<Query> {
+    let mut parser = Parser { tokens: tokens(text, parameters)?, at: 0 };
+    let query = parser.query()?;
+    match parser.tokens.get(parser.at) {
+        None => Ok(query),
+        Some(token) => Err(format!("did not expect {token} after the end")),
+    }
+}
 
-fn tokenize(input: &str) -> Vec<String> {
+#[derive(Debug, Clone, PartialEq)]
+enum Token {
+    Word(String),
+    Value(Value),
+    Sign(&'static str),
+}
+
+/// The longer ones first, so that `..` is not read as two points.
+const SIGNS: [&str; 13] = ["-->", "]->", "-[", "..", "(", ")", "{", "}", ",", ":", "=", ".", "*"];
+
+fn tokens(text: &str, parameters: &Properties) -> Result<Vec<Token>> {
     let mut tokens = Vec::new();
-    let mut chars = input.chars().peekable();
-
-    while let Some(&c) = chars.peek() {
-        match c {
-            ' ' | '\t' | '\n' | '\r' => {
-                chars.next();
-            }
-            '(' | ')' | '{' | '}' | ',' | '.' | '=' | ':' | '*' | '>' => {
-                tokens.push(c.to_string());
-                chars.next();
-            }
-            '-' => {
-                chars.next();
-                if chars.peek() == Some(&'[') {
-                    chars.next();
-                    tokens.push("-[".to_string());
-                } else {
-                    tokens.push("-".to_string());
-                }
-            }
-            ']' => {
-                chars.next();
-                if chars.peek() == Some(&'-') {
-                    chars.next();
-                    if chars.peek() == Some(&'>') {
-                        chars.next();
-                        tokens.push("]->".to_string());
-                    } else {
-                        tokens.push("]-".to_string());
-                    }
-                } else {
-                    tokens.push("]".to_string());
-                }
-            }
-            '"' => {
-                chars.next();
-                let mut s = String::new();
-                while let Some(&ch) = chars.peek() {
-                    if ch == '"' {
-                        chars.next();
-                        break;
-                    }
-                    s.push(ch);
-                    chars.next();
-                }
-                tokens.push(format!("\"{}\"", s));
-            }
-            '.' if {
-                // Peek-ahead: if followed by '.', it's the ".." range separator
-                let mut tmp = chars.clone();
-                tmp.next();
-                tmp.peek() == Some(&'.')
-            } => {
-                chars.next();
-                chars.next();
-                tokens.push("..".to_string());
-            }
-            _ if c.is_alphanumeric() || c == '_' => {
-                let mut word = String::new();
-                while let Some(&ch) = chars.peek() {
-                    if ch.is_alphanumeric() || ch == '_' {
-                        word.push(ch);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                tokens.push(word);
-            }
-            _ => {
-                chars.next();
-            }
-        }
-    }
-    tokens
-}
-
-// ── Parser helpers ────────────────────────────────────────────────────────────
-
-fn expect_keyword(tokens: &[String], pos: &mut usize, kw: &str) -> Result<(), ParseError> {
-    if *pos < tokens.len() && tokens[*pos].eq_ignore_ascii_case(kw) {
-        *pos += 1;
-        Ok(())
-    } else {
-        let got = tokens.get(*pos).cloned().unwrap_or_else(|| "<EOF>".into());
-        Err(ParseError::UnexpectedToken(format!("expected '{}', got '{}'", kw, got)))
-    }
-}
-
-fn parse_node_pattern(tokens: &[String], pos: &mut usize) -> Result<NodePattern, ParseError> {
-    // Expect '('
-    if *pos < tokens.len() && tokens[*pos] == "(" {
-        *pos += 1;
-    } else {
-        let got = tokens.get(*pos).cloned().unwrap_or_default();
-        return Err(ParseError::UnexpectedToken(format!("expected '(', got '{}'", got)));
-    }
-
-    // alias
-    let alias = if *pos < tokens.len() && tokens[*pos] != ")" && tokens[*pos] != ":" {
-        let a = tokens[*pos].clone();
-        *pos += 1;
-        a
-    } else {
-        String::new()
-    };
-
-    // optional :Label
-    let label = if *pos < tokens.len() && tokens[*pos] == ":" {
-        *pos += 1;
-        if *pos < tokens.len() {
-            let l = tokens[*pos].clone();
-            *pos += 1;
-            Some(l)
+    let mut rest = text.trim_start();
+    while let Some(first) = rest.chars().next() {
+        let (token, length) = if let Some(sign) = SIGNS.iter().find(|sign| rest.starts_with(**sign)) {
+            (Token::Sign(sign), sign.len())
+        } else if first == '"' || first == '\'' {
+            let (text, length) = quoted(rest, first)?;
+            (Token::Value(Value::Text(text)), length)
+        } else if first.is_ascii_digit() || first == '-' {
+            let (number, length) = number(rest)?;
+            (Token::Value(number), length)
+        } else if first == '$' {
+            let name = word(&rest[1..]);
+            let value = parameters.get(name).ok_or(format!("the parameter ${name} is missing"))?;
+            (Token::Value(value.clone()), 1 + name.len())
+        } else if !word(rest).is_empty() {
+            (Token::Word(word(rest).to_string()), word(rest).len())
         } else {
-            None
-        }
-    } else {
-        None
-    };
+            return Err(format!("did not expect {first:?}"));
+        };
+        tokens.push(token);
+        rest = rest[length..].trim_start();
+    }
+    Ok(tokens)
+}
 
-    // optional {props}
-    let mut props = HashMap::new();
-    if *pos < tokens.len() && tokens[*pos] == "{" {
-        *pos += 1;
-        while *pos < tokens.len() && tokens[*pos] != "}" {
-            let key = tokens[*pos].clone();
-            *pos += 1;
-            // ":"
-            if *pos < tokens.len() && tokens[*pos] == ":" {
-                *pos += 1;
+/// The letters, digits and `_` at the start of the text.
+fn word(text: &str) -> &str {
+    let end = text.find(|c: char| !c.is_alphanumeric() && c != '_');
+    &text[..end.unwrap_or(text.len())]
+}
+
+/// A text in quotes and its length with them. After `\` a quote is a normal letter.
+fn quoted(text: &str, quote: char) -> Result<(String, usize)> {
+    let mut found = String::new();
+    let mut letters = text.char_indices().skip(1);
+    while let Some((at, letter)) = letters.next() {
+        match letter {
+            '\\' => found.extend(letters.next().map(|(_, letter)| letter)),
+            _ if letter == quote => return Ok((found, at + 1)),
+            _ => found.push(letter),
+        }
+    }
+    Err(format!("the text {found:?} has no quote at its end"))
+}
+
+/// `12`, `-3` or `0.5`. In `1..3` the number is only the 1.
+fn number(text: &str) -> Result<(Value, usize)> {
+    let digits = |from: usize| text[from..].bytes().take_while(u8::is_ascii_digit).count();
+    let mut end = usize::from(text.starts_with('-'));
+    end += digits(end);
+    let whole = text[..end].parse().map(Value::Int).map_err(|_| format!("{:?} is not a number", &text[..end]));
+    if !text[end..].starts_with('.') || digits(end + 1) == 0 {
+        return Ok((whole?, end));
+    }
+    end += 1 + digits(end + 1);
+    let number = text[..end].parse().map(Value::Float).map_err(|_| format!("{:?} is not a number", &text[..end]));
+    Ok((number?, end))
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    at: usize,
+}
+
+impl Parser {
+    fn query(&mut self) -> Result<Query> {
+        self.need_word("MATCH")?;
+        let mut start = self.node()?;
+        let mut hops = None;
+        if self.eat("-->") {
+            hops = Some(Hops { kind: None, min: 1, max: 1, end: self.node()? });
+        } else if self.eat("-[") {
+            hops = Some(self.hops()?);
+        }
+        let end = hops.as_mut().map(|hops| &mut hops.end);
+        if end.as_ref().is_some_and(|end| !end.name.is_empty() && end.name == start.name) {
+            return Err(format!("two nodes are called {}", start.name));
+        }
+        let mut nodes: Vec<&mut NodePattern> = [Some(&mut start), end].into_iter().flatten().collect();
+
+        if self.eat_word("WHERE") {
+            loop {
+                let node = self.known_name(&nodes)?;
+                self.need(".")?;
+                let property = self.name()?;
+                self.need("=")?;
+                nodes[node].wanted.push((property, self.value()?));
+                if !self.eat_word("AND") {
+                    break;
+                }
             }
-            // value (string literal or bare word)
-            let val = parse_literal(tokens, pos);
-            props.insert(key, val);
-            // optional comma
-            if *pos < tokens.len() && tokens[*pos] == "," {
-                *pos += 1;
+        }
+        self.need_word("RETURN")?;
+        let distinct = self.eat_word("DISTINCT");
+        let mut columns = Vec::new();
+        loop {
+            let node = self.known_name(&nodes)?;
+            let property = if self.eat(".") { Some(self.name()?) } else { None };
+            let name = &nodes[node].name;
+            let title = property.as_ref().map_or(name.clone(), |property| format!("{name}.{property}"));
+            columns.push(Column { title, of_end: node == 1, property });
+            if !self.eat(",") {
+                break;
             }
         }
-        if *pos < tokens.len() && tokens[*pos] == "}" {
-            *pos += 1;
+        Ok(Query { start, hops, columns, distinct })
+    }
+
+    /// `(a:Person {name: "Alice"})`, where every part can be missing.
+    fn node(&mut self) -> Result<NodePattern> {
+        self.need("(")?;
+        let mut node = NodePattern::default();
+        if let Some(Token::Word(_)) = self.tokens.get(self.at) {
+            node.name = self.name()?;
+        }
+        if self.eat(":") {
+            node.label = Some(self.name()?);
+        }
+        if self.eat("{") {
+            loop {
+                let property = self.name()?;
+                self.need(":")?;
+                node.wanted.push((property, self.value()?));
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.need("}")?;
+        }
+        self.need(")")?;
+        Ok(node)
+    }
+
+    /// `:KNOWS*1..3]->(b)`, where the kind and the numbers can be missing.
+    fn hops(&mut self) -> Result<Hops> {
+        if let Some(Token::Word(_)) = self.tokens.get(self.at) {
+            self.name()?; // The edge has a name, but nothing can be asked about it.
+        }
+        let kind = if self.eat(":") { Some(self.name()?) } else { None };
+        let (mut min, mut max) = (1, 1);
+        if self.eat("*") {
+            let from = self.count()?;
+            let range = self.eat("..");
+            let to = if range { self.count()? } else { from };
+            min = from.unwrap_or(1);
+            max = to.unwrap_or(usize::MAX);
+            if min > max {
+                return Err(format!("*{min}..{max} has the numbers in the wrong order"));
+            }
+        }
+        self.need("]->")?;
+        Ok(Hops { kind, min, max, end: self.node()? })
+    }
+
+    /// A number of edges, if there is one here.
+    fn count(&mut self) -> Result<Option<usize>> {
+        let Some(Token::Value(Value::Int(count))) = self.tokens.get(self.at) else { return Ok(None) };
+        self.at += 1;
+        usize::try_from(*count).map(Some).map_err(|_| format!("{count} is not a number of edges"))
+    }
+
+    /// The name of a node in the pattern. Returns 0 for the start and 1 for the end.
+    fn known_name(&mut self, nodes: &[&mut NodePattern]) -> Result<usize> {
+        let name = self.name()?;
+        nodes.iter().position(|node| node.name == name).ok_or(format!("no node is called {name}"))
+    }
+
+    fn name(&mut self) -> Result<String> {
+        match self.next()? {
+            Token::Word(name) => Ok(name),
+            token => Err(format!("expected a name, but got {token}")),
         }
     }
 
-    // Expect ')'
-    if *pos < tokens.len() && tokens[*pos] == ")" {
-        *pos += 1;
-    }
-
-    Ok(NodePattern { alias, label, props })
-}
-
-fn parse_rel_pattern(tokens: &[String], pos: &mut usize) -> Result<RelPattern, ParseError> {
-    // Optional alias before ":"
-    let alias = if *pos < tokens.len() && tokens[*pos] != ":" && tokens[*pos] != "]->" && tokens[*pos] != "]" {
-        let a = tokens[*pos].clone();
-        *pos += 1;
-        Some(a)
-    } else {
-        None
-    };
-
-    // optional :TYPE
-    let rel_type = if *pos < tokens.len() && tokens[*pos] == ":" {
-        *pos += 1;
-        if *pos < tokens.len() && tokens[*pos] != "*" && tokens[*pos] != "]->" && tokens[*pos] != "]" {
-            let t = tokens[*pos].clone();
-            *pos += 1;
-            Some(t)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    // optional *min..max
-    let (min_hops, max_hops) = if *pos < tokens.len() && tokens[*pos] == "*" {
-        *pos += 1;
-        let min = parse_int(tokens, pos).unwrap_or(1) as usize;
-        // ".."
-        if *pos < tokens.len() && tokens[*pos] == ".." {
-            *pos += 1;
-        }
-        let max = parse_int(tokens, pos).unwrap_or(min as i64) as usize;
-        (min, max)
-    } else {
-        (1, 1)
-    };
-
-    Ok(RelPattern { alias, rel_type, min_hops, max_hops })
-}
-
-fn parse_predicate(tokens: &[String], pos: &mut usize) -> Result<Predicate, ParseError> {
-    // alias.prop = value
-    let alias = tokens.get(*pos).cloned().unwrap_or_default();
-    *pos += 1;
-    // "."
-    if *pos < tokens.len() && tokens[*pos] == "." {
-        *pos += 1;
-    }
-    let prop = tokens.get(*pos).cloned().unwrap_or_default();
-    *pos += 1;
-    // "="
-    if *pos < tokens.len() && tokens[*pos] == "=" {
-        *pos += 1;
-    }
-    let val = parse_literal(tokens, pos);
-    Ok(Predicate::Eq(alias, prop, val))
-}
-
-fn parse_return_list(tokens: &[String], pos: &mut usize) -> Vec<String> {
-    let mut aliases = Vec::new();
-    while *pos < tokens.len() {
-        let tok = &tokens[*pos];
-        if tok == "," {
-            *pos += 1;
-            continue;
-        }
-        aliases.push(tok.clone());
-        *pos += 1;
-    }
-    aliases
-}
-
-fn parse_literal(tokens: &[String], pos: &mut usize) -> Value {
-    if *pos >= tokens.len() {
-        return Value::String(String::new());
-    }
-    let tok = tokens[*pos].clone();
-    *pos += 1;
-
-    if tok.starts_with('"') && tok.ends_with('"') {
-        Value::String(tok[1..tok.len() - 1].to_string())
-    } else if let Ok(i) = tok.parse::<i64>() {
-        Value::Int(i)
-    } else if let Ok(f) = tok.parse::<f64>() {
-        Value::Float(f)
-    } else if tok == "true" {
-        Value::Bool(true)
-    } else if tok == "false" {
-        Value::Bool(false)
-    } else {
-        Value::String(tok)
-    }
-}
-
-fn parse_int(tokens: &[String], pos: &mut usize) -> Option<i64> {
-    if *pos < tokens.len() {
-        if let Ok(n) = tokens[*pos].parse::<i64>() {
-            *pos += 1;
-            return Some(n);
+    fn value(&mut self) -> Result<Value> {
+        match self.next()? {
+            Token::Value(value) => Ok(value),
+            Token::Word(word) if word == "true" || word == "false" => Ok(Value::Bool(word == "true")),
+            token => Err(format!("expected a value, but got {token}")),
         }
     }
-    None
+
+    fn need(&mut self, sign: &'static str) -> Result<()> {
+        match self.next()? {
+            Token::Sign(found) if found == sign => Ok(()),
+            token => Err(format!("expected {sign} but got {token}")),
+        }
+    }
+
+    fn need_word(&mut self, word: &str) -> Result<()> {
+        if self.eat_word(word) {
+            return Ok(());
+        }
+        Err(format!("expected {word} but got {}", self.next()?))
+    }
+
+    fn eat(&mut self, sign: &'static str) -> bool {
+        let found = self.tokens.get(self.at) == Some(&Token::Sign(sign));
+        self.at += usize::from(found);
+        found
+    }
+
+    /// Words like MATCH can be written with small letters too.
+    fn eat_word(&mut self, word: &str) -> bool {
+        let found = matches!(self.tokens.get(self.at), Some(Token::Word(w)) if w.eq_ignore_ascii_case(word));
+        self.at += usize::from(found);
+        found
+    }
+
+    fn next(&mut self) -> Result<Token> {
+        let token = self.tokens.get(self.at).cloned().ok_or("the query ends too early")?;
+        self.at += 1;
+        Ok(token)
+    }
 }
 
-// ── Tests ─────────────────────────────────────────────────────────────────────
+impl std::fmt::Display for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Token::Word(word) => f.write_str(word),
+            Token::Value(value) => f.write_str(&value.key()),
+            Token::Sign(sign) => f.write_str(sign),
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_parse_match_all_nodes_of_label() {
-        let plan = parse("MATCH (n:Person) RETURN n").unwrap();
-        match plan {
-            QueryPlan::Project(inner, aliases) => {
-                assert!(aliases.contains(&"n".to_string()));
-                match *inner {
-                    QueryPlan::ScanNodes(label) => assert_eq!(label, "Person"),
-                    _ => panic!("expected ScanNodes"),
-                }
-            }
-            _ => panic!("expected Project"),
-        }
+    fn query(text: &str) -> Query {
+        parse(text, &Properties::new()).unwrap_or_else(|error| panic!("{text}: {error}"))
+    }
+
+    fn error(text: &str) -> String {
+        parse(text, &Properties::new()).unwrap_err()
+    }
+
+    fn hops(text: &str) -> (usize, usize) {
+        let hops = query(&format!("MATCH (a)-[:KNOWS{text}]->(b) RETURN b")).hops.unwrap();
+        (hops.min, hops.max)
     }
 
     #[test]
-    fn test_parse_match_with_property_filter() {
-        let plan = parse(r#"MATCH (n:Person {name: "Alice"}) RETURN n"#).unwrap();
-        match plan {
-            QueryPlan::Project(inner, _) => {
-                match *inner {
-                    QueryPlan::Filter(scan, pred) => {
-                        match *scan {
-                            QueryPlan::ScanNodes(label) => assert_eq!(label, "Person"),
-                            _ => panic!("expected ScanNodes"),
-                        }
-                        match pred {
-                            Predicate::Eq(_, prop, val) => {
-                                assert_eq!(prop, "name");
-                                assert_eq!(val, Value::String("Alice".into()));
-                            }
-                        }
-                    }
-                    _ => panic!("expected Filter"),
-                }
-            }
-            _ => panic!("expected Project"),
-        }
+    fn a_node_with_label_and_property() {
+        let query = query(r#"MATCH (n:Person {name: "Alice", age: 30}) RETURN n"#);
+        assert_eq!(query.start.name, "n");
+        assert_eq!(query.start.label.as_deref(), Some("Person"));
+        assert_eq!(query.start.wanted, [("name".into(), "Alice".into()), ("age".into(), 30.into())]);
+        assert_eq!(query.hops, None);
+        assert_eq!(query.columns, [Column { title: "n".into(), of_end: false, property: None }]);
     }
 
     #[test]
-    fn test_parse_simple_relationship() {
-        let plan = parse("MATCH (n:Person)-[r:KNOWS]->(m:Person) RETURN n, m").unwrap();
-        match plan {
-            QueryPlan::PathMatch { rel_type, min_hops, max_hops, return_aliases, .. } => {
-                assert_eq!(rel_type, Some("KNOWS".to_string()));
-                assert_eq!(min_hops, 1);
-                assert_eq!(max_hops, 1);
-                assert!(return_aliases.contains(&"n".to_string()));
-                assert!(return_aliases.contains(&"m".to_string()));
-            }
-            _ => panic!("expected PathMatch"),
-        }
+    fn where_is_the_same_as_a_property_in_the_pattern() {
+        let short = query(r#"MATCH (n:Person {name: "Alice", age: 30}) RETURN n"#);
+        assert_eq!(query(r#"match (n:Person) where n.name = "Alice" and n.age = 30 return n"#), short);
     }
 
     #[test]
-    fn test_parse_variable_length_path() {
-        let plan = parse(r#"MATCH (n:Person)-[:KNOWS*1..3]->(m:Person) WHERE n.name = "Alice" RETURN m"#).unwrap();
-        match plan {
-            QueryPlan::PathMatch { min_hops, max_hops, where_pred, .. } => {
-                assert_eq!(min_hops, 1);
-                assert_eq!(max_hops, 3);
-                assert!(where_pred.is_some());
-            }
-            _ => panic!("expected PathMatch"),
-        }
+    fn two_nodes_and_the_columns() {
+        let query = query("MATCH (n:Person)-[r:KNOWS]->(m:Movie) WHERE m.year = 1999 RETURN DISTINCT n, m.title");
+        let hops = query.hops.unwrap();
+        assert_eq!((hops.kind.as_deref(), hops.min, hops.max), (Some("KNOWS"), 1, 1));
+        assert_eq!(hops.end.label.as_deref(), Some("Movie"));
+        assert_eq!(hops.end.wanted, [("year".into(), 1999.into())]);
+        assert!(query.distinct);
+        let titles: Vec<_> = query.columns.iter().map(|c| (c.title.as_str(), c.of_end)).collect();
+        assert_eq!(titles, [("n", false), ("m.title", true)]);
+    }
+
+    /// `*1..3` was an error in the old version.
+    #[test]
+    fn the_number_of_hops() {
+        assert_eq!(hops(""), (1, 1));
+        assert_eq!(hops("*1..3"), (1, 3));
+        assert_eq!(hops("*2"), (2, 2));
+        assert_eq!(hops("*..3"), (1, 3));
+        assert_eq!(hops("*2.."), (2, usize::MAX));
+        assert_eq!(hops("*"), (1, usize::MAX));
+        assert_eq!(hops("*0..1"), (0, 1));
+        assert_eq!(query("MATCH (a)-->(b) RETURN b").hops.unwrap().kind, None);
     }
 
     #[test]
-    fn test_parse_where_clause() {
-        let plan = parse(r#"MATCH (n:Person) WHERE n.name = "Alice" RETURN n"#).unwrap();
-        match plan {
-            QueryPlan::Project(inner, _) => match *inner {
-                QueryPlan::Filter(_, pred) => match pred {
-                    Predicate::Eq(alias, prop, val) => {
-                        assert_eq!(alias, "n");
-                        assert_eq!(prop, "name");
-                        assert_eq!(val, Value::String("Alice".into()));
-                    }
-                },
-                _ => panic!("expected Filter"),
-            },
-            _ => panic!("expected Project"),
-        }
+    fn values() {
+        let query = query(r#"MATCH (n {a: -3, b: 0.5, c: true, d: 'it\'s', e: "é ü"}) RETURN n"#);
+        let values: Vec<Value> = query.start.wanted.into_iter().map(|(_, value)| value).collect();
+        assert_eq!(values, [(-3).into(), 0.5.into(), Value::Bool(true), "it's".into(), "é ü".into()]);
+    }
+
+    /// A parameter is always one value, whatever is in it.
+    #[test]
+    fn a_parameter_is_never_read_as_part_of_the_query() {
+        let trick = r#"x"}) RETURN n"#;
+        let text = "MATCH (n {name: $name}) RETURN n";
+        let query = parse(text, &crate::properties([("name", trick)])).unwrap();
+        assert_eq!(query.start.wanted, [("name".into(), trick.into())]);
+        assert_eq!(error(text), "the parameter $name is missing");
     }
 
     #[test]
-    fn test_parse_return_projects_correct_columns() {
-        let plan = parse("MATCH (n:Person)-[r:KNOWS]->(m:Person) RETURN n, m").unwrap();
-        match plan {
-            QueryPlan::PathMatch { return_aliases, .. } => {
-                assert_eq!(return_aliases.len(), 2);
-                assert!(return_aliases.contains(&"n".to_string()));
-                assert!(return_aliases.contains(&"m".to_string()));
-            }
-            _ => panic!("expected PathMatch"),
-        }
+    fn mistakes_are_errors() {
+        assert_eq!(error("MATCH (n:Person RETURN n"), "expected ) but got RETURN");
+        assert_eq!(error("MATCH (n:Person) RETURN m"), "no node is called m");
+        assert_eq!(error("MATCH (n:Person) WHERE m.name = 1 RETURN n"), "no node is called m");
+        assert_eq!(error("MATCH (n:Person) WHERE n.age > 30 RETURN n"), "did not expect '>'");
+        assert_eq!(error("MATCH (n)-[:KNOWS]->(n) RETURN n"), "two nodes are called n");
+        assert_eq!(error("MATCH (n) RETURN n LIMIT 3"), "did not expect LIMIT after the end");
+        assert_eq!(error("MATCH (n)-[:KNOWS*3..1]->(m) RETURN n"), "*3..1 has the numbers in the wrong order");
+        assert_eq!(error("MATCH (n)"), "the query ends too early");
+        assert!(error(r#"MATCH (n {name: "Alice}) RETURN n"#).contains("no quote"));
+        assert!(parse("", &Properties::new()).is_err());
     }
 }

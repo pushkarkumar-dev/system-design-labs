@@ -5,18 +5,16 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
 
+import java.util.List;
 import java.util.Map;
 
 /**
- * Spring Boot 3.3 demo: run the same Cypher queries against Neo4j that our
- * Rust Cypher-lite engine supports. Shows the Neo4j driver API in practice.
+ * Five people who know each other, and three cities with roads.
  *
- * Prerequisites:
- *   - Neo4j 5.x running on bolt://localhost:7687 (or docker run neo4j)
- *   - Seed data: run seed.cypher in Neo4j Browser first
+ * Start the Rust server first, in labs/property-graph-db:
+ *   cargo run --release
  *
- * Run:
- *   cd labs/property-graph-db/java-integration
+ * Then run this, in labs/property-graph-db/java-integration:
  *   mvn spring-boot:run
  */
 @SpringBootApplication
@@ -27,57 +25,36 @@ public class GraphDemoApplication {
     }
 
     @Bean
-    CommandLineRunner demo(GraphClient client) {
+    CommandLineRunner demo(GraphClient graph) {
         return args -> {
-            System.out.println("\n=== Property Graph Database — Java/Neo4j Demo ===\n");
-
-            System.out.println("1. MATCH (n:Person) RETURN n");
-            System.out.println("   [Rust equiv: graph.find_nodes(\"Person\") with label index]");
-            try {
-                var persons = client.findAllPersons();
-                persons.forEach(row -> System.out.println("   " + row));
-            } catch (Exception e) {
-                System.out.println("   [Neo4j not running — expected in CI: " + e.getMessage() + "]");
+            var people = List.of("Alice", "Bob", "Carol", "Dave", "Eve").stream()
+                    .map(name -> graph.addNode("Person", Map.of("name", name))).toList();
+            int[][] friends = {{0, 1}, {0, 2}, {1, 2}, {2, 3}, {3, 4}};
+            for (int[] pair : friends) {
+                graph.addEdge(people.get(pair[0]), people.get(pair[1]), "KNOWS", Map.of());
             }
-            System.out.println();
 
-            System.out.println("2. MATCH (n:Person {name: \"Alice\"}) RETURN n");
-            System.out.println("   [Rust equiv: PropertyIndex.lookup(\"Person\", \"name\", \"Alice\")]");
-            try {
-                var result = client.findPersonByName("Alice");
-                result.forEach(row -> System.out.println("   " + row));
-            } catch (Exception e) {
-                System.out.println("   [Neo4j not running — expected in CI: " + e.getMessage() + "]");
-            }
-            System.out.println();
+            String friendsOfFriends = "MATCH (a:Person {name: $name})-[:KNOWS*1..3]->(b:Person) RETURN b.name";
+            show(graph, friendsOfFriends);
+            graph.createIndex("Person", "name");
+            System.out.println("the same with an index on the name:");
+            show(graph, friendsOfFriends);
 
-            System.out.println("3. MATCH (n:Person)-[:KNOWS]->(m:Person) WHERE n.name = \"Alice\" RETURN m");
-            System.out.println("   [Rust equiv: executor.execute(PathMatch{rel_type: KNOWS}, graph)]");
-            System.out.println("   Neo4j uses index-free adjacency: O(1) per hop via relationship record chain.");
-            System.out.println("   Our Rust impl uses HashMap lookup: O(1) amortized but with cache misses.");
-            try {
-                var friends = client.findFriends("Alice");
-                friends.forEach(row -> System.out.println("   " + row));
-            } catch (Exception e) {
-                System.out.println("   [Neo4j not running — expected in CI: " + e.getMessage() + "]");
-            }
-            System.out.println();
-
-            System.out.println("4. MATCH (n:Person)-[:KNOWS*1..3]->(m:Person) WHERE n.name = \"Alice\" RETURN m");
-            System.out.println("   [Rust equiv: dfs_traverse(graph, alice_id, \"KNOWS\", 1, 3)]");
-            try {
-                var hops = client.findFriendsUpTo3Hops("Alice");
-                System.out.println("   Found " + hops.size() + " friends within 3 hops:");
-                hops.forEach(row -> System.out.println("   " + row.get("name")));
-            } catch (Exception e) {
-                System.out.println("   [Neo4j not running — expected in CI: " + e.getMessage() + "]");
-            }
-            System.out.println();
-
-            System.out.println("Key difference: Neo4j's variable-length path uses relationship pointer");
-            System.out.println("chains (index-free adjacency). Our DFS uses a HashMap<NodeId, Vec<EdgeId>>");
-            System.out.println("which adds one HashMap lookup per hop instead of one pointer dereference.");
-            System.out.println("At 1M nodes this is imperceptible; at 1B nodes Neo4j wins decisively.");
+            int oslo = graph.addNode("City", Map.of("name", "Oslo"));
+            int bergen = graph.addNode("City", Map.of("name", "Bergen"));
+            int hamar = graph.addNode("City", Map.of("name", "Hamar"));
+            graph.addEdge(oslo, bergen, "ROAD", Map.of("hours", 10));
+            graph.addEdge(oslo, hamar, "ROAD", Map.of("hours", 1));
+            graph.addEdge(hamar, bergen, "ROAD", Map.of("hours", 1.5));
+            var way = graph.cheapest(oslo, bergen, "ROAD", "hours").orElseThrow();
+            System.out.printf("Oslo to Bergen: %.1f hours over %d roads%n", way.cost(), way.edges().size());
         };
+    }
+
+    private static void show(GraphClient graph, String query) {
+        var result = graph.query(query, Map.of("name", "Alice"));
+        System.out.printf("%s%n  %s, looked at %d nodes and %d edges%n", query,
+                result.rows().stream().map(row -> row.get(0)).toList(),
+                result.looked().nodes(), result.looked().edges());
     }
 }

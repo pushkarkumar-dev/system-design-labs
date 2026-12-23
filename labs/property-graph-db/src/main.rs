@@ -1,132 +1,124 @@
-//! Property Graph Database — demo: social network graph + Cypher-lite queries.
+//! The graph (v3) as a small HTTP server.
+//!
+//! Routes:
+//!   POST   /nodes    {"labels":["Person"],"properties":{"name":"Alice"}}  → {"id":0}
+//!   POST   /edges    {"from":0,"to":1,"type":"KNOWS","properties":{}}     → {"id":0}
+//!   DELETE /edges/0                                                       → {"deleted":true}
+//!   POST   /indexes  {"label":"Person","property":"name"}                 → {"ok":true}
+//!   POST   /query    {"query":"MATCH (a {name: $name})-->(b) RETURN b.name","parameters":{"name":"Alice"}}
+//!                    → {"columns":["b.name"],"rows":[["Bob"]],"looked":{"nodes":2,"edges":1}}
+//!   GET    /cheapest?from=0&to=1&type=KNOWS&cost=km
+//!                    → {"way":{"cost":2.0,"nodes":[0,1],"edges":[0]},"looked":{"nodes":1,"edges":1}}
+//!   GET    /health   → {"status":"ok","nodes":2,"edges":1}
+//!
+//! Without `cost` every edge costs 1. `"way":null` means that there is none. A
+//! mistake is answered with status 400 and the reason as text.
+//!
+//! Usage:
+//!   cargo run --release -- --port 7878
+//!
+//! Everything is in memory: after a restart the graph is empty. The server
+//! listens on this computer only: there is no login.
 
-use std::collections::HashMap;
-use property_graph_db::{
-    executor::execute,
-    graph::Graph,
-    index::{LabelIndex, PropertyIndex},
-    path::{page_rank, shortest_path},
-    query::parse,
-    NodeId,
-    Value,
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{delete, get, post},
+    Json, Router,
 };
+use serde::{Deserialize, Serialize};
 
-fn main() {
-    println!("=== Property Graph Database Demo ===\n");
+use property_graph_db::{query::parse, v3, Answer, Graph, Looked, Properties, Trip, Way};
 
-    // ── Build a social network graph ──────────────────────────────────────────
-    let mut g = Graph::new();
-    let mut label_idx = LabelIndex::new();
-    let mut prop_idx = PropertyIndex::new();
+/// One request at a time.
+type Shared = Arc<Mutex<Graph>>;
+type Reply<T> = Result<Json<T>, (StatusCode, String)>;
 
-    let alice = g.add_node(vec!["Person".into()], props(&[("name", "Alice"), ("age", "30")]));
-    let bob   = g.add_node(vec!["Person".into()], props(&[("name", "Bob"),   ("age", "25")]));
-    let carol = g.add_node(vec!["Person".into()], props(&[("name", "Carol"), ("age", "28")]));
-    let dave  = g.add_node(vec!["Person".into()], props(&[("name", "Dave"),  ("age", "35")]));
-    let eve   = g.add_node(vec!["Person".into()], props(&[("name", "Eve"),   ("age", "22")]));
-    let matrix = g.add_node(vec!["Movie".into()], {
-        let mut m = HashMap::new();
-        m.insert("title".into(), Value::String("The Matrix".into()));
-        m
-    });
+#[derive(Deserialize)]
+struct NewNode { labels: Vec<String>, #[serde(default)] properties: Properties }
+#[derive(Deserialize)]
+struct NewEdge { from: usize, to: usize, r#type: String, #[serde(default)] properties: Properties }
+#[derive(Serialize)]
+struct Added { id: usize }
+#[derive(Serialize)]
+struct Deleted { deleted: bool }
 
-    // Index all nodes
-    for id in [alice, bob, carol, dave, eve, matrix] {
-        label_idx.insert(g.get_node(id).unwrap());
-    }
+#[derive(Deserialize)]
+struct NewIndex { label: String, property: String }
+#[derive(Serialize)]
+struct Done { ok: bool }
 
-    // Build property index on :Person(name)
-    prop_idx.create_index("Person", "name", g.nodes.values());
+#[derive(Deserialize)]
+struct Question { query: String, #[serde(default)] parameters: Properties }
+#[derive(Deserialize)]
+struct FromTo { from: usize, to: usize, r#type: String, cost: Option<String> }
+#[derive(Serialize)]
+struct Found { way: Option<Way>, looked: Looked }
 
-    // Relationships
-    g.add_edge(alice, bob,   "KNOWS".into(), HashMap::new());
-    g.add_edge(bob,   carol, "KNOWS".into(), HashMap::new());
-    g.add_edge(carol, dave,  "KNOWS".into(), HashMap::new());
-    g.add_edge(dave,  eve,   "KNOWS".into(), HashMap::new());
-    g.add_edge(alice, carol, "KNOWS".into(), HashMap::new());
-    g.add_edge(alice, matrix, "WATCHED".into(), {
-        let mut m = HashMap::new();
-        m.insert("rating".into(), Value::Int(5));
-        m
-    });
+#[derive(Serialize)]
+struct Health { status: &'static str, nodes: usize, edges: usize }
 
-    println!("Graph: {} nodes, {} edges", g.node_count(), g.edge_count());
-    println!();
-
-    // ── v0: basic queries ─────────────────────────────────────────────────────
-    println!("--- v0: adjacency list ---");
-    let mut nbrs = g.neighbors(alice);
-    nbrs.sort();
-    println!("Alice's neighbors: {:?}", nbrs);
-    println!("Linear scan for :Person nodes: {}", g.find_nodes("Person").len());
-    println!();
-
-    // ── v1: Cypher-lite queries ───────────────────────────────────────────────
-    println!("--- v1: Cypher-lite queries ---");
-
-    let q1 = parse("MATCH (n:Person) RETURN n").unwrap();
-    let r1 = execute(&q1, &g);
-    println!("MATCH (n:Person) RETURN n => {} rows", r1.len());
-
-    let q2 = parse(r#"MATCH (n:Person {name: "Alice"}) RETURN n"#).unwrap();
-    let r2 = execute(&q2, &g);
-    println!(r#"MATCH (n:Person {{name: "Alice"}}) RETURN n => {} row"#, r2.len());
-
-    let q3 = parse("MATCH (n:Person)-[r:KNOWS]->(m:Person) RETURN n, m").unwrap();
-    let r3 = execute(&q3, &g);
-    println!("MATCH (n:Person)-[r:KNOWS]->(m:Person) RETURN n, m => {} rows", r3.len());
-
-    let q4 = parse(r#"MATCH (n:Person)-[:KNOWS*1..3]->(m:Person) WHERE n.name = "Alice" RETURN m"#).unwrap();
-    let r4 = execute(&q4, &g);
-    println!("MATCH (n:Person)-[:KNOWS*1..3]->(m) WHERE n.name = Alice => {} rows", r4.len());
-    for row in &r4 {
-        if let Some(node) = row.get("m") {
-            println!("  found: {:?}", node.properties.get("name"));
-        }
-    }
-    println!();
-
-    // ── v2: index lookup ─────────────────────────────────────────────────────
-    println!("--- v2: index lookups ---");
-
-    // LabelIndex O(1) lookup
-    let person_ids = label_idx.get("Person").map(|s| s.len()).unwrap_or(0);
-    println!("LabelIndex lookup :Person => {} nodes (O(1))", person_ids);
-
-    // PropertyIndex lookup
-    let result = prop_idx.lookup("Person", "name", &Value::String("Carol".into()));
-    println!("PropertyIndex :Person(name='Carol') => {:?}", result);
-
-    // BFS shortest path: Alice -> Eve
-    let path = shortest_path(&g, alice, eve, None);
-    println!("BFS Alice -> Eve: {:?}", path.as_ref().map(|p| p.len()));
-
-    // PageRank
-    let ranks = page_rank(&g, 20, 0.85);
-    let total: f64 = ranks.values().sum();
-    println!("PageRank total = {:.4} (should be ~1.0)", total);
-    let mut ranked: Vec<(NodeId, f64)> = ranks.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-    println!("Top-ranked nodes (by PageRank):");
-    for (id, score) in &ranked[..ranked.len().min(3)] {
-        let name = g.get_node(*id)
-            .and_then(|n| n.properties.get("name"))
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| format!("id={}", id));
-        println!("  {} => {:.4}", name, score);
-    }
+/// The value after `--name`, or the default.
+fn arg<T: FromStr>(name: &str, default: T) -> T {
+    std::env::args().skip_while(|a| a != name).nth(1).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-fn props(pairs: &[(&str, &str)]) -> HashMap<String, Value> {
-    pairs
-        .iter()
-        .map(|(k, v)| {
-            let val = if let Ok(i) = v.parse::<i64>() {
-                Value::Int(i)
-            } else {
-                Value::String(v.to_string())
-            };
-            (k.to_string(), val)
-        })
-        .collect()
+#[tokio::main]
+async fn main() {
+    let port: u16 = arg("--port", 7878);
+    let app = Router::new()
+        .route("/nodes", post(add_node))
+        .route("/edges", post(add_edge))
+        .route("/edges/:id", delete(remove_edge))
+        .route("/indexes", post(create_index))
+        .route("/query", post(query))
+        .route("/cheapest", get(cheapest))
+        .route("/health", get(health))
+        .with_state(Shared::default());
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("failed to listen");
+    println!("listening on http://127.0.0.1:{port}");
+    axum::serve(listener, app).await.unwrap();
+}
+
+async fn add_node(State(graph): State<Shared>, Json(node): Json<NewNode>) -> Json<Added> {
+    let labels: Vec<&str> = node.labels.iter().map(String::as_str).collect();
+    Json(Added { id: graph.lock().unwrap().add_node(&labels, node.properties) })
+}
+
+async fn add_edge(State(graph): State<Shared>, Json(edge): Json<NewEdge>) -> Reply<Added> {
+    let id = graph.lock().unwrap().add_edge(edge.from, edge.to, &edge.r#type, edge.properties);
+    Ok(Json(Added { id: id.map_err(mistake)? }))
+}
+
+async fn remove_edge(State(graph): State<Shared>, Path(id): Path<usize>) -> Json<Deleted> {
+    Json(Deleted { deleted: graph.lock().unwrap().remove_edge(id) })
+}
+
+async fn create_index(State(graph): State<Shared>, Json(index): Json<NewIndex>) -> Json<Done> {
+    graph.lock().unwrap().create_index(&index.label, &index.property);
+    Json(Done { ok: true })
+}
+
+async fn query(State(graph): State<Shared>, Json(question): Json<Question>) -> Reply<Answer> {
+    let query = parse(&question.query, &question.parameters).map_err(mistake)?;
+    Ok(Json(v3::run(&graph.lock().unwrap(), &query)))
+}
+
+async fn cheapest(State(graph): State<Shared>, Query(q): Query<FromTo>) -> Reply<Found> {
+    let trip = Trip { from: q.from, to: q.to, kind: &q.r#type, cost: q.cost.as_deref() };
+    let (way, looked) = v3::cheapest(&graph.lock().unwrap(), &trip).map_err(mistake)?;
+    Ok(Json(Found { way, looked }))
+}
+
+async fn health(State(graph): State<Shared>) -> Json<Health> {
+    let graph = graph.lock().unwrap();
+    Json(Health { status: "ok", nodes: graph.nodes.len(), edges: graph.edges.len() })
+}
+
+fn mistake(error: String) -> (StatusCode, String) {
+    (StatusCode::BAD_REQUEST, error)
 }
