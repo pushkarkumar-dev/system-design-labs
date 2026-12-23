@@ -1,88 +1,109 @@
-//! # Document Database
+//! # Document database
 //!
-//! Three staged implementations, each in its own module:
+//! A document says itself what is in it, so two documents of one collection can
+//! have different fields. And a query can ask for every field. Four versions,
+//! each in its own module, each runs:
 //!
-//! - `v0` — in-memory document store. HashMap-based, no persistence.
-//!           Core schemaless operations visible without I/O complexity.
-//! - `v1` — BSON-like binary encoding on disk. Type-tagged fields.
-//!           Each collection stored in its own file.
-//! - `v2` — Secondary indexes. BTreeMap per indexed field.
-//!           O(1) field lookup vs O(n) full scan.
+//! - `v0` — the documents in memory. A find looks at all of them.
+//! - `v1` — the documents in a file, as typed bytes. A find reads all of them.
+//! - `v2` — an index: for each value of a field, the documents that have it. A
+//!   find reads only those.
+//! - `v3` — with more than one index, the one with the shortest list is used.
+//!
+//! All four give the same answers. What differs is how many documents they have
+//! to read for it, so every answer says that, too (`Found`).
+//!
+//! The bytes of a document are in `bytes`, and the file is in `collection`.
 
+use std::io;
+use std::path::Path;
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+pub mod bytes;
+pub mod collection;
 pub mod v0;
 pub mod v1;
 pub mod v2;
+pub mod v3;
 
-/// A document identifier — a UUID string.
-pub type DocId = String;
+/// 1, 2, 3 … in each collection. It is in the document, too, as `_id`.
+pub type DocId = u64;
 
-/// A document is a JSON object (arbitrary key-value pairs).
-pub type Document = serde_json::Value;
+/// The fields of a document.
+pub type Document = Map<String, Value>;
 
-/// A simple equality filter: field name → expected value.
-pub type Filter = std::collections::HashMap<String, serde_json::Value>;
+/// The fields that a document must have, and their values.
+pub type Filter = Map<String, Value>;
 
-/// Generate a new document ID (v4 UUID).
-pub fn new_doc_id() -> DocId {
-    uuid::Uuid::new_v4().to_string()
+/// The answer to a find, and how much work it was.
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct Found {
+    /// In the order of their ids.
+    pub documents: Vec<Document>,
+    /// This many documents had to be read for it.
+    pub read: usize,
+    /// The field whose index helped.
+    pub index: Option<String>,
 }
 
-/// Check whether a document matches all conditions in a filter.
-/// Every key in the filter must be present in the document with an equal value.
-/// An empty filter matches all documents.
-pub fn matches_filter(doc: &Document, filter: &Filter) -> bool {
-    if filter.is_empty() {
-        return true;
+/// What every version can do, so the same input can run through all of them.
+pub trait Store: Send {
+    /// Stores a document under its `_id`. An older one with this id is gone then.
+    fn save(&mut self, collection: &str, document: Document) -> io::Result<()>;
+
+    fn get(&self, collection: &str, id: DocId) -> io::Result<Option<Document>>;
+
+    fn find(&self, collection: &str, filter: &Filter) -> io::Result<Found>;
+
+    /// v0 and v1 have no indexes. They say `false`.
+    fn create_index(&mut self, collection: &str, field: &str) -> io::Result<bool>;
+
+    /// The id for the next new document.
+    fn next_id(&self, collection: &str) -> DocId;
+
+    /// A new document. The store gives it an id.
+    fn insert(&mut self, collection: &str, mut document: Document) -> io::Result<DocId> {
+        let id = self.next_id(collection);
+        document.insert("_id".into(), id.into());
+        self.save(collection, document)?;
+        Ok(id)
     }
-    let obj = match doc.as_object() {
-        Some(o) => o,
-        None => return false,
-    };
-    for (key, expected) in filter {
-        match obj.get(key) {
-            Some(actual) => {
-                if actual != expected {
-                    return false;
-                }
-            }
-            None => return false,
+
+    /// Another document under the same id. `false` if there is no such id.
+    fn replace(&mut self, collection: &str, id: DocId, mut document: Document) -> io::Result<bool> {
+        if self.get(collection, id)?.is_none() {
+            return Ok(false);
         }
+        document.insert("_id".into(), id.into());
+        self.save(collection, document)?;
+        Ok(true)
     }
-    true
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
+/// Opens version 0, 1, 2 or 3 in a folder.
+pub fn open(version: usize, dir: &Path) -> io::Result<Box<dyn Store>> {
+    Ok(match version {
+        0 => Box::new(v0::Db::default()),
+        1 => Box::new(v1::Db::open(dir)?),
+        2 => Box::new(v2::Db::open(dir)?),
+        3 => Box::new(v3::Db::open(dir)?),
+        _ => return Err(io::Error::other("there are only the versions 0 to 3")),
+    })
+}
 
-    #[test]
-    fn empty_filter_matches_all() {
-        let doc = json!({"name": "Alice", "age": 30});
-        assert!(matches_filter(&doc, &Filter::new()));
-    }
+/// Does the document have all the fields of the filter, with the same values?
+/// The text "1", the number 1 and the number 1.0 are three different values.
+pub fn matches(document: &Document, filter: &Filter) -> bool {
+    filter.iter().all(|(field, value)| document.get(field) == Some(value))
+}
 
-    #[test]
-    fn equality_filter_matches() {
-        let doc = json!({"status": "active", "score": 42});
-        let mut f = Filter::new();
-        f.insert("status".into(), json!("active"));
-        assert!(matches_filter(&doc, &f));
-    }
+pub fn id_of(document: &Document) -> io::Result<DocId> {
+    document.get("_id").and_then(Value::as_u64).ok_or_else(|| refused("a document needs an _id".into()))
+}
 
-    #[test]
-    fn equality_filter_rejects_mismatch() {
-        let doc = json!({"status": "inactive"});
-        let mut f = Filter::new();
-        f.insert("status".into(), json!("active"));
-        assert!(!matches_filter(&doc, &f));
-    }
-
-    #[test]
-    fn filter_missing_key_rejects() {
-        let doc = json!({"name": "Bob"});
-        let mut f = Filter::new();
-        f.insert("email".into(), json!("bob@example.com"));
-        assert!(!matches_filter(&doc, &f));
-    }
+/// The caller asked for something that does not work.
+pub(crate) fn refused(what: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what)
 }

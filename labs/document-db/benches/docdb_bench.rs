@@ -1,147 +1,72 @@
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use serde_json::json;
-use tempfile::TempDir;
+//! How long a find and an insert take in each version.
+//!
+//! The files were just written, so they come from the memory of the operating
+//! system and not from the disk. An insert does not wait for the disk.
 
-use document_db::v0::DocumentStore as StoreV0;
-use document_db::v1::DocumentStore as StoreV1;
-use document_db::v2::DocumentStore as StoreV2;
-use document_db::Filter;
+use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use document_db::{open, Document, Store};
+use serde_json::{json, Value};
+use tempfile::tempdir;
 
-// ── v0 benchmarks ─────────────────────────────────────────────────────────────
+const USERS: usize = 10_000;
 
-fn bench_v0_insert(c: &mut Criterion) {
-    let mut group = c.benchmark_group("v0-insert");
-    group.throughput(Throughput::Elements(1));
-
-    group.bench_function("in-memory-insert", |b| {
-        let mut store = StoreV0::new();
-        b.iter(|| {
-            store.insert(
-                "users",
-                black_box(json!({"name": "Alice", "email": "alice@example.com", "age": 30})),
-            )
-        });
-    });
-
-    group.finish();
+fn object(value: Value) -> Document {
+    value.as_object().unwrap().clone()
 }
 
-fn bench_v0_find(c: &mut Criterion) {
-    let sizes = [100usize, 1_000, 10_000];
-    let mut group = c.benchmark_group("v0-full-scan-find");
+fn user(i: usize) -> Document {
+    object(json!({"email": format!("user{i}@example.com"), "city": format!("city {}", i % 20), "active": i % 2 == 0}))
+}
 
-    for &n in &sizes {
-        let mut store = StoreV0::new();
-        for i in 0..n {
-            let status = if i % 10 == 0 { "active" } else { "inactive" };
-            store.insert("users", json!({"status": status, "id": i}));
+fn load(store: &mut dyn Store, indexes: &[&str]) {
+    for field in indexes {
+        store.create_index("users", field).unwrap();
+    }
+    for i in 0..USERS {
+        store.insert("users", user(i)).unwrap();
+    }
+}
+
+/// One user out of 10,000, by email, and "active" in the filter, too.
+fn finds(c: &mut Criterion) {
+    let mut group = c.benchmark_group("docdb-find");
+    group.sample_size(20);
+    for version in 0..=3 {
+        let dir = tempdir().unwrap();
+        let mut store = open(version, dir.path()).unwrap();
+        load(&mut *store, &["active", "email"]);
+        let one = object(json!({"email": "user4242@example.com"}));
+        let two = object(json!({"active": true, "email": "user4242@example.com"}));
+        for (what, filter) in [("email", one), ("active-and-email", two)] {
+            group.bench_function(BenchmarkId::new(format!("v{version}"), what), |b| {
+                b.iter(|| {
+                    let found = store.find("users", black_box(&filter)).unwrap();
+                    assert_eq!(found.documents.len(), 1);
+                });
+            });
         }
-        let mut filter = Filter::new();
-        filter.insert("status".into(), json!("active"));
-
-        group.throughput(Throughput::Elements(n as u64));
-        group.bench_with_input(
-            BenchmarkId::from_parameter(n),
-            &n,
-            |b, _| {
-                b.iter(|| store.find("users", black_box(&filter)));
-            },
-        );
     }
     group.finish();
 }
 
-// ── v1 benchmarks ─────────────────────────────────────────────────────────────
-
-fn bench_v1_insert(c: &mut Criterion) {
-    let mut group = c.benchmark_group("v1-bson-insert");
-    group.throughput(Throughput::Elements(1));
-
-    group.bench_function("disk-insert", |b| {
-        let dir = TempDir::new().unwrap();
-        let mut store = StoreV1::open(dir.path()).unwrap();
-        b.iter(|| {
-            store.insert(
-                "users",
-                black_box(json!({"name": "Alice", "email": "alice@example.com", "age": 30_i64})),
-            )
-            .unwrap()
+/// What each index adds to an insert.
+fn inserts(c: &mut Criterion) {
+    let mut group = c.benchmark_group("docdb-insert");
+    group.sample_size(20);
+    for (version, indexes) in [(0, &[][..]), (1, &[]), (3, &[]), (3, &["email"]), (3, &["email", "city", "active"])] {
+        let dir = tempdir().unwrap();
+        let mut store = open(version, dir.path()).unwrap();
+        load(&mut *store, indexes);
+        let mut i = USERS;
+        group.bench_function(BenchmarkId::new(format!("v{version}"), format!("{}-indexes", indexes.len())), |b| {
+            b.iter(|| {
+                i += 1;
+                store.insert("users", black_box(user(i))).unwrap()
+            });
         });
-    });
-    group.finish();
-}
-
-// ── v2 benchmarks ─────────────────────────────────────────────────────────────
-
-fn bench_v2_indexed_find(c: &mut Criterion) {
-    let sizes = [1_000usize, 10_000, 100_000];
-    let mut group = c.benchmark_group("v2-indexed-find");
-
-    for &n in &sizes {
-        let dir = TempDir::new().unwrap();
-        let mut store = StoreV2::open(dir.path()).unwrap();
-
-        // Pre-create index BEFORE inserts so they update it live
-        store.create_index("users", "email").unwrap();
-
-        for i in 0..n {
-            store
-                .insert(
-                    "users",
-                    json!({"email": format!("user{}@example.com", i), "role": "user"}),
-                )
-                .unwrap();
-        }
-
-        let mut filter = Filter::new();
-        filter.insert("email".into(), json!("user42@example.com"));
-
-        group.throughput(Throughput::Elements(1));
-        group.bench_with_input(
-            BenchmarkId::from_parameter(n),
-            &n,
-            |b, _| {
-                b.iter(|| store.find("users", black_box(&filter)).unwrap());
-            },
-        );
     }
     group.finish();
 }
 
-fn bench_v2_insert_with_index(c: &mut Criterion) {
-    let mut group = c.benchmark_group("v2-insert-write-overhead");
-    group.throughput(Throughput::Elements(1));
-
-    group.bench_function("no-index", |b| {
-        let dir = TempDir::new().unwrap();
-        let mut store = StoreV2::open(dir.path()).unwrap();
-        b.iter(|| {
-            store
-                .insert("items", black_box(json!({"name": "Widget", "category": "tools"})))
-                .unwrap()
-        });
-    });
-
-    group.bench_function("one-index", |b| {
-        let dir = TempDir::new().unwrap();
-        let mut store = StoreV2::open(dir.path()).unwrap();
-        store.create_index("items", "category").unwrap();
-        b.iter(|| {
-            store
-                .insert("items", black_box(json!({"name": "Widget", "category": "tools"})))
-                .unwrap()
-        });
-    });
-
-    group.finish();
-}
-
-criterion_group!(
-    benches,
-    bench_v0_insert,
-    bench_v0_find,
-    bench_v1_insert,
-    bench_v2_indexed_find,
-    bench_v2_insert_with_index,
-);
+criterion_group!(benches, finds, inserts);
 criterion_main!(benches);

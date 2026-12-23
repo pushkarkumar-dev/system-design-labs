@@ -1,28 +1,24 @@
 package dev.pushkar.docdb;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.http.converter.json.Jackson2ObjectMapperBuilder;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.*;
-import static org.mockito.Mockito.*;
+import static org.mockito.Mockito.when;
 
-/**
- * Unit tests for {@link DocumentDbTemplate}.
- *
- * DocumentDbClient is mocked — these tests verify the template's behaviour
- * (POJO conversion, delegation, index call) without requiring a live server.
- */
+/** Java objects to documents and back, with a mocked client: no Rust server needed. */
 @ExtendWith(MockitoExtension.class)
 class DocumentDbTemplateTest {
+
+    record User(String email, Integer age) {}
 
     @Mock
     private DocumentDbClient client;
@@ -31,79 +27,34 @@ class DocumentDbTemplateTest {
 
     @BeforeEach
     void setUp() {
-        template = new DocumentDbTemplate(client, new ObjectMapper());
+        template = new DocumentDbTemplate(client, Jackson2ObjectMapperBuilder.json().build()); // as in Spring Boot
     }
 
-    /** insert() converts the POJO to a Map and returns the ID from the client. */
     @Test
-    void insertReturnsDelegatedId() {
-        when(client.insert(eq("users"), anyMap())).thenReturn("doc-uuid-123");
+    void an_object_is_stored_with_its_fields() {
+        when(client.insert("users", Map.of("email", "ana@example.com", "age", 30))).thenReturn(7L);
 
-        record User(String email, int age) {}
-        String id = template.insert("users", new User("alice@example.com", 30));
-
-        assertThat(id).isEqualTo("doc-uuid-123");
-        verify(client).insert(eq("users"), argThat(m -> "alice@example.com".equals(m.get("email"))));
+        assertThat(template.insert("users", new User("ana@example.com", 30))).isEqualTo(7);
     }
 
-    /** find() returns deserialized POJOs for matching documents. */
     @Test
-    void findReturnsMatchingDocuments() {
-        var rawDocs = List.of(
-                Map.<String, Object>of("email", "alice@example.com", "age", 30),
-                Map.<String, Object>of("email", "bob@example.com",   "age", 25)
-        );
-        when(client.find(eq("users"), anyMap())).thenReturn(rawDocs);
+    void a_document_comes_back_as_an_object() {
+        when(client.get("users", 7)).thenReturn(Optional.of(Map.of("_id", 7, "email", "ana@example.com", "age", 30)));
+        when(client.get("users", 8)).thenReturn(Optional.empty());
 
-        var results = template.find("users", Map.of("role", "user"), Map.class);
-
-        assertThat(results).hasSize(2);
-        assertThat(results.get(0)).containsEntry("email", "alice@example.com");
+        assertThat(template.findById("users", 7, User.class)).contains(new User("ana@example.com", 30));
+        assertThat(template.findById("users", 8, User.class)).isEmpty();
     }
 
-    /** find() with an empty filter returns all documents (server returns full collection). */
+    /** Nobody checks the fields when a document is stored, so this happens. */
     @Test
-    void emptyFilterReturnsAllDocuments() {
-        var rawDocs = List.of(
-                Map.<String, Object>of("name", "Doc A"),
-                Map.<String, Object>of("name", "Doc B"),
-                Map.<String, Object>of("name", "Doc C")
-        );
-        when(client.find(eq("items"), eq(Map.of()))).thenReturn(rawDocs);
+    void a_missing_field_is_null_and_an_unknown_one_is_left_out() {
+        Map<String, Object> filter = Map.of("city", "Rome");
+        when(client.find("users", filter)).thenReturn(new DocumentDbClient.Found(
+                List.of(Map.of("_id", 1, "email", "ana@example.com"), Map.of("_id", 2, "age", 25, "city", "Rome")),
+                2, null));
 
-        var results = template.find("items", Map.of(), Map.class);
-
-        assertThat(results).hasSize(3);
-        verify(client).find("items", Map.of());
-    }
-
-    /** createIndex() delegates to client before find() — calling order matters. */
-    @Test
-    void createIndexDelegatesBeforeFind() {
-        var rawDocs = List.of(Map.<String, Object>of("email", "alice@example.com"));
-        when(client.find(eq("users"), anyMap())).thenReturn(rawDocs);
-
-        // Simulate the typical pattern: create index, then find
-        template.createIndex("users", "email");
-        template.find("users", Map.of("email", "alice@example.com"), Map.class);
-
-        var order = inOrder(client);
-        order.verify(client).createIndex("users", "email");
-        order.verify(client).find(eq("users"), anyMap());
-    }
-
-    /** findById() deserializes the raw map into the target POJO type. */
-    @Test
-    void findByIdDeserializesToPojo() {
-        record User(String email, int age) {}
-
-        when(client.get("users", "doc-123"))
-                .thenReturn(Optional.of(Map.of("email", "alice@example.com", "age", 30)));
-
-        Optional<User> result = template.findById("users", "doc-123", User.class);
-
-        assertThat(result).isPresent();
-        assertThat(result.get().email()).isEqualTo("alice@example.com");
-        assertThat(result.get().age()).isEqualTo(30);
+        assertThat(template.find("users", filter, User.class))
+                .containsExactly(new User("ana@example.com", null), new User(null, 25));
     }
 }
