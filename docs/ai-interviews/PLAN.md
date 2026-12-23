@@ -1,6 +1,7 @@
 # Plan: AI Interviews guide — Senior/Staff AI Engineer + AI Infra Engineer
 
-> **Status**: Planned, not started · **Created**: 2026-10-11 · **Revised**: 2026-10-11 (v2, after review)
+> **Status**: Published. 5 guide pages, 278 questions with an answer each, 49 walkthroughs, 32 company cards. **My take** waits for the author.
+> Created 2026-10-11, revised 2026-10-11 (v2, after review). What came after this plan: [ANSWERS-PLAN.md](ANSWERS-PLAN.md).
 > Research basis: 7 research/exploration agents (web + codebase) and 1 planning agent, validated against
 > Astro 6.3.1, @astrojs/mdx 5.0.4, zod 4.4.3. Raw reports: [`research/`](research/README.md).
 
@@ -35,6 +36,16 @@
   agents and a single review at the end. Phase D (new gap labs) stays a separate future plan. Shared rules for
   agents: `docs/ai-interviews/BRIEF.md`. Staged data → `tools/interviews/staging.py merge`. Walkthroughs ship as
   drafts with a pending **My take** (visible in `npm run dev` or with `PUBLIC_SHOW_DRAFTS=true`).
+- **Corrections of 2026-12-22** (branch `redesign/live-labs`, not merged). Every page was checked again:
+  - Sample programs that could hang, lose a line or give a wrong answer are repaired: seven tests failed on the old pages and
+    pass now.
+  - Two sums about the memory of a small model were wrong by a factor of two.
+  - Prices and model names are those of December 2026. OpenAI's gpt-5-mini and gpt-5-nano are gone since 11 December,
+    and so is its self-serve fine-tuning since 15 December.
+  - A question says who tells it: the company, a candidate, a question site or a prep site (`src/lib/interviews/evidence.ts`).
+    A source says when a visitor cannot read it (members only) or when its content changes (a listing).
+  - The cards of OpenAI, Anyscale, Cohere, Cursor, Fireworks AI and Glean follow what their sources say now.
+  - What the pages say about our labs is true for the labs as they were rebuilt in December.
 
 ## Changes in v2 (from plan review)
 1. **Lab correctness fixes move first** (Phase 0). They are credibility bugs already live on the site.

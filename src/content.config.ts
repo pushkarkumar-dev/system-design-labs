@@ -68,6 +68,8 @@ const interviewSources = defineCollection({
     publisher: z.string(),
     published: partialDate.optional(),
     accessed: z.iso.date(),
+    /** members: a visitor sees only the start. listing: a list whose entries change. Set by tools/interviews/staging.py. */
+    access: z.enum(['members', 'listing']).optional(),
     note: z.string().optional(),
   }),
 });
@@ -125,6 +127,7 @@ const guide = defineCollection({
     description: z.string().max(240),
     order: z.number(),
     researchedAt: z.iso.date(),
+    updatedAt: z.iso.date().optional(),
   }),
 });
 

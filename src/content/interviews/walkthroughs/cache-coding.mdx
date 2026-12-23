@@ -600,7 +600,9 @@ Four rules make this correct:
 3. **Errors reach every waiter and are not cached.** The first caller removes the in-flight entry and sets the
    exception on the future, so everyone waiting sees the error and the next caller retries.
 4. **Pin while reading.** A reader holding a chunk increments its **pin** count, and eviction skips pinned chunks.
-   Without pins, the byte count says memory is free while a reader still holds 200 MB.
+   Without pins, the byte count says memory is free while a reader still holds 200 MB. The first caller pins for
+   everybody who waits, in the same locked step that stores the chunk. A moment later would be too late: another thread
+   can evict the chunk in between.
 
 ```python
 class ChunkCache:
@@ -632,6 +634,8 @@ class ChunkCache:
             leader = fut is None
             if leader:
                 fut = self.inflight[key] = Future()
+                fut.readers = 0
+            fut.readers += 1              # everybody who waits for this chunk
         if leader:
             try:
                 blob = self.fetch(*key)   # network I/O happens outside the lock
@@ -644,12 +648,10 @@ class ChunkCache:
                 self._evict_until_fits(len(blob))
                 self.data[key] = blob     # may overshoot if everything else is pinned
                 self.used += len(blob)
+                self.pins[key] = fut.readers  # one pin for each of them, in the same step
                 del self.inflight[key]
             fut.set_result(blob)
-        blob = fut.result()               # followers wait here; errors re-raise
-        with self.lock:
-            self.pins[key] = self.pins.get(key, 0) + 1
-        return blob
+        return fut.result()               # followers wait here; errors re-raise
 
     def _release(self, key):
         with self.lock:

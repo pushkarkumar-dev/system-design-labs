@@ -25,10 +25,13 @@ const RESERVED_LAB_IDS = ['interviews'];
 const CONF_ORDER: Record<string, number> = { low: 0, medium: 1, high: 2 };
 
 /** Highest confidence the given source types can support (same rule as tools/interviews/staging.py). */
-export function confidenceCeiling(types: string[]): 'low' | 'medium' | 'high' {
+export function confidenceCeiling(sources: { type: string; access?: string }[]): 'low' | 'medium' | 'high' {
+  const types = sources.map((s) => s.type);
   if (types.length && types.every((t) => t === 'snippet')) return 'low';
   if (types.length && types.every((t) => ['aggregator', 'secondary', 'news', 'snippet'].includes(t))) return 'medium';
-  return 'high';
+  // High needs the company's own page, or two accounts that a visitor can open and compare.
+  const accounts = sources.filter((s) => s.type === 'first-hand' && s.access !== 'members');
+  return types.includes('official') || accounts.length >= 2 ? 'high' : 'medium';
 }
 
 /** Top-level keys that appear more than once in a YAML map file, with line numbers. */
@@ -73,19 +76,20 @@ async function run(): Promise<void> {
     if (d.labById.has(id)) errors.push(`a lab has the id "${id}", which collides with the /${id}/ section. Rename src/content/labs/${id}.mdx.`);
   }
 
-  const sourceTypes = (ids: { id: string }[], where: string): string[] => {
-    const types: string[] = [];
+  const sourcesOf = (ids: { id: string }[], where: string) => {
+    const found: { type: string; access?: string }[] = [];
     for (const { id } of ids) {
       const s = d.sourceById.get(id);
       if (!s) errors.push(`${where}: source "${id}" does not exist in ${DATA_DIR}/sources.yaml.`);
-      else types.push(s.data.type);
+      else found.push(s.data);
     }
-    return types;
+    return found;
   };
-  const checkConfidence = (conf: string, types: string[], where: string) => {
-    const ceiling = confidenceCeiling(types);
-    if (types.length && CONF_ORDER[conf] > CONF_ORDER[ceiling]) {
-      errors.push(`${where}: confidence "${conf}" is too high for its sources (${types.join(', ')}); the most these support is "${ceiling}".`);
+  const checkConfidence = (conf: string, found: { type: string; access?: string }[], where: string) => {
+    const ceiling = confidenceCeiling(found);
+    if (found.length && CONF_ORDER[conf] > CONF_ORDER[ceiling]) {
+      const kinds = found.map((s) => (s.access === 'members' ? `${s.type} for members only` : s.type));
+      errors.push(`${where}: confidence "${conf}" is too high for its sources (${kinds.join(', ')}); the most these support is "${ceiling}".`);
     }
   };
   const checkLab = (slug: string, where: string) => {
@@ -96,8 +100,7 @@ async function run(): Promise<void> {
   const staleWalkthroughField: string[] = [];
   for (const q of d.questions) {
     const where = `question ${q.id}`;
-    const types = sourceTypes(q.data.sources, where);
-    checkConfidence(q.data.confidence, types, where);
+    checkConfidence(q.data.confidence, sourcesOf(q.data.sources, where), where);
     for (const lab of q.data.labs) checkLab(lab.id, where);
     // Legacy field: question pages and rows now take the family from answer cards and
     // basedOn, so a link to a deleted walkthrough is only a warning (summarised below).
@@ -117,8 +120,8 @@ async function run(): Promise<void> {
     if (!(COMPANIES as readonly string[]).includes(c.id)) {
       errors.push(`${where}: "${c.id}" is not a company id in src/lib/interviews/taxonomy.json.`);
     }
-    sourceTypes(c.data.aiToolPolicy.sources, `${where} aiToolPolicy`);
-    checkConfidence(c.data.confidence, sourceTypes(c.data.sources, where), where);
+    sourcesOf(c.data.aiToolPolicy.sources, `${where} aiToolPolicy`);
+    checkConfidence(c.data.confidence, sourcesOf(c.data.sources, where), where);
     const age = ageInDays(c.data.lastVerified);
     if (age > STALE_AFTER_DAYS) warnings.push(`${where}: lastVerified ${c.data.lastVerified} is ${age} days old; re-check it.`);
   }

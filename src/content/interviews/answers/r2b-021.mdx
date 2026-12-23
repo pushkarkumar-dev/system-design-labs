@@ -3,7 +3,7 @@ question: r2b-021
 family: kv-store-durable-log
 status: published
 labs: [wal, kafka-lite]
-updatedAt: "2026-10-12"
+updatedAt: "2026-12-22"
 ---
 
 ## What they're really asking
@@ -93,7 +93,7 @@ Picture an AI feature that logs a trace line for every model call: `call=812 mod
 | 3 | On a quiet afternoon the buffer never reaches 64 KiB, so the writer wakes after 0.2 s anyway. | "Time flush bounds how stale the file can be." |
 | 4 | The writer swaps the buffer for an empty one, then writes our line with the lock released. | "File I/O never happens under the callers' lock." |
 | 5 | If the process crashes before step 4, our line is gone. | "That's the contract I stated up front." |
-| 6 | At shutdown, `close` wakes the writer and waits for it to finish the last buffer. | "Close drains; nothing logged before close is lost." |
+| 6 | At shutdown, `close` wakes the writer and waits for it to finish the last buffer. | "Close drains: every line that `log` accepted reaches the file. A caller that is still waiting for room gets an error." |
 
 ### The code
 
@@ -112,10 +112,14 @@ class BufferedLogger:
 
     def log(self, line, block=True):
         data = line.encode() + b"\n"
+        if len(data) > self._max:
+            raise ValueError("line is larger than the buffer")
         with self._lock:
-            if self._closed:
-                raise ClosedError()
-            while self._n + len(data) > self._max:
+            while True:
+                if self._closed:                         # checked again after every wait
+                    raise ClosedError()
+                if self._n + len(data) <= self._max:
+                    break
                 if not block:
                     self.dropped += 1                    # shed, and count it
                     return False
@@ -157,14 +161,19 @@ lines, someone should be able to see how many.
 A test with 16 threads × 500 lines checks that every line arrives exactly once and each thread's lines stay in
 order. It passed in the family walkthrough's run on 2026-10-12.
 
+The test that finds the real bug closes the logger while two callers wait for room, 200 times. Check `_closed` only
+once, before the wait, and both callers wake up after the last flush and add lines that nobody writes. With the check
+inside the loop, both get `ClosedError` every time (run on 2026-12-22).
+
 ### Alternatives worth naming
 
 - **Per-thread buffers merged by the writer.** Less lock contention, but keeping a sensible order across threads
   is harder.
 - **A bounded queue of lines.** Simpler to reason about, with more per-line overhead.
 
-And name what the logger deliberately does not do: no fsync, so a crash loses up to one interval or one buffer of
-lines. Say: "In a crash this loses roughly the last 0.2 seconds of logs, more if the disk has fallen behind. For audit
+And name what the logger deliberately does not do. A write that fails, on a full disk for example, ends the writer
+thread here. Real code catches it, counts the lines as dropped and goes on. And there is no fsync, so a crash loses up
+to one interval or one buffer of lines. Say: "In a crash this loses roughly the last 0.2 seconds of logs, more if the disk has fallen behind. For audit
 events that's not acceptable, so those go somewhere durable."
 
 ## Senior vs Staff

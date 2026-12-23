@@ -94,7 +94,7 @@ anthropic:
 ## Lab status (what the guide may claim)
 - **Source of truth: `src/lib/interviews/labStatus.ts`.** All labs with a page passed their own tests on 2026-12-22. The file
   lists those with a caveat: what is simulated, or has never run.
-- 11 AI labs are being rebuilt and have no page (`src/lib/live/hidden.mjs`). Links to them lead to their code.
+- Every lab has a page. `src/lib/live/hidden.mjs` is the list for a lab that must not be shown: it is empty now.
 - `kv-cache` is a store like Redis, **not** an LLM KV cache. That one is in llm-inference.
 - Some drills use the code before the rewrite, because it has real bugs. They name the commit: `bfab312`.
 - **Measured numbers you may cite** (Apple M1 Ultra, 2026-10-11): GPT-2 INT4 weight error 10.5% with one

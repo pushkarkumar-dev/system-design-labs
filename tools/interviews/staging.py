@@ -71,24 +71,39 @@ def check_source(sid: str, s: dict, errs: list[str], where: str) -> None:
         errs.append(f"{where} source {sid}: accessed must be YYYY-MM-DD")
 
 
-def confidence_ceiling(types: list[str]) -> str:
+# Pages that a visitor cannot check in full. Aced shows the start of an interview and then asks for a membership
+# (looked at on 2026-12-22: all but the one in OPEN). A company's page on PracHub is a list whose entries change.
+OPEN = {"s-42f1c7f6dd"}
+
+
+def access_of(sid: str, s: dict) -> str | None:
+    url = s.get("url", "")
+    if sid not in OPEN and re.search(r"(aced\.io|tryexponent\.com)/experiences/", url):
+        return "members"
+    return "listing" if "prachub.com/companies/" in url else None
+
+
+def confidence_ceiling(sources: list[dict]) -> str:
+    types = [s["type"] for s in sources]
     if types and all(t == "snippet" for t in types):
         return "low"
     if types and all(t in ("aggregator", "secondary", "news", "snippet") for t in types):
         return "medium"
-    return "high"
+    # High needs the company's own page, or two accounts that a visitor can open and compare.
+    accounts = [s for s in sources if s["type"] == "first-hand" and s.get("access") != "members"]
+    return "high" if "official" in types or len(accounts) >= 2 else "medium"
 
 
-def check_refs(ids: list, all_sources: dict, errs: list[str], where: str) -> list[str]:
-    types = []
+def check_refs(ids: list, all_sources: dict, errs: list[str], where: str) -> list[dict]:
+    found = []
     if not ids:
         errs.append(f"{where}: needs at least one source")
     for sid in ids or []:
         if sid not in all_sources:
             errs.append(f"{where}: unknown source {sid}")
         else:
-            types.append(all_sources[sid]["type"])
-    return types
+            found.append(all_sources[sid])
+    return found
 
 
 def check_question(qid: str, q: dict, all_sources: dict, errs: list[str], where: str) -> None:
@@ -112,8 +127,9 @@ def check_question(qid: str, q: dict, all_sources: dict, errs: list[str], where:
         errs.append(f"{w}: reportedAt must be YYYY, YYYY-MM or YYYY-MM-DD")
     if q.get("confidence") not in CONF_ORDER:
         errs.append(f"{w}: bad confidence {q.get('confidence')!r}")
-    types = check_refs(q.get("sources"), all_sources, errs, w)
-    ceiling = confidence_ceiling(types)
+    found = check_refs(q.get("sources"), all_sources, errs, w)
+    types = [s["type"] for s in found]
+    ceiling = confidence_ceiling(found)
     if q.get("confidence") in CONF_ORDER and CONF_ORDER[q["confidence"]] > CONF_ORDER[ceiling]:
         errs.append(f"{w}: confidence {q['confidence']} too high for source types {types} (max {ceiling})")
     for lab in q.get("labs", []):
@@ -144,8 +160,7 @@ def check_company(cid: str, c: dict, all_sources: dict, errs: list[str], where: 
             errs.append(f"{w}: loop[{i}].round {st.get('round')!r} not in rounds")
     if c.get("confidence") not in CONF_ORDER:
         errs.append(f"{w}: bad confidence")
-    types = check_refs(c.get("sources"), all_sources, errs, w)
-    ceiling = confidence_ceiling(types)
+    ceiling = confidence_ceiling(check_refs(c.get("sources"), all_sources, errs, w))
     if c.get("confidence") in CONF_ORDER and CONF_ORDER[c["confidence"]] > CONF_ORDER[ceiling]:
         errs.append(f"{w}: confidence {c['confidence']} too high for source types (max {ceiling})")
     if not ISO_DATE.match(str(c.get("lastVerified", ""))):
@@ -160,6 +175,9 @@ def collect_sources(errs: list[str]) -> dict:
             if sid in merged and merged[sid].get("url") != s.get("url"):
                 errs.append(f"{fname} source {sid}: same id, different url than another file")
             merged.setdefault(sid, s)
+    for sid, s in merged.items():
+        if access_of(sid, s):
+            s["access"] = access_of(sid, s)
     return merged
 
 

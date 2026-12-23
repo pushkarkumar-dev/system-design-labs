@@ -3,7 +3,7 @@ question: infra-032
 family: cache-coding
 status: published
 labs: [cdn-edge, kv-cache]
-updatedAt: "2026-10-12"
+updatedAt: "2026-12-22"
 ---
 
 ## What they're really asking
@@ -66,8 +66,8 @@ Two containers, A and B, start at the same moment and both need chunk 7 of the s
 | t = 0 | A takes the lock, finds no chunk 7 and no fetch in progress. It registers a future for chunk 7 and releases the lock. | "The first caller to miss becomes the leader." |
 | t ≈ 0 | B takes the lock, finds the future, releases the lock and waits on it. | "Followers wait on the same future. No second download." |
 | t = 0 → done | A downloads 200 MB with no lock held. Other keys are served normally meanwhile. | "No I/O under the lock, or every miss for every key queues behind this one." |
-| done | A takes the lock, evicts unpinned chunks until 200 MB fits, stores chunk 7, removes the future, and sets its result. | "Eviction is by bytes, and it skips pinned chunks." |
-| done | A and B each pin chunk 7, copy their bytes, and unpin. | "While they copy, eviction can't free the memory under them." |
+| done | A takes the lock, evicts unpinned chunks until 200 MB fits, stores chunk 7, pins it for A and for B, removes the future, and sets its result. | "Eviction is by bytes, and it skips pinned chunks. The pins go on in the same step that stores the chunk." |
+| done | A and B copy their bytes, and each takes its pin off. | "While they copy, eviction can't free the memory under them." |
 | if it fails | A removes the future and sets the exception. B's wait raises the same error. The next caller starts a fresh fetch. | "Errors reach every waiter, and a failure is never cached." |
 
 ### Single flight in code
@@ -87,6 +87,8 @@ def _acquire(self, key):
         leader = fut is None
         if leader:
             fut = self.inflight[key] = Future()
+            fut.readers = 0
+        fut.readers += 1                          # everybody who waits for this chunk
     if leader:
         try:
             blob = self.fetch(*key)               # network I/O outside the lock
@@ -99,12 +101,10 @@ def _acquire(self, key):
             self._evict_until_fits(len(blob))     # by bytes, skipping pinned chunks
             self.data[key] = blob
             self.used += len(blob)
+            self.pins[key] = fut.readers          # one pin for each of them, in the same step
             del self.inflight[key]
         fut.set_result(blob)
-    blob = fut.result()                           # followers wait; errors re-raise
-    with self.lock:
-        self.pins[key] = self.pins.get(key, 0) + 1
-    return blob
+    return fut.result()                           # followers wait; errors re-raise
 ```
 
 In the family's scratch run on 2026-10-12, 50 threads missing the same chunk caused exactly one fetch. A failed

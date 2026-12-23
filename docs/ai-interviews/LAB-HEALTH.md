@@ -1,9 +1,9 @@
 # Lab health check (2026-10-11, updated 2026-10-13)
 
-**Out of date for 51 labs.** They were rewritten in December 2026, and on 2026-12-22 all their tests passed: Go, Rust,
-Python and C, and the Java client of each lab. What the guide may claim about them stands in
-`src/lib/interviews/labStatus.ts`. The tables below are still true for the 11 labs in `src/lib/live/hidden.mjs`, and for
-the code before the rewrite (commit `bfab312`), which some drills in the guide use on purpose.
+**History.** All 62 labs were rewritten in December 2026. On 2026-12-22 the tests of every lab passed on this machine, in
+the lab's own language, and so did those of its Java client. Three parts have never run here, because they need Linux: they
+are named in `src/lib/interviews/labStatus.ts`, together with everything else the guide may not claim. The tables below
+describe the code before the rewrite (commit `bfab312`), which some drills in the guide use on purpose.
 
 While building the AI Interviews guide, every Python and Go lab's own test suite was run on this
 machine (Apple M1 Ultra, macOS). This matters because the guide links labs as "proof", and
@@ -66,10 +66,6 @@ Labs with failing tests have status `partial` in `labStatus.ts`, with a caveat t
 walkthroughs and guide pages reference them as "partly covers it", never as proof. When a lab is
 fixed, move it back to the proof list in `labStatus.ts` and the guide can cite it as proof again.
 
-## Suggested follow-up (not done)
-1. Fix the remaining failing Go and Python labs, starting with those the guide cites:
-   observability, message-queue, container-orchestrator, gossip, lora-finetune,
-   agent-framework, rpc-framework, consistent-hashing, service-discovery
-   (cdn-edge and tokenizer were fixed on 2026-10-13).
-2. Add Go and Python CI workflows (path-filtered like the Rust one) so this can't silently regress.
-3. Commit `go.sum` files.
+## Follow-up
+1. The failing labs are repaired, together with their pages (December 2026).
+2. A workflow that tests every lab in every language is written, but it has never run. It is not in the repository yet.
