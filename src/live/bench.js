@@ -7,6 +7,8 @@ const LABS = import.meta.glob('./labs/*/lab.js');
 const $ = (id) => document.getElementById(id);
 const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;'), rich = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
 const ICON = { play: '<svg viewBox="0 0 18 18" aria-hidden="true"><path d="M4 2l12 7-12 7z"/></svg>', pause: '<svg viewBox="0 0 18 18" aria-hidden="true"><path d="M3 2h4v14H3zM11 2h4v14h-4z"/></svg>' };
+/* the right button, but this time nothing broke: some mistakes only show at the wrong moment */
+const CLOSE = 'Nothing broke this time, but you are close. Press it again, at another moment or with another answer.';
 const TICK = '<svg class="tick" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6.4l2.8 2.8L10 3.4"/></svg><span class="vh">, solved</span>';
 const keep = { get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private window */ } } };
 
@@ -101,11 +103,11 @@ export async function mount() {
   }
   function leave() { task = null; delete root.dataset.task; board(); for (const d of lab.dials) dial(d, d.start); }
   function judge(r) {
-    if (!r.broken) { sound.step(.2); if (++task.tries === 3) hint(true); return; } const { i, m } = task, next = lab.missions.findIndex((_, k) => k !== i && !solved()[k]), book = keep.get('lab-missions', {}), mine = book[slug] || []; tell(); task.over = true; mine[i] = true; book[slug] = mine; keep.set('lab-missions', book); sound.win(); board(); ticks();
+    if (!r.broken) { sound.step(.2); task.tries++; const { solve } = task.m; if (solve.length === 1 && solve[0] === r.harm) hint(true, CLOSE); else if (task.tries === 3) hint(true); return; } const { i, m } = task, next = lab.missions.findIndex((_, k) => k !== i && !solved()[k]), book = keep.get('lab-missions', {}), mine = book[slug] || []; tell(); task.over = true; mine[i] = true; book[slug] = mine; keep.set('lab-missions', book); sound.win(); board(); ticks();
     say(`<b>${esc(lab.found(r))}. You found it.</b> ${esc(m.lesson.split('. ')[0])}.`, 'won'); act(...(next >= 0 ? [['Next mission', () => start(next)]] : [['Next lab', () => $('nextLab').click()]]));
     root.querySelector(`.task[data-of="${i}"] .why`).scrollIntoView({ block: 'nearest', behavior: calm ? 'auto' : 'smooth' });
   }
-  function hint(yes) { const t = root.querySelector(`.task[data-of="${task.i}"] .tip`), p = t.querySelector('p'); p.textContent = yes ? task.m.hint : ''; t.querySelector('button').setAttribute('aria-expanded', String(yes)); }
+  function hint(yes, words = task.m.hint) { const t = root.querySelector(`.task[data-of="${task.i}"] .tip`), p = t.querySelector('p'); p.textContent = yes ? words : ''; t.querySelector('button').setAttribute('aria-expanded', String(yes)); }
 
   /* ---------- tabs ---------- */
   const TABS = ['Code', 'Break', 'Mission', 'Short'];

@@ -41,7 +41,7 @@ export const lab = {
       lesson: 'The name of a cable stays the same when something else comes through it. Only the key of the machine in front of it says what comes. So a recipe has to hold everything in front of it, up to the very beginning.',
     },
     {
-      name: 'Ask once', version: 2, how: { once: true },
+      name: 'Ask once', version: 2, how: { once: true }, harm: ['word', 'swap', 'small'],
       story: 'A model needs room, so another one goes out. Somebody wrote if instead of while, and it ran well for weeks, with one file.',
       cut: ['v2-use', 'while self.used() + model.mb > self.mb:'], put: 'if self.used() + model.mb > self.mb:', near: 2, solve: ['swap'],
       hint: 'How many models have to go out before the big one fits?',

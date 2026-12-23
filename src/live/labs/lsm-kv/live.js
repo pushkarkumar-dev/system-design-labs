@@ -19,7 +19,7 @@ export function createLive({ version = 1, rate = 300, size = 6, merge = 4, bits 
 
   function shuffled(l) { const a = [...l]; for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
   /* the whole history again, for another version or another setting */
-  function build() { store = createStore({ version, keys: live.size, mergeAt: live.merge, bits: live.bits, ...how }); for (const [id, key, value] of history) { store.ids = id; store.write(key, value); } store.ids = history.length; later = false; if (job) { if (job.p && !job.p.written) queue.unshift(job.p); job = null; } }
+  function build() { store = createStore({ version, keys: live.size, mergeAt: live.merge, bits: live.bits, ...how }); for (const [id, key, value] of history) { store.ids = id; store.write(key, value); } store.ids = history.length; later = false; if (job) { if (job.p && !job.p.written) queue.unshift(job.p); else if (job.p) truth.set(job.p.key, job.p.value); /* it is written, only the OK was still missing */ job = null; } }
   const person = (key, kind, more) => ({ id: ids++, key, kind, since: t, value: kind === 'put' ? gain() : null, ...more });
   if (same) { history = same.history; truth = same.truth; ids = same.ids; queue = same.line().filter((p) => !p.harm).map((p) => ({ ...p, since: 0 })); } else for (const [i, key] of shuffled(CUSTOMERS).slice(0, FIRST).entries()) { const value = gain(); history.push([i, key, value]); truth.set(key, value); }
   build();
@@ -85,7 +85,7 @@ export function createLive({ version = 1, rate = 300, size = 6, merge = 4, bits 
   live.events = () => { const l = events; events = []; return l; };
   live.line = () => [...(job?.p && !job.p.written ? [job.p] : []), ...queue];
   live.changed = (id) => { if (id === 'rate') return; if (harm) later = true; else build(); };
-  Object.defineProperties(live, { busy: { get: () => !!harm }, history: { get: () => history }, truth: { get: () => truth }, ids: { get: () => ids }, store: { get: () => store }, phase: { get: () => harm?.phase }, working: { get: () => !!job || !!harm || queue.length > 0 } });
+  Object.defineProperties(live, { busy: { get: () => !!harm }, history: { get: () => history }, truth: { get: () => (job?.p?.written ? new Map(truth).set(job.p.key, job.p.value) : truth) }, ids: { get: () => ids }, store: { get: () => store }, phase: { get: () => harm?.phase }, working: { get: () => !!job || !!harm || queue.length > 0 } });
   /* a letter in the picture: somebody with this name asks. Nobody whose name begins with Q, X or Y was ever here */
   live.can = (what) => version > 0 && !harm && what.startsWith('ask:'); live.press = (what) => { const c = what.slice(4); queue.unshift(person(pick(NAMES.filter((n) => n[0] === c)), 'ask')); live.result = null; };
 

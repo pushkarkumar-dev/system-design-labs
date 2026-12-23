@@ -17,7 +17,7 @@ export function createLive({ version = 0, text = '', gpu = 12, how = {}, same = 
 
   /* ---------- one order ---------- */
   function play(o, kind, M = E) {
-    const w = order(o), run = M.run(w), ids = inOrder(w), real = keysOf(w), keys = keysOf(w, how); let at = 0, i = 0;
+    rest = 0; const w = order(o), run = M.run(w), ids = inOrder(w), real = keysOf(w), keys = keysOf(w, how); let at = 0, i = 0;
     const parts = M.log.map((e) => { const node = typeof e.thing === 'string', id = ids[i], from = at; at += { ran: SEC[id], cached: LOOK, in: e.thing.mb / SPEED, out: OUT, full: FULL }[e.what]; if (node) i++; return { ...e, id, from, to: at }; });
     const differ = (now, then) => (then && M === E ? IDS.filter((id) => now[id] !== then[id]) : IDS), fresh = differ(keys, last?.keys), need = differ(real, last?.real).length, kept = new Set(parts.filter((p) => p.what === 'cached').map((p) => p.id)), starts = parts.some((p) => p.what === 'ran' && p.id === '3');
     job = { o, w, kind, M, run, parts, keys, fresh, need, kept, sec: at, t: 0, ...cost(M.log), raw: starts ? noise(w, run.results, 0) : null, clear: run.results[3]?.[0], wrong: !run.failed && run.image.pixels.join() !== right(w), first: !last || M !== E }; if (M === E) last = { keys, real }; return job;

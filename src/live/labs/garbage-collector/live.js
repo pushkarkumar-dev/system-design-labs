@@ -69,12 +69,14 @@ export function createLive({ version = 0, goods = 40, visitors = 4, looks = 12, 
 
   /* ---------- breaking it ---------- */
   const start = (id, more = {}) => { harm = { id, t, longest: 0, seen: 0, ...more }; live.result = asked = null; late = 0; }, note = (...e) => events.push(e), first = (fn, more = {}) => orders.unshift({ fn, ...more });
-  live.stock = () => { const s = by((a, b) => a - b).slice(0, 2); start('stock', { left: NEW }); for (const i of range(NEW)) orders.push({ at: t + i * 360, needs: 1, fn: () => { hang(s[i % 2]); harm.left--; harm.seen = 0; note('step', .25); } }); };
+  live.stock = () => { const s = by((a, b) => a - b).slice(0, 2); start('stock', { left: NEW }); const bring = (n, then = null) => { for (const i of range(n)) orders.push({ at: t + i * 360, needs: 1, fn: () => { hang(s[i % 2]); harm.left--; harm.seen = 0; note('step', .25); if (i === n - 1) harm.rest = then; } }); };
+    /* in the mission a full collection comes first (later it would hide the mistake), and half of the goods come after a small one, so that young ones hang on older ones */
+    if (how.remember === false) { first(() => begin('full', heap.full)); bring(NEW / 2, () => bring(NEW / 2)); } else bring(NEW); };
   live.cut = (at = null) => { const list = at ? [at] : by((a, b) => b - a).slice(0, 5).map((s) => [s, 0]); start('cut'); first(() => { harm.fell = list.flatMap(([s, j]) => cut(s, j)); note('off'); orders.push({ at: t + 900, needs: harm.fell.length, fn: refill }); }); };
   live.rush = () => { start('rush'); for (const _ of range(CROWD)) queue.push({ k: 'p' + keys++, rush: true }); note('step', .6); };
   live.move = () => { start('move'); if (version === 2) armed = true; else first(move); };
   function over(dt) {
-    if (!harm || stop) return; const h = harm, crowd = queue.some((p) => p.rush) || here.some((p) => p.rush); if (lost.length) { if ((late += dt) > 1.6) end(); return; }
+    if (!harm || stop) return; if (harm.rest && harm.seen) { const more = harm.rest; harm.rest = null; return more(); } const h = harm, crowd = queue.some((p) => p.rush) || here.some((p) => p.rush); if (lost.length) { if ((late += dt) > 1.6) end(); return; }
     if (h.id === 'stock' ? !h.left && h.seen >= (version === 1 ? 3 : 1) : h.id === 'cut' ? h.fell && !h.fell.some(there) : h.id === 'rush' ? !crowd && h.seen : h.moved && h.seen) end(); else if (t - h.t > WAIT) end();
   }
   function end() {

@@ -44,7 +44,7 @@ export const lab = {
       lesson: 'If all links go to the closest texts, every topic becomes an island. The strange line leaves out a friend of a friend, and so there is room for a link that leads away.',
     },
     {
-      name: 'The forgetful one', version: 3, how: { seek: false }, open: 4, again: 200,
+      name: 'The forgetful one', version: 3, how: { seek: false }, open: 4, again: 200, harm: ['border', 'island'],
       story: 'Somebody took one line out of v3. A new vector is written where the file stands, and that is always its end. Is it?',
       cut: ['v3-add', 'self.file.seek('], near: 2, solve: ['island'],
       hint: 'Where does the file stand after somebody has searched?',
