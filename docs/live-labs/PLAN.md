@@ -1,20 +1,23 @@
 # Live labs: every lab is a running machine
 
 A lab page has the same frame, look and controls as a problem on the DSA page or a design on the System Design page.
-You run it instead of reading it. If the machine shows it, the text does not say it.
+You run it, and beside it stands a text that explains the idea to somebody who has never heard of it.
+After that first chapter, what the machine shows the text does not say again.
 
 ## Steps
 
 1. **The frame, and one finished lab: the Write-Ahead Log.** It is the pattern for all others. Done.
 2. One lab of each other kind: `raft` (boxes and wires), `btree-kv` (data on a grid), `llm-inference` (lanes over time), `transformer` (numbers and curves).
 3. The front page. Done.
-4. The other labs, one at a time. AI Foundations and Local GenAI come last. A lab's mistakes are fixed together with its page. ← now
-5. Tests for every language in CI.
+4. The other labs. A lab's mistakes are fixed together with its page. Done.
+5. Tests for every language in CI. The workflow is written, and it has never run. ← now
 6. AI Interviews: the same look, and practice instead of reading.
 
 Steps 1, 2 and 3 each end with a look at the local preview.
 
-**Progress on 22 December 2026:** 51 of 62 labs and the front page are finished: every lab outside AI Foundations and Local GenAI. The 11 labs of these two groups come later.
+**Progress on 22 December 2026:** all 62 labs and the front page are finished, on the branch `redesign/live-labs`. Nothing of it is published. Every lab has a first chapter that explains its idea from zero, asked for by the owner that evening.
+
+Open: the owner's look at the preview, his words for "What surprised me", benchmarks (he runs them himself), the first run of the CI workflow, and the new look for the interview section.
 
 ## One idea for the Write-Ahead Log: depth is safety
 

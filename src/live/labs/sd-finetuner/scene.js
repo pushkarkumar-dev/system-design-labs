@@ -41,7 +41,9 @@ function drawMap(api, v, m, shown) {
     g.beginPath(); g.arc(x, y, NEAR * m.s, 0, 7); g.fillStyle = gone ? rgba(FAIL, .1) : rgba(FUR[i], .1); g.fill(); g.strokeStyle = gone ? rgba(FAIL, .85) : rgba(FUR[i], .45); g.lineWidth = gone ? 1.8 : 1.2; if (gone) g.setLineDash([5 * k, 4 * k]); g.stroke(); g.setLineDash([]);
     g.globalAlpha = gone ? .3 : .62; face(g, x, y, r, rgba(FUR[i]), cat); g.globalAlpha = 1;
   });
-  const fz = api.fs * .95; words(narrow ? 'dogs' : 'six breeds of dogs', m.px(-1.1), m.py(1.18), 600, fz, SOFT, 'center'); words(narrow ? 'cats' : 'six kinds of cats', m.px(1.1), m.py(1.18), 600, fz, SOFT, 'center');
+  const fz = api.fs * .95;
+  if (narrow) { words('dogs', m.X0 + 8, m.Y0 + fz * 1.35, 600, fz, SOFT); words('cats', m.X0 + m.W - 8, m.Y0 + fz * 1.35, 600, fz, SOFT, 'right'); }      // in the corners, there is no room above the rings
+  else { words('six breeds of dogs', m.px(-1.1), m.py(1.18), 600, fz, SOFT, 'center'); words('six kinds of cats', m.px(1.1), m.py(1.18), 600, fz, SOFT, 'center'); }
   return dogs;
 }
 function drawDots(api, m, d, color, size, a = 1) {
@@ -158,8 +160,9 @@ export function createScene(canvas, o) {
       for (const pin of v.pins || []) drawPins(api, m, pin);
       if (v.order) { const [wx, wy, key, q] = v.order, x = m.px(wx), y = m.py(wy); api.g.strokeStyle = CLOUD[key].color; api.g.lineWidth = 2.4; api.g.beginPath(); api.g.arc(x, y, size * (2 + 2.4 * (1 - q)), 0, 7); api.g.stroke(); drawDots(api, m, [wx, wy], CLOUD[key].color, size * 1.5); }
       legend(api, m, counts(v, Object.fromEntries(Object.entries(read).filter(([k]) => !(moving && clouds.find((c) => c.k === k)?.noise)))));
-      if (v.step !== undefined) api.plate(`step ${v.step} of ${v.of || 400}`, m.X0 + m.W - 8, m.Y0 + api.fs * 1.1, api.fs * .95, '#24313E', PAPER, 1);
-      if (v.say) api.plate(v.say, m.X0 + 8, m.Y0 + api.fs * 1.1, api.fs * .95, PAPER, INK, 0);
+      const mid = api.pad.narrow, top = m.Y0 + api.fs * 1.1;      // on a phone between the two rings
+      if (v.step !== undefined) api.plate(`step ${v.step} of ${v.of || 400}`, mid ? m.X0 + m.W / 2 : m.X0 + m.W - 8, top, api.fs * .95, '#24313E', PAPER, mid ? .5 : 1);
+      if (v.say) api.plate(v.say, mid ? m.X0 + m.W / 2 : m.X0 + 8, top, api.fs * .95, PAPER, INK, mid ? .5 : 0);
     },
     over(api) {
       const v = api.view, room = api.pad.stage.room, p = placeOf(room);

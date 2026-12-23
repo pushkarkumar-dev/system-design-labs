@@ -9,7 +9,7 @@ import { DOTS, SQUARES, rowsOf } from './model.js';
 const LAYOUT = (narrow) => (narrow
   ? { size: [8, 6.2], pic: (i) => [.25 + (i % 4) * .55, .6 + Math.floor(i / 4) * .55], cell: .55,
       tok: (j) => (j < 16 ? [.25 + j * .47, 3.85] : [.25 + (j - 16) * .72 + (j >= 19 ? .5 : 0), 4.9]), one: [.45, .5], two: [.68, .62], avg: [.25, 3.8, .85],
-      side: 2.9, ask: .75, said: 1.45, count: 2.35, shelf: [2.75, 2.55, 5, .95] }
+      side: 2.9, ask: 1.02, said: 1.72, count: 2.45, shelf: [2.75, 2.55, 5, .95] }
   : { size: [14, 7.2], pic: (i) => [.5 + (i % 4) * .78, .9 + Math.floor(i / 4) * .78], cell: .78,
       tok: (j) => [j < 16 ? .5 + j * .56 : j < 19 ? 9.66 + (j - 16) * .56 : 11.56 + (j - 19) * .56, 5.55], one: [.53, .68], two: [.53, .68], avg: [.5, 5.2, 1.1],
       side: 10.2, ask: 1.05, said: 2.25, count: 3.5, shelf: [5.95, 1.0, 3.7, 2.45] });

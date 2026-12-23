@@ -18,7 +18,7 @@ export async function mount() {
   const stage = lab.stage($('liveStage'), { calm }), sound = createSound(), last = lab.versions.length - 1, told = {}, harms = new Set(lab.harm.map((h) => h.id));
   let mode = 'follow', open = 'Idea', v = 0, story = null, step = 0, playing = false, wait = 0, speed = 1, ended = false, ringing = 0;
   const steps = () => story.steps, phone = () => innerWidth <= 640, up = () => { if (phone()) scrollTo({ top: $('tabs').getBoundingClientRect().top + scrollY - 6, behavior: calm ? 'auto' : 'smooth' }); };
-  const books = $('books'), here = books.querySelector('[aria-current]'); if (here) books.scrollLeft = here.offsetLeft - books.offsetLeft - 48;
+  const books = $('books'), here = books.querySelector('[aria-current]'); if (here) books.scrollLeft = here.offsetLeft - books.offsetLeft - Math.min(48, Math.max(3, books.clientWidth - 40 - here.offsetWidth));      // a bit of the name before it, when there is room
 
   /* ---------- the sentence on top ---------- */
   let saying = '', doing = '';
