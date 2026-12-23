@@ -15,7 +15,12 @@ public record Flag(String name, boolean on, List<Rule> rules, String note) {
 
     /** Has one condition: these users, a mail domain, or the seats below a percentage. */
     @JsonInclude(JsonInclude.Include.NON_EMPTY)
-    public record Rule(List<String> users, String domain, int percent, boolean on) {
+    public record Rule(List<String> users, String domain, Integer percent, boolean on) {
+
+        /** Go leaves out a percentage of 0, and Jackson does not read a missing number into an int. */
+        public Rule {
+            if (percent == null) percent = 0;
+        }
 
         public static Rule percent(int percent) {
             return new Rule(null, null, percent, true);

@@ -1,8 +1,8 @@
 package dev.pushkar.rpc;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
@@ -57,7 +57,7 @@ public class RpcClient implements AutoCloseable {
             if (ended != null) throw ended;
             send(number, json.writeValueAsBytes(new Request(method, args, timeout.toMillis())));
             var answer = reply.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
-            if (answer.hasNonNull("error")) throw new RpcException(answer.get("error").asText());
+            if (answer.hasNonNull("error")) throw new RpcException(answer.get("error").asString());
             return json.convertValue(answer.get("result"), type);
         } catch (ExecutionException e) {
             throw new IOException("the connection ended before the reply came", e.getCause());

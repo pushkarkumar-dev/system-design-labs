@@ -15,7 +15,13 @@ public record Report(String id, String pipeline, String status, List<Result> ste
      * @param output what the command printed: the thing that was built
      * @param log    what it wrote to stderr
      */
-    public record Result(String step, String status, boolean cached, String output, String log, int exit, long ms) {
+    public record Result(String step, String status, Boolean cached, String output, String log, Integer exit, long ms) {
+
+        /** The runner leaves out a no and a 0. Jackson does not read a missing value into a boolean or an int. */
+        public Result {
+            if (cached == null) cached = false;
+            if (exit == null) exit = 0;
+        }
     }
 
     public boolean passed() {

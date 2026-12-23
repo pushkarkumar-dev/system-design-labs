@@ -73,7 +73,7 @@ class SpeculativeApplicationTest {
 
             var answer = client.generate("the cat", "v1", 0.0, 4);
             assertThat(received).isEqualTo(
-                    "{\"prompt\":\"the cat\",\"version\":\"v1\",\"temperature\":0.0,\"seed\":4,\"max_tokens\":12}");
+                    "{\"prompt\":\"the cat\",\"version\":\"v1\",\"max_tokens\":12,\"temperature\":0.0,\"seed\":4}");
             assertThat(answer.text()).startsWith("sits on the cat");
             assertThat(answer.targetCalls()).isEqualTo(2);
             assertThat(answer.draftCalls()).isEqualTo(10);

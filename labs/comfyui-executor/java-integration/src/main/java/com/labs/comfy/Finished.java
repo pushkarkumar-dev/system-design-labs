@@ -1,8 +1,8 @@
 package com.labs.comfy;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.MissingNode;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.MissingNode;
 
 import java.util.List;
 import java.util.Map;
@@ -31,7 +31,7 @@ public record Finished(Map<String, NodeOutput> outputs, Status status) {
 
     Finished orThrow() {
         if (!status.completed()) {
-            var why = message("execution_error").path("exception_message").asText();
+            var why = message("execution_error").path("exception_message").asString();
             throw new IllegalStateException("the workflow failed: " + why);
         }
         return this;
@@ -40,7 +40,7 @@ public record Finished(Map<String, NodeOutput> outputs, Status status) {
     /** A message is a pair: its name and its content. */
     private JsonNode message(String name) {
         return status.messages().stream()
-                .filter(message -> name.equals(message.path(0).asText()))
+                .filter(message -> name.equals(message.path(0).asString()))
                 .map(message -> message.path(1))
                 .findFirst().orElse(MissingNode.getInstance());
     }

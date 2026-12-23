@@ -1,11 +1,9 @@
 package dev.pushkar.voice;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 
 import java.io.ByteArrayOutputStream;
-import java.io.UncheckedIOException;
 import java.net.http.WebSocket;
 import java.nio.ByteBuffer;
 import java.util.concurrent.CompletionStage;
@@ -52,18 +50,14 @@ final class Messages implements WebSocket.Listener {
     }
 
     private void read(String message) {
-        try {
-            JsonNode node = json.readTree(message);
-            var type = node.path("type").asText();
-            var words = node.path(type.equals("stop") ? "heard" : "text").asText();
-            var event = new VoiceEvent(type, node.path("at").asInt(), words, new byte[0]);
-            if (type.equals("say")) {
-                waiting = event;
-            } else {
-                events.accept(event);
-            }
-        } catch (JsonProcessingException e) {
-            throw new UncheckedIOException(e);
+        JsonNode node = json.readTree(message);
+        var type = node.path("type").asString();
+        var words = node.path(type.equals("stop") ? "heard" : "text").asString();
+        var event = new VoiceEvent(type, node.path("at").asInt(), words, new byte[0]);
+        if (type.equals("say")) {
+            waiting = event;
+        } else {
+            events.accept(event);
         }
     }
 

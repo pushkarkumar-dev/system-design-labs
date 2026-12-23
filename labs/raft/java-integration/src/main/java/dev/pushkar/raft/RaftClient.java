@@ -39,8 +39,9 @@ public class RaftClient {
      *   <li>{@link #refused()}: nothing has happened. Ask another node.</li>
      *   <li>anything else: unknown. It may still be carried out, or never.</li>
      * </ul>
+     * {@code leader} is null when the node does not name one.
      */
-    public record CommandResult(boolean committed, int nodeId, String value, int leader, String error) {
+    public record CommandResult(boolean committed, int nodeId, String value, Integer leader, String error) {
         public boolean refused() {
             return "not the leader".equals(error) || "this node is off".equals(error);
         }

@@ -33,6 +33,11 @@ class InferenceClientTest {
     @EnableAutoConfiguration
     static class App {}
 
+    private static final String STATS =
+            "{\"waiting\":2,\"running\":8,\"slots\":1024,\"slots_held\":160,\"slots_in_use\":131,"
+                    + "\"passes\":57,\"tokens_read\":290,\"tokens_written\":240,\"tokens_per_second\":88.5,"
+                    + "\"blocks_free\":54,\"block\":16,\"preemptions\":1}";
+
     private final List<String> asked = new CopyOnWriteArrayList<>();
     private final List<Headers> headers = new CopyOnWriteArrayList<>();
     private HttpServer server;
@@ -80,21 +85,22 @@ class InferenceClientTest {
                 event("{\"role\": \"assistant\", \"content\": \" the\"}", "null")
                         + event("{\"role\": \"assistant\", \"content\": \" capital\"}", "null")
                         + event("{}", "\"length\"")
+                        + "data: {\"id\": \"chatcmpl-1\", \"created\": 1700000000, \"model\": \"gpt2\", "
+                        + "\"object\": \"chat.completion.chunk\", \"choices\": [], \"usage\": "
+                        + "{\"prompt_tokens\": 2, \"completion_tokens\": 2, \"total_tokens\": 4}}\n\n"
                         + "data: [DONE]\n\n");
 
         assertThat(engine.stream("Paris is").collectList().block()).containsExactly(" the", " capital");
         assertThat(engine.ask("Paris is").text()).isEqualTo(" the capital");
 
         // What the server needs to know, with the names it knows. The old client sent maxTokens.
-        assertThat(asked.get(0)).contains("\"max_tokens\":40", "\"stream\":true", "\"content\":\"Paris is\"");
+        assertThat(asked.get(0)).contains("\"max_tokens\":40", "\"stream\":true", "\"content\":\"Paris is\"",
+                "\"stream_options\":{\"include_usage\":true}");
     }
 
     @Test
     void the_numbers_of_the_engine_arrive() {
-        answer("/stats", 200, "application/json",
-                "{\"waiting\":2,\"running\":8,\"slots\":1024,\"slots_held\":160,\"slots_in_use\":131,"
-                        + "\"passes\":57,\"tokens_read\":290,\"tokens_written\":240,\"tokens_per_second\":88.5,"
-                        + "\"blocks_free\":54,\"block\":16,\"preemptions\":1}");
+        answer("/stats", 200, "application/json", STATS);
 
         assertThat(engine.stats()).isEqualTo(
                 new InferenceClient.Stats(2, 8, 1024, 160, 131, 57, 290, 240, 88.5, 54, 1));
@@ -104,7 +110,7 @@ class InferenceClientTest {
     @Test
     void nobody_asks_for_http_2() {
         answer("/v1/chat/completions", 200, "text/event-stream", "data: [DONE]\n\n");
-        answer("/stats", 200, "application/json", "{}");
+        answer("/stats", 200, "application/json", STATS);
 
         engine.stream("Paris is").blockLast();
         engine.stats();
@@ -112,7 +118,10 @@ class InferenceClientTest {
         assertThat(headers).hasSize(2).noneMatch(sent -> sent.containsKey("Upgrade"));
     }
 
-    /** Whoever has read enough hangs up. Otherwise the engine writes on, for nobody. */
+    /**
+     * Whoever has read enough hangs up. Otherwise the engine writes on, for nobody. The words come as
+     * slowly as from a real model: with a word every 2 ms this test was green, and nobody hung up.
+     */
     @Test
     void whoever_cancels_hangs_up() {
         var hungUp = new CompletableFuture<Void>();
@@ -122,10 +131,10 @@ class InferenceClientTest {
             exchange.sendResponseHeaders(200, 0);
             var word = event("{\"role\": \"assistant\", \"content\": \" word\"}", "null").getBytes(StandardCharsets.UTF_8);
             try (var out = exchange.getResponseBody()) {
-                for (int i = 0; i < 2000; i++) {
+                for (int i = 0; i < 500; i++) {
                     out.write(word);
                     out.flush();
-                    LockSupport.parkNanos(2_000_000);
+                    LockSupport.parkNanos(20_000_000);
                 }
             } catch (IOException closed) {
                 hungUp.complete(null);
@@ -133,7 +142,7 @@ class InferenceClientTest {
         });
 
         assertThat(engine.stream("Paris is").take(3).collectList().block()).hasSize(3);
-        assertThat(hungUp).succeedsWithin(Duration.ofSeconds(10));
+        assertThat(hungUp).succeedsWithin(Duration.ofSeconds(2));
     }
 
     @Test

@@ -6,7 +6,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.resttestclient.TestRestTemplate;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureTestRestTemplate;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -30,6 +31,7 @@ import static org.springframework.boot.test.context.SpringBootTest.WebEnvironmen
  * the Go server, copied from a real run. It finds what a mocked client cannot:
  * RestClient makes an exception out of a 429, and then everybody gets in.
  */
+@AutoConfigureTestRestTemplate
 @SpringBootTest(webEnvironment = RANDOM_PORT, properties = "server.forward-headers-strategy=native")
 class RateLimiterApplicationTest {
 

@@ -53,8 +53,8 @@ public class SpeculativeClient {
         }
     }
 
-    // The server writes max_tokens, not maxTokens. Without the annotation it
-    // would ignore the field, and Java would read 0 from target_calls.
+    // The server writes max_tokens, not maxTokens. Without the annotation it would
+    // ignore the field, and Jackson would miss target_calls in the answer and stop.
 
     record Question(String prompt, String version, @JsonProperty("max_tokens") int maxTokens,
                     double temperature, int seed) {}

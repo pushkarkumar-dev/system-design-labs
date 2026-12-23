@@ -8,7 +8,6 @@ import org.junit.jupiter.api.Test;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.ai.openai.OpenAiChatModel;
 import org.springframework.ai.openai.OpenAiChatOptions;
-import org.springframework.ai.openai.api.OpenAiApi;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
@@ -17,6 +16,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -99,15 +99,32 @@ class AgentClientTest {
                 {"id":"2","object":"chat.completion","created":2,"model":"m","choices":[{"index":0,"finish_reason":"stop",
                  "message":{"role":"assistant","content":"There are 120 lamps."}}]}
                 """);
-        var model = OpenAiChatModel.builder()
-                .openAiApi(OpenAiApi.builder().baseUrl(url).apiKey("none").build())
-                .defaultOptions(OpenAiChatOptions.builder().model("m").build())
-                .build();
-
-        var said = new ShopAssistant(ChatClient.builder(model)).ask("How many lamps are there?");
+        var said = new ShopAssistant(ChatClient.builder(model())).ask("How many lamps are there?");
 
         assertThat(said).isEqualTo("There are 120 lamps.");
         assertThat(requests).hasSize(2);
         assertThat(requests.get(1)).contains("lamp: 120 in stock", "call_1");
+    }
+
+    /** This model never stops asking. Spring AI ends it, and the reason comes back as if it were the answer. */
+    @Test
+    void spring_ai_stops_a_model_that_never_stops_asking() {
+        var again = """
+                {"id":"1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"finish_reason":"tool_calls",
+                 "message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function",
+                  "function":{"name":"stock","arguments":"{\\"item\\":\\"lamp\\"}"}}]}}]}
+                """;
+        answer("/v1/chat/completions", Collections.nCopies(200, again).toArray(String[]::new));
+
+        var said = new ShopAssistant(ChatClient.builder(model())).ask("How many lamps are there?");
+
+        assertThat(said).startsWith("Tool call limit (40) exceeded for tool 'stock'");
+        assertThat(requests).hasSize(41);   // the 41st answer asks once too often
+    }
+
+    private OpenAiChatModel model() {
+        return OpenAiChatModel.builder()
+                .options(OpenAiChatOptions.builder().baseUrl(url + "/v1").apiKey("none").model("m").build())
+                .build();
     }
 }

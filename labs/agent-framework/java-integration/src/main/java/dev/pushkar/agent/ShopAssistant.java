@@ -6,8 +6,10 @@ import org.springframework.ai.chat.client.ChatClient;
  * The same agent with Spring AI. There is no loop to see here: while the model
  * asks for tools, Spring AI calls them and sends everything again.
  *
- * <p>What it does not do for you: no limit for the steps or the tokens, and the
- * tools run in this program, one after the other, like in v1 of the lab.
+ * <p>It ends a model that calls one tool more than 40 times, or all tools more than 150
+ * times ({@code spring.ai.tools.limits}). No exception comes: the reason is the answer.
+ * What it does not do for you: no limit for the tokens, and the tools run in this program,
+ * one after the other, like in v1 of the lab.
  */
 public class ShopAssistant {
 

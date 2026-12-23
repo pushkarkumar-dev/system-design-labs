@@ -4,7 +4,7 @@ import org.springframework.cache.annotation.EnableCaching;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.redis.cache.RedisCacheConfiguration;
-import org.springframework.data.redis.serializer.Jackson2JsonRedisSerializer;
+import org.springframework.data.redis.serializer.JacksonJsonRedisSerializer;
 import org.springframework.data.redis.serializer.RedisSerializationContext.SerializationPair;
 
 import java.time.Duration;
@@ -20,7 +20,7 @@ public class CacheConfig {
 
     @Bean
     RedisCacheConfiguration ordersInTheCache() {
-        var json = new Jackson2JsonRedisSerializer<>(Order.class);
+        var json = new JacksonJsonRedisSerializer<>(Order.class);
         return RedisCacheConfiguration.defaultCacheConfig()
                 .entryTtl(Duration.ofMinutes(5))   // goes out as: SET key value PX 300000
                 .disableCachingNullValues()

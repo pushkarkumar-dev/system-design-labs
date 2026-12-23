@@ -110,12 +110,12 @@ class PepperingPasswordEncoderTest {
         assertFalse(now.matches("sunshine", bcrypt));
     }
 
-    /** The trap: bcrypt reads 72 bytes, and Spring's encoder drops the rest without a word. */
+    /** The trap: bcrypt reads 72 bytes. Spring makes no row from more, but when it compares it drops the rest without a word. */
     @Test
     void aPepperWrittenBehindALongPasswordIsNeverRead() {
         String password = "a".repeat(72);
-        String row = BCRYPT.encode(password + "the real pepper");
-        assertTrue(BCRYPT.matches(password + "any other text", row));
+        assertThrows(IllegalArgumentException.class, () -> BCRYPT.encode(password + "the real pepper"));
+        assertTrue(BCRYPT.matches(password + "any other text", BCRYPT.encode(password)));
 
         String mixed = new PepperingPasswordEncoder(BCRYPT, pepper('a')).encode(password);
         assertFalse(new PepperingPasswordEncoder(BCRYPT, pepper('b')).matches(password, mixed));

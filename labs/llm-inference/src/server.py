@@ -39,6 +39,14 @@ class Message(BaseModel):
     content: str
 
 
+class StreamOptions(BaseModel):
+    """What a client can ask for in a stream: at its end, one more piece with the count of the tokens."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    include_usage: bool = False
+
+
 class Ask(BaseModel):
     """The part of OpenAI's request that this engine knows. Any other field is refused: a
     misspelled max_tokens should not pass in silence."""
@@ -51,6 +59,12 @@ class Ask(BaseModel):
     temperature: float = Field(0.0, ge=0)
     seed: int = 0
     stream: bool = False
+    stream_options: StreamOptions | None = None
+
+
+def usage(request: Request) -> dict:
+    read, written = len(request.prompt), len(request.answer)
+    return {"prompt_tokens": read, "completion_tokens": written, "total_tokens": read + written}
 
 
 class Worker(threading.Thread):
@@ -103,18 +117,22 @@ def create_app(engine: Engine, tokenizer, name: str = "gpt2") -> FastAPI:
         if request.ended == "error":
             raise HTTPException(500, "the engine has stopped")
 
-    async def events(request: Request, head: dict) -> AsyncIterator[str]:
+    async def events(request: Request, head: dict, count: bool) -> AsyncIterator[str]:
         """The same as server-sent events: a line of JSON for each piece."""
 
+        def line(rest: dict) -> str:
+            return f"data: {json.dumps(head | {'object': 'chat.completion.chunk'} | rest)}\n\n"
+
         def event(delta: dict, reason: str | None = None) -> str:
-            choices = [{"index": 0, "delta": delta, "finish_reason": reason}]
-            return f"data: {json.dumps(head | {'object': 'chat.completion.chunk', 'choices': choices})}\n\n"
+            return line({"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]})
 
         async with aclosing(pieces(request)) as answer:
             async for piece in answer:
                 if piece:
                     yield event({"role": "assistant", "content": piece})
         yield event({}, request.ended)
+        if count:
+            yield line({"choices": [], "usage": usage(request)})
         yield "data: [DONE]\n\n"
 
     @app.post("/v1/chat/completions")
@@ -130,7 +148,8 @@ def create_app(engine: Engine, tokenizer, name: str = "gpt2") -> FastAPI:
 
         head = {"id": f"chatcmpl-{uuid4().hex}", "created": int(time.time()), "model": name}
         if ask.stream:
-            return StreamingResponse(events(request, head), media_type="text/event-stream")
+            count = bool(ask.stream_options and ask.stream_options.include_usage)
+            return StreamingResponse(events(request, head, count), media_type="text/event-stream")
 
         text = ""
         async with aclosing(pieces(request)) as answer:
@@ -139,11 +158,10 @@ def create_app(engine: Engine, tokenizer, name: str = "gpt2") -> FastAPI:
                 if await http.is_disconnected():
                     break
         message = {"role": "assistant", "content": text}
-        read, written = len(request.prompt), len(request.answer)
         return head | {
             "object": "chat.completion",
             "choices": [{"index": 0, "message": message, "finish_reason": request.ended}],
-            "usage": {"prompt_tokens": read, "completion_tokens": written, "total_tokens": read + written},
+            "usage": usage(request),
         }
 
     @app.get("/stats")

@@ -5,7 +5,7 @@ import dev.pushkar.transformer.TransformerProperties.CacheProperties;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.boot.actuate.health.Status;
+import org.springframework.boot.health.contributor.Status;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
 import org.springframework.boot.test.context.ConfigDataApplicationContextInitializer;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
@@ -43,7 +43,7 @@ class TransformerApplicationTest {
         app = new ApplicationContextRunner()
                 .withInitializer(new ConfigDataApplicationContextInitializer())
                 .withUserConfiguration(App.class)
-                .withPropertyValues("spring.ai.openai.base-url=http://127.0.0.1:" + server.getAddress().getPort());
+                .withPropertyValues("spring.ai.openai.base-url=http://127.0.0.1:" + server.getAddress().getPort() + "/v1");
     }
 
     @AfterEach

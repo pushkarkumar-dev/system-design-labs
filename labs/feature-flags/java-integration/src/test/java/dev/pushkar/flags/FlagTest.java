@@ -1,6 +1,6 @@
 package dev.pushkar.flags;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import dev.pushkar.flags.Flag.Rule;
 import org.junit.jupiter.api.Test;
 

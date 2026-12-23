@@ -1,14 +1,15 @@
 package dev.pushkar.obs;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.boot.resttestclient.TestRestTemplate;
+import org.springframework.boot.resttestclient.autoconfigure.AutoConfigureTestRestTemplate;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
@@ -25,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** The whole application against a small server that plays the Go shop: what goes out, and what comes back. */
+@AutoConfigureTestRestTemplate
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class TraceTest {
 
@@ -102,12 +104,12 @@ class TraceTest {
 
         assertThat(answer.getStatusCode().value()).isEqualTo(200);
         assertThat(header[1]).hasSize(32).isEqualTo(answer.getHeaders().getFirst("X-Trace"));
-        assertThat(piece.get("trace").asText()).isEqualTo(header[1]);
-        assertThat(piece.get("span").asText()).hasSize(16).isEqualTo(header[2]);
+        assertThat(piece.get("trace").asString()).isEqualTo(header[1]);
+        assertThat(piece.get("span").asString()).hasSize(16).isEqualTo(header[2]);
         assertThat(piece.get("parent").isNull()).isTrue();
-        assertThat(piece.get("service").asText()).isEqualTo("web");
-        assertThat(piece.get("customer").asText()).isEqualTo("fay");
-        assertThat(piece.get("time").asText()).matches("\\d{4}-\\d\\d-\\d\\dT.*Z");   // Go reads this, and no number
+        assertThat(piece.get("service").asString()).isEqualTo("web");
+        assertThat(piece.get("customer").asString()).isEqualTo("fay");
+        assertThat(piece.get("time").asString()).matches("\\d{4}-\\d\\d-\\d\\dT.*Z");   // Go reads this, and no number
     }
 
     @Test
@@ -117,9 +119,9 @@ class TraceTest {
         checkout(with);
 
         var piece = next(pieces);
-        assertThat(piece.get("trace").asText()).isEqualTo(TRACE);
-        assertThat(piece.get("parent").asText()).isEqualTo(CALLER);
-        assertThat(next(headers)).isEqualTo("00-" + TRACE + "-" + piece.get("span").asText() + "-01");
+        assertThat(piece.get("trace").asString()).isEqualTo(TRACE);
+        assertThat(piece.get("parent").asString()).isEqualTo(CALLER);
+        assertThat(next(headers)).isEqualTo("00-" + TRACE + "-" + piece.get("span").asString() + "-01");
     }
 
     @Test

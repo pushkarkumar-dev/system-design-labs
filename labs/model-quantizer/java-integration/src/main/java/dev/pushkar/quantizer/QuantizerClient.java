@@ -55,7 +55,7 @@ public class QuantizerClient {
         }
     }
 
-    // The server writes bits_per_weight. Without the annotation Java would read 0.
+    // The server writes bits_per_weight. Without the annotation Jackson misses the number and stops.
 
     record Request(List<Double> weights, String version) {}
 

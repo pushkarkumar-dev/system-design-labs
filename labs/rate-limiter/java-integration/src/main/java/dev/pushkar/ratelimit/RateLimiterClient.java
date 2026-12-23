@@ -35,6 +35,6 @@ public class RateLimiterClient {
                 .body(Answer.class);
     }
 
-    /** The server writes {@code retry_after}, in seconds. Without the annotation Java reads 0. */
+    /** The server writes {@code retry_after}, in seconds. Without the annotation Jackson misses the number and stops. */
     public record Answer(boolean allowed, int remaining, @JsonProperty("retry_after") int retryAfter) {}
 }

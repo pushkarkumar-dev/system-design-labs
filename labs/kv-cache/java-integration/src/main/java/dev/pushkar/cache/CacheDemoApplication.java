@@ -3,7 +3,7 @@ package dev.pushkar.cache;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
-import org.springframework.boot.autoconfigure.data.redis.RedisProperties;
+import org.springframework.boot.data.redis.autoconfigure.DataRedisProperties;
 import org.springframework.context.annotation.Bean;
 import redis.clients.jedis.Jedis;
 
@@ -25,7 +25,7 @@ public class CacheDemoApplication {
     }
 
     @Bean
-    CommandLineRunner demo(RedisProperties redis, OrderService orders, OrderDatabase database) {
+    CommandLineRunner demo(DataRedisProperties redis, OrderService orders, OrderDatabase database) {
         return args -> {
             try (var jedis = new Jedis(redis.getHost(), redis.getPort())) {
                 System.out.println("ping: " + jedis.ping());

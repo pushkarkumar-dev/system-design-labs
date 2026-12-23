@@ -1,7 +1,7 @@
 package dev.pushkar.lora;
 
-import com.fasterxml.jackson.databind.PropertyNamingStrategies.SnakeCaseStrategy;
-import com.fasterxml.jackson.databind.annotation.JsonNaming;
+import tools.jackson.databind.PropertyNamingStrategies.SnakeCaseStrategy;
+import tools.jackson.databind.annotation.JsonNaming;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 

@@ -2,8 +2,8 @@ package dev.pushkar.gossip;
 
 import dev.pushkar.gossip.GossipClient.Member;
 import dev.pushkar.gossip.GossipClient.Status;
-import org.springframework.boot.actuate.health.Health;
-import org.springframework.boot.actuate.health.HealthIndicator;
+import org.springframework.boot.health.contributor.Health;
+import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.web.client.RestClientException;
 

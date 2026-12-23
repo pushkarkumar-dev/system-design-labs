@@ -1,6 +1,6 @@
 package com.labs.controlnet;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import com.labs.controlnet.ControlNetClient.Control;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
@@ -81,10 +81,10 @@ class ControlNetApplicationTest {
             assertThat(new Color(answer.getRGB(5, 6))).isEqualTo(Color.RED);
 
             var sent = new ObjectMapper().readTree(received.get("/generate"));
-            assertThat(sent.get("word").asText()).isEqualTo("red");
+            assertThat(sent.get("word").asString()).isEqualTo("red");
             assertThat(sent.get("seed").asInt()).isEqualTo(7);
             var control = sent.get("controls").get(0);
-            assertThat(control.get("kind").asText()).isEqualTo("outline");
+            assertThat(control.get("kind").asString()).isEqualTo("outline");
             assertThat(control.get("scale").asDouble()).isEqualTo(0.5);
             var arrived = ImageIO.read(new ByteArrayInputStream(control.get("drawing").binaryValue()));
             assertThat(new Color(arrived.getRGB(3, 4))).isEqualTo(Color.WHITE);

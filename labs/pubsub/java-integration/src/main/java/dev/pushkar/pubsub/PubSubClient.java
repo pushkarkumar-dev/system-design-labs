@@ -66,7 +66,11 @@ public class PubSubClient {
 
     /** @param number which try this is. "try" is a word that Java keeps for itself. */
     public record Message(String id, String topic, String body, Map<String, String> attributes, String key,
-                          @JsonProperty("try") int number) {}
+                          @JsonProperty("try") Integer number) {
+        public Message {
+            if (number == null) number = 0;   // v0 and v1 do not count, and send no number
+        }
+    }
 
     public record Stats(int open, int delivered, int retried, int dropped, int dead) {}
 

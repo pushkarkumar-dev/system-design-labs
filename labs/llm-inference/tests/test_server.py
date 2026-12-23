@@ -111,8 +111,8 @@ def test_max_tokens_counts(service):
     assert refused.status_code == 422 and "maxTokens" in refused.text
 
 
-def stream(service, text: str) -> list:
-    body = {"messages": [{"role": "user", "content": text}], "stream": True}
+def stream(service, text: str, **more) -> list:
+    body = {"messages": [{"role": "user", "content": text}], "stream": True} | more
     with service.http.stream("POST", "/v1/chat/completions", json=body) as response:
         assert response.headers["content-type"].startswith("text/event-stream")
         return [line.removeprefix("data: ") for line in response.iter_lines() if line]
@@ -124,6 +124,15 @@ def test_stream(service):
     assert "".join(pieces) == "ürich is late."
     assert pieces[0] == "ü"  # two tokens, one letter: it waits for the second half
     assert json.loads(last)["choices"][0]["finish_reason"] == "stop"
+    assert done == "[DONE]"
+
+
+def test_a_client_can_ask_for_the_count_at_the_end(service):
+    """Spring AI 2 asks for it in every stream. Before, the server refused the field with 422."""
+    *_, reason, count, done = stream(service, "Water boils", stream_options={"include_usage": True})
+    assert json.loads(reason)["choices"][0]["finish_reason"] == "stop"
+    assert json.loads(count)["choices"] == []
+    assert json.loads(count)["usage"] == {"prompt_tokens": 11, "completion_tokens": 17, "total_tokens": 28}
     assert done == "[DONE]"
 
 

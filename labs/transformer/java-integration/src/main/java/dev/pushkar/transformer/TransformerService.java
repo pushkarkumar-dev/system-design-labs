@@ -3,8 +3,8 @@ package dev.pushkar.transformer;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import org.springframework.boot.actuate.health.Health;
-import org.springframework.boot.actuate.health.HealthIndicator;
+import org.springframework.boot.health.contributor.Health;
+import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.web.client.RestClient;
 
 /**
@@ -65,6 +65,6 @@ public class TransformerService implements HealthIndicator {
         }
     }
 
-    /** The server writes {@code model_loaded}. Without the annotation Java reads false. */
+    /** The server writes {@code model_loaded}. Without the annotation Jackson misses the value and stops. */
     record ServerHealth(@JsonProperty("model_loaded") boolean modelLoaded, String checkpoint) {}
 }

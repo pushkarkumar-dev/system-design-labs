@@ -6,8 +6,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.autoconfigure.aop.AopAutoConfiguration;
-import org.springframework.boot.autoconfigure.jackson.JacksonAutoConfiguration;
+import org.springframework.boot.jackson.autoconfigure.JacksonAutoConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -104,6 +106,16 @@ class FlagClientTest {
     }
 
     @Test
+    void a_rule_for_a_few_names_has_no_percentage() {
+        messages.add("event: all\ndata: [{\"name\":\"new-checkout\",\"on\":false,\"rules\":[{\"users\":[\"alice\"],\"on\":true}]}]\n\n");
+        app.run(context -> {
+            var flags = context.getBean(FlagClient.class);
+            assertThat(flags.on("new-checkout", ALICE)).isTrue();
+            assertThat(flags.on("new-checkout", BOB)).isFalse();
+        });
+    }
+
+    @Test
     void a_change_on_the_line_counts_at_once() {
         messages.add(LIST);
         app.run(context -> {
@@ -151,6 +163,18 @@ class FlagClientTest {
         });
     }
 
+    /** The one bean that an application adds. Spring looks at the whole type: a Supplier of a User. */
+    @Configuration
+    static class Shop {
+
+        static User asking;
+
+        @Bean
+        Supplier<User> currentUser() {
+            return () -> asking;
+        }
+    }
+
     static class Checkout {
 
         int opened;
@@ -165,11 +189,11 @@ class FlagClientTest {
     @Test
     void a_method_runs_only_for_users_who_have_the_feature() {
         messages.add(LIST);
-        var asking = new User[] {BOB};
-        app.withBean(Checkout.class).withBean("currentUser", Supplier.class, () -> (Supplier<User>) () -> asking[0]).run(context -> {
+        Shop.asking = BOB;
+        app.withBean(Checkout.class).withUserConfiguration(Shop.class).run(context -> {
             var checkout = context.getBean(Checkout.class);
             assertThat(checkout.open()).isEqualTo("the new checkout");
-            asking[0] = ALICE;
+            Shop.asking = ALICE;
             assertThatThrownBy(checkout::open).isInstanceOf(FeatureDisabledException.class).hasMessageContaining("new-checkout");
         });
     }

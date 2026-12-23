@@ -57,7 +57,7 @@ class EmbeddingClientTest {
 
     @DynamicPropertySource
     static void serverUrl(DynamicPropertyRegistry registry) {
-        registry.add("spring.ai.openai.base-url", () -> "http://127.0.0.1:" + server.getAddress().getPort());
+        registry.add("spring.ai.openai.base-url", () -> "http://127.0.0.1:" + server.getAddress().getPort() + "/v1");
     }
 
     @Test

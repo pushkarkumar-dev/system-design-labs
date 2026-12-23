@@ -5,10 +5,11 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
-import org.springframework.boot.web.client.RestClientCustomizer;
+import org.springframework.boot.restclient.RestClientCustomizer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.util.UriComponentsBuilder;
 
 import java.net.http.HttpClient;
 
@@ -17,10 +18,7 @@ import java.net.http.HttpClient;
 @EnableConfigurationProperties(TransformerProperties.class)
 public class TransformerAutoConfiguration {
 
-    /**
-     * Java's HTTP client first asks for HTTP/2. uvicorn does not speak it, and loses the
-     * text that came with the question: every answer would be a 422.
-     */
+    /** For the health check. Java's HTTP client first asks for HTTP/2, and uvicorn does not speak it. */
     @Bean
     public RestClientCustomizer http1() {
         var http1 = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
@@ -40,6 +38,8 @@ public class TransformerAutoConfiguration {
             TransformerClient client, TransformerProperties props, RestClient.Builder http,
             @Value("${spring.ai.openai.base-url}") String address
     ) {
-        return new TransformerService(client, props, http.baseUrl(address).build());
+        // The questions go to /v1, and the health check lies beside it.
+        var root = UriComponentsBuilder.fromUriString(address).replacePath(null).toUriString();
+        return new TransformerService(client, props, http.baseUrl(root).build());
     }
 }

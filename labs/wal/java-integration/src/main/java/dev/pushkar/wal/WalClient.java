@@ -83,7 +83,7 @@ public class WalClient {
         }
     }
 
-    /** The server writes {@code next_offset}. Without the annotation Java reads 0. */
+    /** The server writes {@code next_offset}. Without the annotation Jackson misses the number and stops. */
     public record HealthStatus(String status, @JsonProperty("next_offset") long nextOffset) {
         public boolean isHealthy() { return "ok".equals(status); }
     }

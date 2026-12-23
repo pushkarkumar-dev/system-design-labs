@@ -1,7 +1,7 @@
 package com.labs.sdfinetuner;
 
-import com.fasterxml.jackson.databind.PropertyNamingStrategies.SnakeCaseStrategy;
-import com.fasterxml.jackson.databind.annotation.JsonNaming;
+import tools.jackson.databind.PropertyNamingStrategies.SnakeCaseStrategy;
+import tools.jackson.databind.annotation.JsonNaming;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.web.client.RestClient;
 
@@ -57,7 +57,7 @@ public class FinetunerClient {
         return http.get().uri("/adapters").retrieve().body(new ParameterizedTypeReference<>() {});
     }
 
-    // Python writes job_id, Java writes jobId. Without this line every such field is null.
+    // Python writes job_id, Java writes jobId. Without this line a text would be null, and a missing number an error.
     @JsonNaming(SnakeCaseStrategy.class)
     public record Job(String jobId, String status, int step, int steps, Double loss,
                       int trainedNumbers, int allNumbers, String error) {}

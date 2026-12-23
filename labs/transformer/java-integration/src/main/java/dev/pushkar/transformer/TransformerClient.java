@@ -27,8 +27,7 @@ public class TransformerClient {
     public String complete(String text, int maxTokens, double temperature) {
         var options = OpenAiChatOptions.builder()
                 .maxTokens(maxTokens)
-                .temperature(temperature)
-                .build();
+                .temperature(temperature);
 
         var answer = chat.prompt().user(text).options(options).call().content();
         if (answer == null) throw new IllegalStateException("the model server sent no text");

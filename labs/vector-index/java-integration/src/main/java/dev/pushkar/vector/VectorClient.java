@@ -44,7 +44,7 @@ public class VectorClient {
     }
 
     record AddRequest(String id, float[] vector) {}
-    /** The server writes {@code index_size}. Without the annotation Java reads 0. */
+    /** The server writes {@code index_size}. Without the annotation Jackson misses the number and stops. */
     record AddResponse(@JsonProperty("index_size") int indexSize) {}
     record SearchRequest(float[] query, int k) {}
     record SearchResponse(List<Found> results) {}

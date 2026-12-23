@@ -1,7 +1,7 @@
 package dev.pushkar.ws;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import tools.jackson.databind.ObjectMapper;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.client.standard.StandardWebSocketClient;
@@ -27,7 +27,11 @@ public class WsGatewayClient extends TextWebSocketHandler implements AutoCloseab
 
     /** What happens in the room. Fields that an event does not have are null or 0. */
     @JsonIgnoreProperties(ignoreUnknown = true)
-    public record Event(String event, long number, String user, String text, List<String> here, String token) {}
+    public record Event(String event, Long number, String user, String text, List<String> here, String token) {
+        public Event {
+            if (number == null) number = 0L;   // Jackson does not read a missing number into a long
+        }
+    }
 
     private final WsGatewayProperties gateway;
     private final Consumer<Event> listener;

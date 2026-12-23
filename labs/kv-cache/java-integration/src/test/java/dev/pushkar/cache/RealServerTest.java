@@ -4,8 +4,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
-import org.springframework.boot.autoconfigure.cache.CacheAutoConfiguration;
-import org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration;
+import org.springframework.boot.cache.autoconfigure.CacheAutoConfiguration;
+import org.springframework.boot.data.redis.autoconfigure.DataRedisAutoConfiguration;
 import org.springframework.boot.test.context.SpringBootTest;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.exceptions.JedisDataException;
@@ -28,7 +28,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @SpringBootTest(
         classes = {CacheConfig.class, OrderService.class, OrderDatabase.class},
         properties = {"spring.cache.type=redis", "spring.data.redis.port=${KV_CACHE_PORT}"})
-@ImportAutoConfiguration({RedisAutoConfiguration.class, CacheAutoConfiguration.class})
+@ImportAutoConfiguration({DataRedisAutoConfiguration.class, CacheAutoConfiguration.class})
 class RealServerTest {
 
     @Autowired

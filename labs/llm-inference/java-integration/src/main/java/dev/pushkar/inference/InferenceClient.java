@@ -1,7 +1,7 @@
 package dev.pushkar.inference;
 
-import com.fasterxml.jackson.databind.PropertyNamingStrategies.SnakeCaseStrategy;
-import com.fasterxml.jackson.databind.annotation.JsonNaming;
+import tools.jackson.databind.PropertyNamingStrategies.SnakeCaseStrategy;
+import tools.jackson.databind.annotation.JsonNaming;
 import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.web.client.RestClient;
 import reactor.core.publisher.Flux;
@@ -49,7 +49,7 @@ public class InferenceClient {
 
     public record Answer(String text, Duration toFirstToken, Duration total) {}
 
-    /** The server writes {@code tokens_written}. Without the annotation Java reads 0. Blocks: only v3 has them. */
+    /** The server writes {@code tokens_written}. Without the annotation Jackson misses the numbers and stops. Blocks: only v3 has them. */
     @JsonNaming(SnakeCaseStrategy.class)
     public record Stats(int waiting, int running, int slots, int slotsHeld, int slotsInUse, long passes,
                         long tokensRead, long tokensWritten, double tokensPerSecond,
