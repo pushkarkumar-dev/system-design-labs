@@ -14,7 +14,7 @@ You run it instead of reading it. If the machine shows it, the text does not say
 
 Steps 1, 2 and 3 each end with a look at the local preview.
 
-**Progress on 22 December 2026:** 34 of 62 labs and the front page are finished. Of step 2, `transformer` is still open.
+**Progress on 22 December 2026:** 51 of 62 labs and the front page are finished: every lab outside AI Foundations and Local GenAI. The 11 labs of these two groups come later.
 
 ## One idea for the Write-Ahead Log: depth is safety
 
