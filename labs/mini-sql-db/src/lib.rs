@@ -1,25 +1,30 @@
-// mini-sql-db — staged SQL engine
-//
-// v0: tokenizer + recursive descent parser + in-memory executor
-// v1: volcano model operators + basic planner (ORDER BY, LIMIT, JOIN)
-// v2: BTreeMap index + write-ahead log + transactions
+//! A small SQL database in four versions. The tables and the questions are the
+//! same for all of them.
+//!
+//! - [`v0`]: takes the whole table, throws rows away step by step, cuts at the end.
+//! - [`v1`]: asks for one row at a time. Who needs 5 rows reads 5.
+//! - [`v2`]: looks up where a value is in an index and reads only those rows.
+//! - [`v3`]: transactions. Several changes are kept together or taken back together.
+//!
+//! [`sql`] turns text into statements, [`query`] looks up the names in them.
+//! Everything is in memory: when the program stops, the data is gone.
 
-pub mod ast;
-pub mod lexer;
-pub mod parser;
-pub mod executor;
-pub mod operator;
-pub mod planner;
-pub mod index;
-pub mod wal;
-pub mod db;
+use std::collections::BTreeMap;
+use std::fmt;
 
-// ── Core types shared across all stages ─────────────────────────────────────
+use serde::Serialize;
 
-use std::collections::HashMap;
+pub mod query;
+pub mod sql;
+pub mod v0;
+pub mod v1;
+pub mod v2;
+pub mod v3;
 
-/// A single SQL value. NULL is explicit so we never confuse absent data with 0 or "".
-#[derive(Debug, Clone, PartialEq, PartialOrd)]
+/// One field. `Null` means that nobody knows the value. It is not 0 and not "".
+/// Sorted up, NULL comes last.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(untagged)]
 pub enum Value {
     Int(i64),
     Text(String),
@@ -27,160 +32,166 @@ pub enum Value {
     Null,
 }
 
-impl Value {
-    pub fn type_name(&self) -> &'static str {
-        match self {
-            Value::Int(_)  => "INT",
-            Value::Text(_) => "TEXT",
-            Value::Bool(_) => "BOOL",
-            Value::Null    => "NULL",
-        }
-    }
-
-    pub fn is_truthy(&self) -> bool {
-        match self {
-            Value::Bool(b) => *b,
-            Value::Int(n)  => *n != 0,
-            Value::Text(s) => !s.is_empty(),
-            Value::Null    => false,
-        }
-    }
-}
-
-impl std::fmt::Display for Value {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Value::Int(n)  => write!(f, "{}", n),
-            Value::Text(s) => write!(f, "{}", s),
-            Value::Bool(b) => write!(f, "{}", b),
-            Value::Null    => write!(f, "NULL"),
-        }
-    }
-}
-
-impl Eq for Value {}
-
-impl std::hash::Hash for Value {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        match self {
-            Value::Int(n)  => { 0u8.hash(state); n.hash(state); }
-            Value::Text(s) => { 1u8.hash(state); s.hash(state); }
-            Value::Bool(b) => { 2u8.hash(state); b.hash(state); }
-            Value::Null    => { 3u8.hash(state); }
-        }
-    }
-}
-
-impl Ord for Value {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.partial_cmp(other).unwrap_or(std::cmp::Ordering::Equal)
-    }
-}
-
-/// A column definition in a table schema.
-#[derive(Debug, Clone)]
-pub struct Column {
-    pub name: String,
-    pub col_type: ColType,
-    pub nullable: bool,
-}
-
-/// Supported column types.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ColType {
+/// What a column holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
     Int,
     Text,
     Bool,
 }
 
-impl ColType {
-    pub fn from_str(s: &str) -> Option<ColType> {
-        match s.to_uppercase().as_str() {
-            "INT" | "INTEGER" | "BIGINT" => Some(ColType::Int),
-            "TEXT" | "VARCHAR" | "STRING" => Some(ColType::Text),
-            "BOOL" | "BOOLEAN" => Some(ColType::Bool),
-            _ => None,
+#[derive(Debug, Clone, PartialEq)]
+pub struct Column {
+    pub name: String,
+    pub kind: Kind,
+}
+
+pub type Row = Vec<Value>;
+
+#[derive(Debug, Default)]
+pub struct Table {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Row>,
+    /// Only v2 and v3 look at them.
+    pub indexes: Vec<v2::Index>,
+}
+
+pub type Tables = BTreeMap<String, Table>;
+
+/// What comes back from a statement.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Answer {
+    pub columns: Vec<String>,
+    pub rows: Vec<Row>,
+    pub message: String,
+    /// The steps of the query, the top one first, with the rows each one gave to
+    /// the step above.
+    pub steps: Vec<Step>,
+    /// How many rows were read from the tables.
+    pub read: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Step {
+    pub name: String,
+    pub rows: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlError {
+    /// The text is not SQL that this database knows.
+    Syntax(String),
+    TableNotFound(String),
+    ColumnNotFound(String),
+    /// Correct SQL that makes no sense here, like a word in a column of numbers.
+    Refused(String),
+}
+
+impl fmt::Display for SqlError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Syntax(why) => write!(f, "syntax error: {why}"),
+            Self::TableNotFound(name) => write!(f, "there is no table {name}"),
+            Self::ColumnNotFound(name) => write!(f, "there is no column {name}"),
+            Self::Refused(why) => write!(f, "{why}"),
         }
     }
 }
 
-/// A single table row: column name -> value.
-pub type Row = HashMap<String, Value>;
+impl std::error::Error for SqlError {}
 
-/// A table: schema + rows stored in insertion order.
-#[derive(Debug, Clone)]
-pub struct Table {
-    pub name: String,
-    pub schema: Vec<Column>,
-    pub rows: Vec<Row>,
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Int(n) => write!(f, "{n}"),
+            Self::Text(text) => write!(f, "{text}"),
+            Self::Bool(yes) => write!(f, "{yes}"),
+            Self::Null => write!(f, "NULL"),
+        }
+    }
+}
+
+impl Value {
+    /// `None` for NULL: it fits into every column.
+    pub fn kind(&self) -> Option<Kind> {
+        match self {
+            Self::Int(_) => Some(Kind::Int),
+            Self::Text(_) => Some(Kind::Text),
+            Self::Bool(_) => Some(Kind::Bool),
+            Self::Null => None,
+        }
+    }
+}
+
+impl Kind {
+    /// The value as this kind. The text '42' becomes a number, and a number a text.
+    pub fn fit(self, value: Value) -> Result<Value, SqlError> {
+        match (self, value) {
+            (Kind::Int, Value::Text(text)) => match text.parse() {
+                Ok(n) => Ok(Value::Int(n)),
+                Err(_) => Err(SqlError::Refused(format!("'{text}' is not a number"))),
+            },
+            (Kind::Text, Value::Int(n)) => Ok(Value::Text(n.to_string())),
+            (kind, value) if value.kind().map_or(true, |k| k == kind) => Ok(value),
+            (kind, value) => Err(SqlError::Refused(format!("{value} does not fit into a column of {kind:?}"))),
+        }
+    }
 }
 
 impl Table {
-    pub fn new(name: String, schema: Vec<Column>) -> Self {
-        Table { name, schema, rows: Vec::new() }
+    pub fn new(columns: Vec<Column>) -> Self {
+        Self { columns, ..Self::default() }
     }
 
-    /// Returns true if the column exists in this table's schema.
-    pub fn has_column(&self, col: &str) -> bool {
-        self.schema.iter().any(|c| c.name == col)
+    pub fn place_of(&self, column: &str) -> Result<usize, SqlError> {
+        let place = self.columns.iter().position(|c| c.name == column);
+        place.ok_or_else(|| SqlError::ColumnNotFound(column.to_string()))
     }
 
-    /// Returns the column index in the schema, or None.
-    pub fn column_index(&self, col: &str) -> Option<usize> {
-        self.schema.iter().position(|c| c.name == col)
+    /// The index on this column, if there is one.
+    pub fn index_on(&self, place: usize) -> Option<&v2::Index> {
+        self.indexes.iter().find(|index| index.column == place)
     }
-}
 
-/// Query result returned to callers.
-#[derive(Debug, Clone)]
-pub struct QueryResult {
-    pub columns: Vec<String>,
-    pub rows: Vec<Row>,
-    pub rows_affected: usize,
-    pub message: String,
-}
-
-impl QueryResult {
-    pub fn empty(msg: &str) -> Self {
-        QueryResult {
-            columns: vec![],
-            rows: vec![],
-            rows_affected: 0,
-            message: msg.to_string(),
+    /// Adds rows. All of them are checked first: they go in together or not at all.
+    /// `names` says which columns the values are for, empty means all in order.
+    pub fn insert(&mut self, names: &[String], rows: Vec<Row>) -> Result<usize, SqlError> {
+        let places = match names {
+            [] => (0..self.columns.len()).collect(),
+            _ => names.iter().map(|name| self.place_of(name)).collect::<Result<Vec<_>, _>>()?,
+        };
+        let mut ready = Vec::new();
+        for values in rows {
+            if values.len() != places.len() {
+                return Err(SqlError::Refused(format!("{} columns but {} values", places.len(), values.len())));
+            }
+            let mut row = vec![Value::Null; self.columns.len()];
+            for (&place, value) in places.iter().zip(values) {
+                row[place] = self.columns[place].kind.fit(value)?;
+            }
+            ready.push(row);
         }
+        let count = ready.len();
+        for row in ready {
+            for index in &mut self.indexes {
+                index.add(&row, self.rows.len());
+            }
+            self.rows.push(row);
+        }
+        Ok(count)
     }
 
-    pub fn from_rows(columns: Vec<String>, rows: Vec<Row>) -> Self {
-        let n = rows.len();
-        QueryResult { columns, rows, rows_affected: n, message: format!("{} row(s)", n) }
-    }
-}
-
-/// All errors that can surface from parsing or executing SQL.
-#[derive(Debug, Clone, PartialEq)]
-pub enum SqlError {
-    LexError(String),
-    ParseError(String),
-    ExecutionError(String),
-    TableNotFound(String),
-    ColumnNotFound(String),
-    TypeMismatch { expected: String, got: String },
-    TransactionError(String),
-}
-
-impl std::fmt::Display for SqlError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SqlError::LexError(m)         => write!(f, "Lex error: {}", m),
-            SqlError::ParseError(m)       => write!(f, "Parse error: {}", m),
-            SqlError::ExecutionError(m)   => write!(f, "Execution error: {}", m),
-            SqlError::TableNotFound(t)    => write!(f, "Table not found: {}", t),
-            SqlError::ColumnNotFound(c)   => write!(f, "Column not found: {}", c),
-            SqlError::TypeMismatch { expected, got } =>
-                write!(f, "Type mismatch: expected {}, got {}", expected, got),
-            SqlError::TransactionError(m) => write!(f, "Transaction error: {}", m),
+    /// Takes the newest rows away again until `count` are left.
+    pub fn cut(&mut self, count: usize) {
+        while self.rows.len() > count {
+            let row = self.rows.pop().unwrap();
+            for index in &mut self.indexes {
+                index.forget_newest(&row);
+            }
         }
     }
 }
 
-pub type SqlResult<T> = Result<T, SqlError>;
+pub fn find<'a>(tables: &'a Tables, name: &str) -> Result<&'a Table, SqlError> {
+    tables.get(name).ok_or_else(|| SqlError::TableNotFound(name.to_string()))
+}

@@ -1,105 +1,54 @@
 package dev.pushkar.sql;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
 
 /**
- * Demo Spring Boot application that talks to the Rust mini-sql-db server.
+ * Creates a table, asks for rows with and without an index, and makes a mistake in a transaction.
  *
- * <p>Start the Rust server first:
- * <pre>
- *   cd labs/mini-sql-db
- *   cargo run --bin mini-sql-db-server   # (future HTTP server mode)
- * </pre>
+ * Start the Rust server first, in labs/mini-sql-db:
+ *   cargo run --release
  *
- * <p>Then run this app:
- * <pre>
- *   cd java-integration
+ * Then run this, in labs/mini-sql-db/java-integration:
  *   mvn spring-boot:run
- * </pre>
  *
- * <p>What this demo does:
- * <ol>
- *   <li>Creates a {@code products} table with id, name, price columns
- *   <li>Inserts 5 products
- *   <li>Runs {@code SELECT * WHERE price > 20}
- *   <li>Creates an index on price
- *   <li>Runs the same query again (now using index scan)
- *   <li>Demonstrates a transaction with rollback
- * </ol>
+ * The demo creates its tables. Before a second run, start the server again.
  */
 @SpringBootApplication
 public class SqlDemoApplication {
-
-    private static final Logger log = LoggerFactory.getLogger(SqlDemoApplication.class);
 
     public static void main(String[] args) {
         SpringApplication.run(SqlDemoApplication.class, args);
     }
 
     @Bean
-    CommandLineRunner demo(SqlClient client) {
+    CommandLineRunner demo(SqlClient db) {
         return args -> {
-            if (!client.isHealthy()) {
-                log.warn("mini-sql-db server is not reachable at configured URL. " +
-                         "Start it with: cargo run --bin mini-sql-db");
-                return;
+            db.query("CREATE TABLE products (id INT, name TEXT, price INT)");
+            db.query("INSERT INTO products VALUES (1, 'Widget', 10), (2, 'Gadget', 25), "
+                    + "(3, 'Doohickey', 5), (4, " + SqlClient.text("Bob's lamp") + ", 50), (5, 'Gizmo', 15)");
+            show(db, "SELECT name FROM products WHERE price > 20 ORDER BY price DESC");
+
+            show(db, "SELECT name FROM products WHERE id = 4");
+            db.query("CREATE INDEX ON products (id)");
+            System.out.println("the same with an index on id:");
+            show(db, "SELECT name FROM products WHERE id = 4");
+
+            db.query("CREATE TABLE stock (product INT, pieces INT)");
+            try {
+                db.query("BEGIN; INSERT INTO products VALUES (6, 'Sprocket', 7); "
+                        + "INSERT INTO stock VALUES (6, 'many'); COMMIT");
+            } catch (SqlClient.SqlException e) {
+                System.out.println("the second INSERT failed: " + e.getMessage());
             }
-
-            // ── Step 1: Create table ──────────────────────────────────────
-            log.info("Creating products table...");
-            var created = client.query(
-                "CREATE TABLE products (id INT, name TEXT, price INT)"
-            );
-            log.info("  {}", created.message());
-
-            // ── Step 2: Insert rows ───────────────────────────────────────
-            log.info("Inserting 5 products...");
-            client.query(
-                "INSERT INTO products (id, name, price) VALUES " +
-                "(1, 'Widget', 10), " +
-                "(2, 'Gadget', 25), " +
-                "(3, 'Doohickey', 5), " +
-                "(4, 'Thingamajig', 50), " +
-                "(5, 'Gizmo', 15)"
-            );
-
-            // ── Step 3: SELECT with filter ────────────────────────────────
-            log.info("SELECT WHERE price > 20 (seq scan):");
-            var result = client.query(
-                "SELECT id, name, price FROM products WHERE price > 20"
-            );
-            result.rows().forEach(row ->
-                log.info("  id={} name={} price={}", row.get("id"), row.get("name"), row.get("price"))
-            );
-
-            // ── Step 4: Create index ──────────────────────────────────────
-            log.info("Creating index on price...");
-            client.query("CREATE INDEX idx_price ON products (price)");
-            log.info("  Index created. Planner will now use IndexScan for equality on price.");
-
-            // ── Step 5: Index-assisted query ──────────────────────────────
-            log.info("SELECT WHERE price = 25 (index scan):");
-            var indexed = client.query(
-                "SELECT id, name FROM products WHERE price = 25"
-            );
-            indexed.rows().forEach(row ->
-                log.info("  name={}", row.get("name"))
-            );
-
-            // ── Step 6: Transaction with rollback ─────────────────────────
-            log.info("BEGIN transaction — insert + rollback:");
-            client.query("BEGIN");
-            client.query("INSERT INTO products (id, name, price) VALUES (99, 'Phantom', 999)");
-            client.query("ROLLBACK");
-            var afterRollback = client.query("SELECT id FROM products WHERE id = 99");
-            log.info("  Rows after rollback: {} (should be 0)", afterRollback.rows().size());
-
-            log.info("Demo complete.");
+            show(db, "SELECT name FROM products WHERE id = 6");
         };
+    }
+
+    private static void show(SqlClient db, String sql) {
+        var result = db.query(sql);
+        System.out.printf("%s%n  %s, %d rows read%n", sql, result.column("name"), result.read());
     }
 }

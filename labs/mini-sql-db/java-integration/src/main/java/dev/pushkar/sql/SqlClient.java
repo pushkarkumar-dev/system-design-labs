@@ -1,61 +1,60 @@
 package dev.pushkar.sql;
 
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
+import java.net.http.HttpClient;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
-import java.util.Map;
 
 /**
- * HTTP client for the Rust mini-sql-db server.
+ * Sends SQL to the Rust server and reads the answer.
  *
- * <p>Sends SQL strings to {@code POST /query} and parses the JSON response.
- * The server returns: {@code {"columns": [...], "rows": [{col: val, ...}], "message": "..."}}
- *
- * <p>Design: ≤ 60 lines, no retry logic (that belongs in a service layer),
- * uses Spring Framework 6.1's {@link RestClient} (not deprecated RestTemplate).
- *
- * <p>Usage:
- * <pre>
- *   SqlClient client = new SqlClient("http://localhost:7070");
- *   QueryResult r = client.query("SELECT * FROM users WHERE id = 1");
- *   r.rows().forEach(row -> System.out.println(row.get("name")));
- * </pre>
+ * <p>The server has no {@code ?} for values, as JDBC has. A text from outside has to go
+ * through {@link #text}: a quote in it would end the text, and the rest would be read as SQL.
  */
 public class SqlClient {
 
+    /** Without the charset Spring sends ISO-8859-1, and the server refuses every umlaut. */
+    private static final MediaType SQL = new MediaType(MediaType.TEXT_PLAIN, StandardCharsets.UTF_8);
+
     private final RestClient http;
 
-    public SqlClient(String baseUrl) {
-        this.http = RestClient.builder()
-                .baseUrl(baseUrl)
-                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
+    public SqlClient(SqlProperties props) {
+        var client = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofMillis(props.connectTimeoutMs()))
                 .build();
+        var requests = new JdkClientHttpRequestFactory(client);
+        requests.setReadTimeout(Duration.ofMillis(props.readTimeoutMs()));
+        this.http = RestClient.builder().baseUrl(props.baseUrl()).requestFactory(requests).build();
     }
 
     /**
-     * Execute a SQL statement and return the result.
-     *
-     * @param sql any SQL the Rust engine supports (SELECT, INSERT, CREATE TABLE, etc.)
-     * @return QueryResult with column names, rows as String maps, and a status message
-     * @throws SqlException on non-2xx responses or network errors
+     * Runs one or more statements, separated by {@code ;}, and returns the last answer.
+     * A transaction has to begin and end in the same call: calls of others can get in between.
      */
     public QueryResult query(String sql) {
-        try {
-            var result = http.post()
-                    .uri("/query")
-                    .contentType(MediaType.TEXT_PLAIN)
-                    .body(sql)
-                    .retrieve()
-                    .body(QueryResult.class);
-            return result != null ? result : new QueryResult(List.of(), List.of(), "null response");
-        } catch (RestClientException e) {
-            throw new SqlException("Query failed: " + e.getMessage(), e);
-        }
+        return http.post().uri("/query")
+                .contentType(SQL)
+                .body(sql)
+                .retrieve()
+                .onStatus(HttpStatusCode::isError, (request, response) -> {
+                    var reason = new String(response.getBody().readAllBytes(), StandardCharsets.UTF_8);
+                    throw new SqlException(reason);
+                })
+                .body(QueryResult.class);
     }
 
-    /** Check whether the Rust server is reachable. */
+    /** Puts a text into quotes so that it is one value, whatever is in it. */
+    public static String text(String value) {
+        return value == null ? "NULL" : "'" + value.replace("'", "''") + "'";
+    }
+
     public boolean isHealthy() {
         try {
             http.get().uri("/health").retrieve().toBodilessEntity();
@@ -65,27 +64,27 @@ public class SqlClient {
         }
     }
 
-    // ── Response types ───────────────────────────────────────────────────────
-
     /**
-     * Result of a SQL query.
-     *
-     * @param columns ordered list of column names in the result set
-     * @param rows    each row is a map from column name to its string representation
-     * @param message human-readable status ("2 row(s)", "CREATE TABLE users", etc.)
+     * @param rows a list per row, in the order of the columns. After a join two columns can
+     *             have the same name, so a map would lose one of them.
+     * @param steps what the database did, the last step first
+     * @param read  how many rows it had to read for that
      */
-    public record QueryResult(
-        List<String> columns,
-        List<Map<String, String>> rows,
-        String message
-    ) {
-        /** Convenience: get a typed value from a row by column name. */
-        public String get(Map<String, String> row, String column) {
-            return row.getOrDefault(column, null);
+    public record QueryResult(List<String> columns, List<List<Object>> rows, String message,
+                              List<Step> steps, int read) {
+
+        /** All values of one column. */
+        public List<Object> column(String name) {
+            int place = columns.indexOf(name);
+            if (place < 0) throw new IllegalArgumentException("no column " + name + " in " + columns);
+            return rows.stream().map(row -> row.get(place)).toList();
         }
     }
 
+    public record Step(String name, int rows) {}
+
+    /** The server refused the statement. The message says why. */
     public static class SqlException extends RuntimeException {
-        public SqlException(String msg, Throwable cause) { super(msg, cause); }
+        public SqlException(String message) { super(message); }
     }
 }

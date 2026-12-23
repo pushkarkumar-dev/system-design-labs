@@ -1,87 +1,68 @@
-// main.rs — mini-sql-db REPL
-//
-// Reads SQL from stdin line by line, executes against an in-memory Database,
-// and prints a formatted result table.  No network server — pure I/O loop.
-//
-// Example:
-//   cargo run --bin mini-sql-db
-//   > CREATE TABLE users (id INT, name TEXT);
-//   > INSERT INTO users (id, name) VALUES (1, 'Alice'), (2, 'Bob');
-//   > SELECT * FROM users WHERE id = 1;
+//! The database (v3) as a small HTTP server.
+//!
+//! Routes:
+//!   POST /query   body: SQL text  → {"columns":["id"],"rows":[[1]],"message":"1 rows","steps":[…],"read":1}
+//!   GET  /health                  → {"status":"ok","tables":1}
+//!
+//! A mistake in the SQL is answered with status 400 and the reason as text.
+//! Several statements in one request are separated by `;`. A transaction has to
+//! end in the request it began in: requests of others could get in between.
+//!
+//! Usage:
+//!   cargo run --release -- --port 7070
+//!   curl localhost:7070/query -d "SELECT * FROM products LIMIT 5"
+//!
+//! Nothing is saved: after a restart the database is empty. The server listens
+//! on this computer only: there is no login.
 
-use mini_sql_db::db::Database;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 
-fn main() {
-    let mut db = Database::new();
-    let stdin = std::io::stdin();
-    let mut input = String::new();
+use axum::{
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
+use serde::Serialize;
 
-    eprintln!("mini-sql-db v0.1 — type SQL and press Enter.  Ctrl-D to exit.");
-    eprint!("> ");
+use mini_sql_db::{v3::Database, Answer};
 
-    loop {
-        input.clear();
-        match stdin.read_line(&mut input) {
-            Ok(0) => break, // EOF
-            Ok(_) => {}
-            Err(e) => { eprintln!("read error: {}", e); break; }
-        }
+/// One request at a time.
+type Shared = Arc<Mutex<Database>>;
 
-        let sql = input.trim();
-        if sql.is_empty() {
-            eprint!("> ");
-            continue;
-        }
+#[derive(Serialize)]
+struct Health { status: &'static str, tables: usize }
 
-        match db.execute(sql) {
-            Ok(result) => {
-                if !result.columns.is_empty() {
-                    print_table(&result.columns, &result.rows);
-                } else {
-                    println!("-- {}", result.message);
-                }
-            }
-            Err(e) => eprintln!("ERROR: {}", e),
-        }
-
-        eprint!("> ");
-    }
-
-    eprintln!("Bye.");
+/// The value after `--name`, or the default.
+fn arg<T: FromStr>(name: &str, default: T) -> T {
+    std::env::args().skip_while(|a| a != name).nth(1).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-fn print_table(columns: &[String], rows: &[mini_sql_db::Row]) {
-    // Calculate column widths
-    let mut widths: Vec<usize> = columns.iter().map(|c| c.len()).collect();
-    for row in rows {
-        for (i, col) in columns.iter().enumerate() {
-            let val_len = row.get(col).map(|v| v.to_string().len()).unwrap_or(4);
-            widths[i] = widths[i].max(val_len);
-        }
-    }
+#[tokio::main]
+async fn main() {
+    let port: u16 = arg("--port", 7070);
+    let app = Router::new()
+        .route("/query", post(query))
+        .route("/health", get(health))
+        .with_state(Shared::default());
 
-    // Header
-    let header: Vec<String> = columns.iter().enumerate()
-        .map(|(i, col)| format!("{:<width$}", col, width = widths[i]))
-        .collect();
-    println!("| {} |", header.join(" | "));
-
-    // Separator
-    let sep: Vec<String> = widths.iter().map(|&w| "-".repeat(w)).collect();
-    println!("+-{}-+", sep.join("-+-"));
-
-    // Rows
-    for row in rows {
-        let cells: Vec<String> = columns.iter().enumerate()
-            .map(|(i, col)| {
-                let val = row.get(col).map(|v| v.to_string()).unwrap_or_else(|| "NULL".into());
-                format!("{:<width$}", val, width = widths[i])
-            })
-            .collect();
-        println!("| {} |", cells.join(" | "));
-    }
-
-    println!("({} row{})", rows.len(), if rows.len() == 1 { "" } else { "s" });
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("failed to listen");
+    println!("listening on http://127.0.0.1:{port}");
+    axum::serve(listener, app).await.unwrap();
 }
 
-use std::io::BufRead;
+async fn query(State(db): State<Shared>, sql: String) -> Result<Json<Answer>, (StatusCode, String)> {
+    let mut db = db.lock().unwrap();
+    let answer = db.execute(&sql).map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    if db.in_transaction() {
+        db.rollback();
+        let why = "the transaction was not committed, everything is taken back";
+        return Err((StatusCode::BAD_REQUEST, why.into()));
+    }
+    Ok(Json(answer))
+}
+
+async fn health(State(db): State<Shared>) -> Json<Health> {
+    Json(Health { status: "ok", tables: db.lock().unwrap().tables.len() })
+}

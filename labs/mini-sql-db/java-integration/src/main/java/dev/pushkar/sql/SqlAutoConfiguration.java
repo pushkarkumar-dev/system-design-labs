@@ -6,11 +6,11 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 
 /**
- * Auto-configuration for the mini-sql-db client.
+ * Gives an application a {@link SqlClient}, unless it has one of its own.
  *
- * <p>Registers a {@link SqlClient} bean using {@link SqlProperties}.
- * The {@code @ConditionalOnMissingBean} annotation allows applications
- * to override the client by defining their own {@code SqlClient} bean.
+ * <p>Spring Boot finds this class through the file
+ * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}.
+ * Without that file the application does not start.
  */
 @AutoConfiguration
 @EnableConfigurationProperties(SqlProperties.class)
@@ -19,6 +19,6 @@ public class SqlAutoConfiguration {
     @Bean
     @ConditionalOnMissingBean
     public SqlClient sqlClient(SqlProperties props) {
-        return new SqlClient(props.baseUrl());
+        return new SqlClient(props);
     }
 }

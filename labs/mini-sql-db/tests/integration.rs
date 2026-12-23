@@ -1,210 +1,213 @@
-// integration.rs — end-to-end SQL tests using the Database API
-//
-// Each test exercises a full SQL path: tokenize -> parse -> plan -> execute.
-// These tests are the acceptance criteria for each lab stage.
+//! SQL from the outside: text in, rows out.
 
-use mini_sql_db::db::Database;
-use mini_sql_db::Value;
+use mini_sql_db::v3::Database;
+use mini_sql_db::{Row, SqlError, Value};
 
-fn db() -> Database { Database::new() }
+fn db(setup: &str) -> Database {
+    let mut db = Database::default();
+    db.execute(setup).unwrap();
+    db
+}
 
-// ── v0 tests: CREATE / INSERT / SELECT ───────────────────────────────────────
+fn int(n: i64) -> Value {
+    Value::Int(n)
+}
+
+fn text(t: &str) -> Value {
+    Value::Text(t.into())
+}
+
+/// The first column of every row.
+fn first(rows: Vec<Row>) -> Vec<Value> {
+    rows.into_iter().map(|mut row| row.remove(0)).collect()
+}
+
+/// A table `t` with the numbers 1 to `n`.
+fn numbers(n: i64) -> Database {
+    let mut db = db("CREATE TABLE t (n INT)");
+    for i in 1..=n {
+        db.execute(&format!("INSERT INTO t VALUES ({i})")).unwrap();
+    }
+    db
+}
+
+// ── CREATE, INSERT, SELECT ──────────────────────────────────────────────────
 
 #[test]
-fn create_table_creates_schema() {
-    let mut db = db();
-    db.execute("CREATE TABLE products (id INT, name TEXT, price INT)").unwrap();
-    assert!(db.tables.contains_key("products"));
-    assert_eq!(db.tables["products"].schema.len(), 3);
+fn create_table_creates_columns() {
+    let db = db("CREATE TABLE products (id INT, name TEXT, price INT)");
+    assert_eq!(db.tables["products"].columns.len(), 3);
 }
 
 #[test]
 fn insert_and_select_star() {
-    let mut db = db();
-    db.execute("CREATE TABLE t (id INT, label TEXT)").unwrap();
-    db.execute("INSERT INTO t (id, label) VALUES (1, 'alpha'), (2, 'beta')").unwrap();
-    let r = db.execute("SELECT * FROM t").unwrap();
-    assert_eq!(r.rows.len(), 2);
+    let mut db = db("CREATE TABLE t (id INT, label TEXT); INSERT INTO t (id, label) VALUES (1, 'alpha'), (2, 'beta')");
+    let answer = db.execute("SELECT * FROM t").unwrap();
+    assert_eq!(answer.columns, ["id", "label"]);
+    assert_eq!(answer.rows, [[int(1), text("alpha")], [int(2), text("beta")]]);
 }
 
 #[test]
 fn select_with_eq_where() {
-    let mut db = db();
-    db.execute("CREATE TABLE employees (id INT, dept TEXT, salary INT)").unwrap();
-    db.execute("INSERT INTO employees (id, dept, salary) VALUES (1, 'eng', 120), (2, 'mkt', 90), (3, 'eng', 110)").unwrap();
-    let r = db.execute("SELECT id, salary FROM employees WHERE dept = 'eng'").unwrap();
-    assert_eq!(r.rows.len(), 2);
-    assert!(r.rows.iter().all(|row| row.get("dept").is_none())); // projection
+    let mut db = db("CREATE TABLE employees (id INT, dept TEXT, salary INT);
+        INSERT INTO employees (id, dept, salary) VALUES (1, 'eng', 120), (2, 'mkt', 90), (3, 'eng', 110)");
+    let answer = db.execute("SELECT id, salary FROM employees WHERE dept = 'eng'").unwrap();
+    assert_eq!(answer.columns, ["id", "salary"]);
+    assert_eq!(answer.rows, [[int(1), int(120)], [int(3), int(110)]]);
 }
 
 #[test]
 fn select_with_gt_where() {
-    let mut db = db();
-    db.execute("CREATE TABLE scores (player TEXT, score INT)").unwrap();
-    for (p, s) in [("a", 10), ("b", 50), ("c", 30), ("d", 70)] {
-        db.execute(&format!("INSERT INTO scores (player, score) VALUES ('{}', {})", p, s)).unwrap();
-    }
-    let r = db.execute("SELECT player FROM scores WHERE score > 40").unwrap();
-    assert_eq!(r.rows.len(), 2);
+    let mut db = db("CREATE TABLE scores (player TEXT, score INT);
+        INSERT INTO scores (player, score) VALUES ('a', 10), ('b', 50), ('c', 30), ('d', 70)");
+    let answer = db.execute("SELECT player FROM scores WHERE score > 40").unwrap();
+    assert_eq!(first(answer.rows), [text("b"), text("d")]);
 }
 
 #[test]
-fn type_coercion_text_to_int() {
-    let mut db = db();
-    db.execute("CREATE TABLE t (n INT)").unwrap();
-    db.execute("INSERT INTO t (n) VALUES ('100')").unwrap();
-    let r = db.execute("SELECT * FROM t").unwrap();
-    assert_eq!(r.rows[0]["n"], Value::Int(100));
+fn a_text_with_a_number_fits_into_a_column_of_numbers() {
+    let mut db = db("CREATE TABLE t (n INT); INSERT INTO t (n) VALUES ('100')");
+    assert_eq!(db.execute("SELECT * FROM t").unwrap().rows, [[int(100)]]);
 }
 
 #[test]
-fn unknown_column_error() {
-    let mut db = db();
-    db.execute("CREATE TABLE t (id INT)").unwrap();
-    let err = db.execute("SELECT ghost FROM t").unwrap_err();
-    assert!(matches!(err, mini_sql_db::SqlError::ColumnNotFound(_)));
-}
-
-#[test]
-fn missing_table_error() {
-    let mut db = db();
-    let err = db.execute("SELECT * FROM phantom").unwrap_err();
-    assert!(matches!(err, mini_sql_db::SqlError::TableNotFound(_)));
+fn unknown_names_are_errors() {
+    let mut db = db("CREATE TABLE t (id INT)");
+    assert_eq!(db.execute("SELECT ghost FROM t"), Err(SqlError::ColumnNotFound("ghost".into())));
+    assert_eq!(db.execute("SELECT * FROM phantom"), Err(SqlError::TableNotFound("phantom".into())));
 }
 
 #[test]
 fn multi_condition_where_and() {
-    let mut db = db();
-    db.execute("CREATE TABLE t (a INT, b INT)").unwrap();
-    db.execute("INSERT INTO t (a, b) VALUES (1, 10), (2, 20), (1, 30)").unwrap();
-    let r = db.execute("SELECT b FROM t WHERE a = 1 AND b > 15").unwrap();
-    assert_eq!(r.rows.len(), 1);
-    assert_eq!(r.rows[0]["b"], Value::Int(30));
+    let mut db = db("CREATE TABLE t (a INT, b INT); INSERT INTO t (a, b) VALUES (1, 10), (2, 20), (1, 30)");
+    let answer = db.execute("SELECT b FROM t WHERE a = 1 AND b > 15").unwrap();
+    assert_eq!(answer.rows, [[int(30)]]);
 }
 
-// ── v1 tests: JOIN / ORDER BY / LIMIT / OFFSET ───────────────────────────────
+#[test]
+fn rows_with_null_are_found_only_by_is_null() {
+    let mut db = db("CREATE TABLE t (id INT, score INT); INSERT INTO t VALUES (1, 5), (2, NULL), (3, 7)");
+    let mut ids = |sql: &str| first(db.execute(sql).unwrap().rows);
+    assert_eq!(ids("SELECT id FROM t WHERE score = 5"), [int(1)]);
+    assert_eq!(ids("SELECT id FROM t WHERE NOT score = 5"), [int(3)]);
+    assert_eq!(ids("SELECT id FROM t WHERE score = NULL"), []);
+    assert_eq!(ids("SELECT id FROM t WHERE score IS NULL"), [int(2)]);
+}
+
+#[test]
+fn an_insert_with_a_bad_row_adds_nothing() {
+    let mut db = db("CREATE TABLE t (n INT)");
+    assert!(db.execute("INSERT INTO t VALUES (1), ('two'), (3)").is_err());
+    assert!(db.execute("SELECT * FROM t").unwrap().rows.is_empty());
+}
+
+// ── JOIN, ORDER BY, LIMIT, OFFSET ───────────────────────────────────────────
+
+fn users_and_orders() -> Database {
+    db("CREATE TABLE users (id INT, name TEXT);
+        CREATE TABLE orders (id INT, uid INT, total INT);
+        INSERT INTO users VALUES (1, 'alice'), (2, 'bob'), (NULL, 'nobody');
+        INSERT INTO orders VALUES (100, 1, 50), (101, 2, 75), (102, 1, 25), (103, NULL, 9)")
+}
 
 #[test]
 fn join_two_tables() {
-    let mut db = db();
-    db.execute("CREATE TABLE users (uid INT, username TEXT)").unwrap();
-    db.execute("CREATE TABLE orders (oid INT, uid INT, total INT)").unwrap();
-    db.execute("INSERT INTO users (uid, username) VALUES (1, 'alice'), (2, 'bob')").unwrap();
-    db.execute("INSERT INTO orders (oid, uid, total) VALUES (100, 1, 50), (101, 2, 75), (102, 1, 25)").unwrap();
-    let r = db.execute("SELECT uid, total FROM users INNER JOIN orders ON users.uid = orders.uid").unwrap();
-    assert_eq!(r.rows.len(), 3); // alice has 2 orders, bob has 1
+    let mut db = users_and_orders();
+    for on in ["users.id = orders.uid", "orders.uid = users.id", "users.id = uid"] {
+        let answer = db.execute(&format!("SELECT name, total FROM users INNER JOIN orders ON {on}")).unwrap();
+        let expected = [[text("alice"), int(50)], [text("alice"), int(25)], [text("bob"), int(75)]];
+        assert_eq!(answer.rows, expected, "{on}");
+    }
+}
+
+#[test]
+fn a_join_keeps_columns_with_the_same_name_apart() {
+    let mut db = users_and_orders();
+    let answer = db.execute("SELECT * FROM users JOIN orders ON users.id = uid WHERE users.id = 2").unwrap();
+    assert_eq!(answer.columns, ["id", "name", "id", "uid", "total"]);
+    assert_eq!(answer.rows, [[int(2), text("bob"), int(101), int(2), int(75)]]);
+    assert!(db.execute("SELECT * FROM users JOIN orders ON users.id = uid WHERE id = 2").is_err());
 }
 
 #[test]
 fn order_by_descending() {
-    let mut db = db();
-    db.execute("CREATE TABLE t (v INT)").unwrap();
-    for v in [5, 2, 8, 1, 9, 3] {
-        db.execute(&format!("INSERT INTO t (v) VALUES ({})", v)).unwrap();
-    }
-    let r = db.execute("SELECT v FROM t ORDER BY v DESC").unwrap();
-    assert_eq!(r.rows[0]["v"], Value::Int(9));
-    assert_eq!(r.rows[1]["v"], Value::Int(8));
-    assert_eq!(r.rows[2]["v"], Value::Int(5));
+    let mut db = db("CREATE TABLE t (v INT); INSERT INTO t VALUES (5), (2), (NULL), (8), (1)");
+    let mut sorted = |order: &str| first(db.execute(&format!("SELECT v FROM t ORDER BY v {order}")).unwrap().rows);
+    assert_eq!(sorted("DESC"), [Value::Null, int(8), int(5), int(2), int(1)]);
+    assert_eq!(sorted("ASC"), [int(1), int(2), int(5), int(8), Value::Null]);
 }
 
 #[test]
-fn limit_returns_correct_count() {
-    let mut db = db();
-    db.execute("CREATE TABLE t (n INT)").unwrap();
-    for i in 1..=20 {
-        db.execute(&format!("INSERT INTO t (n) VALUES ({})", i)).unwrap();
-    }
-    let r = db.execute("SELECT n FROM t LIMIT 5").unwrap();
-    assert_eq!(r.rows.len(), 5);
+fn order_by_a_column_that_is_not_selected() {
+    let mut db = db("CREATE TABLE t (id INT, v INT); INSERT INTO t VALUES (1, 30), (2, 10), (3, 20)");
+    assert_eq!(first(db.execute("SELECT id FROM t ORDER BY v").unwrap().rows), [int(2), int(3), int(1)]);
 }
 
 #[test]
-fn offset_skips_rows() {
-    let mut db = db();
-    db.execute("CREATE TABLE t (n INT)").unwrap();
-    for i in 1..=10 {
-        db.execute(&format!("INSERT INTO t (n) VALUES ({})", i)).unwrap();
-    }
-    // ORDER BY n ASC OFFSET 3 LIMIT 2 -> rows 4 and 5
-    let r = db.execute("SELECT n FROM t ORDER BY n ASC LIMIT 2 OFFSET 3").unwrap();
-    assert_eq!(r.rows.len(), 2);
-    assert_eq!(r.rows[0]["n"], Value::Int(4));
-    assert_eq!(r.rows[1]["n"], Value::Int(5));
+fn limit_and_offset() {
+    let mut db = numbers(20);
+    assert_eq!(db.execute("SELECT n FROM t LIMIT 5").unwrap().rows.len(), 5);
+    assert_eq!(first(db.execute("SELECT n FROM t ORDER BY n LIMIT 2 OFFSET 3").unwrap().rows), [int(4), int(5)]);
+    assert!(db.execute("SELECT n FROM t LIMIT 5 OFFSET 30").unwrap().rows.is_empty());
+    assert!(db.execute("SELECT n FROM t LIMIT 0").unwrap().rows.is_empty());
+}
+
+// ── Indexes and transactions ────────────────────────────────────────────────
+
+#[test]
+fn an_index_finds_old_and_new_rows() {
+    let mut db = numbers(50);
+    db.execute("CREATE INDEX ON t (n)").unwrap();
+    db.execute("INSERT INTO t VALUES (51), (7)").unwrap();
+    assert_eq!(db.execute("SELECT n FROM t WHERE n = 51").unwrap().rows, [[int(51)]]);
+    assert_eq!(db.execute("SELECT n FROM t WHERE n = 7").unwrap().rows.len(), 2);
 }
 
 #[test]
-fn projection_narrows_columns() {
-    let mut db = db();
-    db.execute("CREATE TABLE wide (a INT, b TEXT, c INT, d TEXT)").unwrap();
-    db.execute("INSERT INTO wide (a, b, c, d) VALUES (1, 'x', 2, 'y')").unwrap();
-    let r = db.execute("SELECT a, c FROM wide").unwrap();
-    assert_eq!(r.rows.len(), 1);
-    assert!(r.rows[0].contains_key("a"));
-    assert!(r.rows[0].contains_key("c"));
-    assert!(!r.rows[0].contains_key("b"));
-    assert!(!r.rows[0].contains_key("d"));
-}
-
-// ── v2 tests: index / transactions ───────────────────────────────────────────
-
-#[test]
-fn create_index_and_lookup() {
-    let mut db = db();
-    db.execute("CREATE TABLE items (id INT, name TEXT)").unwrap();
-    for i in 1..=50i64 {
-        db.execute(&format!("INSERT INTO items (id, name) VALUES ({}, 'item{}')", i, i)).unwrap();
-    }
-    db.execute("CREATE INDEX idx ON items (id)").unwrap();
-    assert!(db.indexes.has_index("items", "id"));
+fn a_committed_transaction_stays() {
+    let mut db = db("CREATE TABLE accounts (id INT, balance INT)");
+    db.execute("BEGIN; INSERT INTO accounts VALUES (1, 1000)").unwrap();
+    db.execute("INSERT INTO accounts VALUES (2, 2000); COMMIT").unwrap();
+    assert_eq!(db.execute("SELECT * FROM accounts").unwrap().rows.len(), 2);
+    assert!(db.execute("ROLLBACK").is_err());
 }
 
 #[test]
-fn index_scan_returns_correct_row() {
-    let mut db = db();
-    db.execute("CREATE TABLE products (id INT, price INT)").unwrap();
-    for i in 1..=200i64 {
-        db.execute(&format!("INSERT INTO products (id, price) VALUES ({}, {})", i, i * 5)).unwrap();
-    }
-    db.execute("CREATE INDEX idx_pid ON products (id)").unwrap();
-    let r = db.execute("SELECT price FROM products WHERE id = 150").unwrap();
-    assert_eq!(r.rows.len(), 1);
-    assert_eq!(r.rows[0]["price"], Value::Int(750));
-}
-
-#[test]
-fn transaction_commit_persists() {
-    let mut db = db();
-    db.execute("CREATE TABLE accounts (id INT, balance INT)").unwrap();
-    db.execute("BEGIN").unwrap();
-    db.execute("INSERT INTO accounts (id, balance) VALUES (1, 1000)").unwrap();
-    db.execute("INSERT INTO accounts (id, balance) VALUES (2, 2000)").unwrap();
-    db.execute("COMMIT").unwrap();
-    let r = db.execute("SELECT * FROM accounts").unwrap();
-    assert_eq!(r.rows.len(), 2);
-}
-
-#[test]
-fn transaction_rollback_discards_rows() {
-    let mut db = db();
-    db.execute("CREATE TABLE log (event TEXT)").unwrap();
-    // Committed row
-    db.execute("INSERT INTO log (event) VALUES ('baseline')").unwrap();
-    // Start tx, insert, rollback
-    db.execute("BEGIN").unwrap();
-    db.execute("INSERT INTO log (event) VALUES ('uncommitted-a')").unwrap();
-    db.execute("INSERT INTO log (event) VALUES ('uncommitted-b')").unwrap();
+fn a_rollback_takes_back_the_new_rows_only() {
+    let mut db = db("CREATE TABLE log (event TEXT); INSERT INTO log VALUES ('baseline')");
+    db.execute("BEGIN; INSERT INTO log VALUES ('a'); INSERT INTO log VALUES ('b')").unwrap();
+    assert_eq!(db.execute("SELECT * FROM log").unwrap().rows.len(), 3);
     db.execute("ROLLBACK").unwrap();
-    let r = db.execute("SELECT * FROM log").unwrap();
-    assert_eq!(r.rows.len(), 1, "only the committed baseline row should remain");
-    assert_eq!(r.rows[0]["event"], Value::Text("baseline".into()));
+    assert_eq!(db.execute("SELECT * FROM log").unwrap().rows, [[text("baseline")]]);
+}
+
+/// The old version forgot the index here and turned NULL into the text 'NULL'.
+#[test]
+fn after_a_rollback_the_index_and_null_are_as_before() {
+    let mut db = db("CREATE TABLE t (id INT, name TEXT); INSERT INTO t VALUES (1, NULL); CREATE INDEX ON t (id)");
+    db.execute("BEGIN; INSERT INTO t VALUES (7, 'ann'); ROLLBACK").unwrap();
+    db.execute("INSERT INTO t VALUES (7, 'ben')").unwrap();
+    let answer = db.execute("SELECT name FROM t WHERE id = 7").unwrap();
+    assert_eq!((answer.rows, answer.read), (vec![vec![text("ben")]], 1));
+    assert_eq!(db.execute("SELECT id FROM t WHERE name IS NULL").unwrap().rows, [[int(1)]]);
 }
 
 #[test]
-fn wal_entry_count_reflects_operations() {
-    let mut db = db();
-    db.execute("CREATE TABLE t (x INT)").unwrap(); // begin + create + commit = 3
-    db.execute("INSERT INTO t (x) VALUES (1)").unwrap(); // begin + insert + commit = 3
-    // Total: 6 entries minimum
-    assert!(db.wal.len() >= 6);
+fn an_error_in_a_transaction_takes_everything_back() {
+    let mut db = db("CREATE TABLE t (n INT)");
+    let error = db.execute(
+        "BEGIN; INSERT INTO t VALUES (1); CREATE TABLE extra (n INT); CREATE INDEX ON t (n);
+         INSERT INTO t VALUES ('two'); COMMIT",
+    );
+    assert_eq!(error, Err(SqlError::Refused("'two' is not a number".into())));
+    assert!(!db.in_transaction());
+    assert_eq!(db.tables.len(), 1);
+    assert!(db.tables["t"].rows.is_empty() && db.tables["t"].indexes.is_empty());
+}
+
+#[test]
+fn without_begin_the_first_change_stays() {
+    let mut db = db("CREATE TABLE t (n INT)");
+    assert!(db.execute("INSERT INTO t VALUES (1); INSERT INTO t VALUES ('two')").is_err());
+    assert_eq!(db.execute("SELECT * FROM t").unwrap().rows.len(), 1);
 }
