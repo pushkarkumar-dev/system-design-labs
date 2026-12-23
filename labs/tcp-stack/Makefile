@@ -1,43 +1,47 @@
-# Makefile for labs/tcp-stack
-#
-# Requires: Linux (TUN/TAP is Linux-only), gcc, root privileges at runtime
-#
-# Usage:
-#   make all   — build all four stages
-#   make v0    — TUN device + packet parsing
-#   make v1    — 3-way handshake
-#   make v2    — reliable delivery + retransmission
-#   make v3    — congestion control (slow start + CA + fast retransmit)
-#   make clean — remove binaries
+# make test       the tests, on every computer
+# make demo       Ana sends Ben eight words, and the third one gets lost
+# make tun        the part for a real network. Linux only, and it needs root to run
+CC      ?= cc
+CFLAGS  = -std=c11 -Wall -Wextra -Werror -pedantic -O1 -g
+LIB     = src/tcp.c src/v0.c src/v1.c src/v2.c src/v3.c
+DEPS    = $(LIB) src/wire.c src/tcp.h src/wire.h
+SAN     = -fsanitize=address,undefined -fno-sanitize-recover=all
+SYSTEM  := $(shell uname -s)
 
-CC      = gcc
-CFLAGS  = -O2 -Wall -Wextra -std=c11 -I./src
-LDFLAGS =
+.PHONY: test demo tun clean
 
-SRCS_V0 = src/v0_ip.c
-SRCS_V1 = src/v1_handshake.c
-SRCS_V2 = src/v2_reliable.c
-SRCS_V3 = src/v3_congestion.c
+test: build/test build/page_test
+	@./build/test
+	@if [ -f tests/page_cases.txt ]; then ./build/page_test tests/page_cases.txt; else echo "skip the page: tests/page_cases.txt is missing"; fi
+ifeq ($(SYSTEM),Linux)
+	@$(MAKE) --no-print-directory tun
+	@echo "skip tun_linux.c: built, not run (it needs root and a TUN device)"
+else
+	@echo "skip tun_linux.c: it needs Linux"
+endif
 
-.PHONY: all v0 v1 v2 v3 clean
+build/test: tests/test.c $(DEPS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(SAN) -o $@ tests/test.c src/wire.c $(LIB)
 
-all: v0 v1 v2 v3
+build/page_test: tests/page_test.c $(DEPS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(SAN) -o $@ tests/page_test.c src/wire.c $(LIB)
 
-v0: $(SRCS_V0) src/tcp.h
-	$(CC) $(CFLAGS) -o v0_ip $(SRCS_V0) $(LDFLAGS)
-	@echo "Built v0_ip — run with: sudo ./v0_ip"
+build/demo: src/demo.c $(DEPS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ src/demo.c src/wire.c $(LIB)
 
-v1: $(SRCS_V1) src/tcp.h
-	$(CC) $(CFLAGS) -o v1_handshake $(SRCS_V1) $(LDFLAGS)
-	@echo "Built v1_handshake — run with: sudo ./v1_handshake"
+VERSION ?= 2
+LOSE    ?= 3
+demo: build/demo
+	@./build/demo $(VERSION) $(LOSE)
 
-v2: $(SRCS_V2) src/tcp.h
-	$(CC) $(CFLAGS) -o v2_reliable $(SRCS_V2) $(LDFLAGS)
-	@echo "Built v2_reliable — run with: sudo ./v2_reliable"
+tun: build/tcp_tun
 
-v3: $(SRCS_V3) src/tcp.h
-	$(CC) $(CFLAGS) -o v3_congestion $(SRCS_V3) $(LDFLAGS)
-	@echo "Built v3_congestion — run with: sudo ./v3_congestion"
+build/tcp_tun: tun_linux.c $(LIB) src/tcp.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) -o $@ tun_linux.c $(LIB)
 
 clean:
-	rm -f v0_ip v1_handshake v2_reliable v3_congestion
+	rm -rf build

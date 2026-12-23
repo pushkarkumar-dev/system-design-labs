@@ -1,139 +1,89 @@
-/*
- * tcp.h — shared structs and constants for the userspace TCP stack
- *
- * All wire-format fields are in network byte order (big-endian).
- * Use htonl/htons/ntohl/ntohs before writing to / after reading from headers.
- */
-
-#ifndef TCP_H
-#define TCP_H
+/* A small TCP: one end of one connection. It makes no system call. A segment goes in, segments come out,
+   and the clock is passed in (milliseconds). So it runs on every computer, and a test can lose, double and
+   mix up whatever it likes.
+   version 0: only packets   1: hello and numbers   2: what is not confirmed comes again
+   3: three equal answers, and a window that grows and shrinks */
+#ifndef TCPL_H
+#define TCPL_H
 
 #include <stdint.h>
-#include <arpa/inet.h>  /* htonl, htons, ntohl, ntohs */
-#include <time.h>
 
-/* ── Configuration ─────────────────────────────────────────────────────────── */
-#define MAX_CONNS       64
-#define MSS             1460
-#define RETRANSMIT_MS   200
-#define TIME_WAIT_MS    2000
-#define RECV_WINDOW     4096
-#define SEND_BUF_SIZE   4096
-#define RECV_BUF_SIZE   4096
+#define TCPL_MSS 100    /* bytes in one segment: small, so that one can follow them */
+#define TCPL_BUF 4096   /* both buffers. A power of two, so that the numbers may wrap */
+#define TCPL_RTO 500    /* ms until the oldest unconfirmed segment leaves again */
+#define TCPL_WAIT 600   /* ms that the side which closed first keeps the connection */
 
-/* ── IPv4 header (20 bytes, no options) ────────────────────────────────────── */
-struct ip_hdr {
-    uint8_t  version_ihl;   /* version (4 bits) | IHL in 32-bit words (4 bits) */
-    uint8_t  tos;           /* type of service / DSCP */
-    uint16_t tot_len;       /* total length including header (network byte order) */
-    uint16_t id;            /* identification */
-    uint16_t frag_off;      /* flags (3 bits) | fragment offset (13 bits) */
-    uint8_t  ttl;           /* time to live */
-    uint8_t  protocol;      /* IPPROTO_TCP = 6 */
-    uint16_t check;         /* header checksum */
-    uint32_t saddr;         /* source IP (network byte order) */
-    uint32_t daddr;         /* destination IP (network byte order) */
-} __attribute__((packed));
+enum { TCPL_SYN = 1, TCPL_ACK = 2, TCPL_FIN = 4 };
 
-#define IPPROTO_TCP  6
-#define IP_HDR_LEN   20
-
-/* ── TCP header (20 bytes, no options) ─────────────────────────────────────── */
-struct tcp_hdr {
-    uint16_t source;    /* source port (network byte order) */
-    uint16_t dest;      /* destination port (network byte order) */
-    uint32_t seq;       /* sequence number (network byte order) */
-    uint32_t ack_seq;   /* acknowledgement number (network byte order) */
-    uint8_t  doff_res;  /* data offset (4 bits) | reserved (4 bits) */
-    uint8_t  flags;     /* control flags (see TCP_FLAG_* below) */
-    uint16_t window;    /* receive window (network byte order) */
-    uint16_t check;     /* checksum */
-    uint16_t urg_ptr;   /* urgent pointer */
-} __attribute__((packed));
-
-#define TCP_HDR_LEN  20
-
-/* TCP flag bits in tcp_hdr.flags */
-#define TCP_FLAG_FIN  0x01
-#define TCP_FLAG_SYN  0x02
-#define TCP_FLAG_RST  0x04
-#define TCP_FLAG_PSH  0x08
-#define TCP_FLAG_ACK  0x10
-#define TCP_FLAG_URG  0x20
-
-/* ── TCP state machine ──────────────────────────────────────────────────────── */
-enum tcp_state {
-    TCP_CLOSED      = 0,
-    TCP_LISTEN      = 1,
-    TCP_SYN_RCVD    = 2,
-    TCP_ESTABLISHED = 3,
-    TCP_FIN_WAIT_1  = 4,
-    TCP_FIN_WAIT_2  = 5,
-    TCP_TIME_WAIT   = 6,
-    TCP_CLOSE_WAIT  = 7,
-    TCP_LAST_ACK    = 8,
+enum tcpl_state {
+    TCPL_CLOSED, TCPL_LISTEN, TCPL_SYN_SENT, TCPL_SYN_RCVD, TCPL_OPEN,
+    TCPL_FIN_WAIT_1, TCPL_FIN_WAIT_2, TCPL_CLOSING, TCPL_TIME_WAIT, TCPL_CLOSE_WAIT, TCPL_LAST_ACK
 };
 
-/* ── Per-connection state ───────────────────────────────────────────────────── */
-struct tcp_conn {
-    enum tcp_state state;
-
-    /* 4-tuple */
-    uint32_t src_ip;    /* local IP (host byte order) */
-    uint32_t dst_ip;    /* remote IP (host byte order) */
-    uint16_t src_port;  /* local port (host byte order) */
-    uint16_t dst_port;  /* remote port (host byte order) */
-
-    /* Send-side sequence tracking */
-    uint32_t snd_nxt;   /* next sequence number to send */
-    uint32_t snd_una;   /* oldest unacknowledged sequence number */
-    uint16_t snd_wnd;   /* remote receive window (host byte order) */
-
-    /* Receive-side sequence tracking */
-    uint32_t rcv_nxt;   /* next expected sequence number from remote */
-    uint16_t rcv_wnd;   /* our receive window advertised to remote */
-
-    /* Congestion control (v3) */
-    uint32_t cwnd;          /* congestion window in bytes */
-    uint32_t ssthresh;      /* slow-start threshold */
-    int      dup_ack_count; /* consecutive duplicate ACK counter */
-
-    /* Retransmit timer */
-    struct timespec last_send;  /* time of last send (for RTO) */
-    int             retransmitting;
-
-    /* TIME_WAIT expiry */
-    struct timespec time_wait_start;
-
-    /* Send / receive buffers */
-    uint8_t  send_buf[SEND_BUF_SIZE];
-    int      send_len;
-    uint8_t  recv_buf[RECV_BUF_SIZE];
-    int      recv_len;
-
-    int used; /* 1 if this slot is occupied */
+struct tcpl_seg {
+    uint32_t seq;               /* the number of the first byte in it */
+    uint32_t ack;               /* "next I need this one" */
+    uint16_t window;            /* how many bytes I can still take */
+    uint16_t len;
+    uint8_t flags;
+    uint8_t data[TCPL_MSS];
 };
 
-/* Global connection table */
-extern struct tcp_conn conn_table[MAX_CONNS];
+/* what has to leave. The library never sends anything itself, it fills this */
+struct tcpl_out {
+    struct tcpl_seg seg[TCPL_BUF / TCPL_MSS + 4];
+    int n;
+};
 
-/* ── Checksum ───────────────────────────────────────────────────────────────── */
-uint16_t checksum(const void *data, int len);
-uint16_t tcp_checksum(const struct ip_hdr *ip, const struct tcp_hdr *tcp,
-                      const uint8_t *payload, int payload_len);
+struct tcpl {
+    int version;
+    enum tcpl_state state;
+    uint32_t iss;               /* my first number */
+    uint32_t una;               /* the oldest number that is not confirmed */
+    uint32_t nxt;               /* the next number that has never been sent */
+    uint32_t end;               /* one past the last byte that the program wrote */
+    uint32_t rcv;               /* the next number that I need */
+    uint32_t read;              /* the next byte that the program will read */
+    uint32_t window;            /* the most that I offer at once: a setting */
+    uint32_t peer_window;       /* what the other side said last */
+    int closing;                /* my program has no more to say */
+    int fin_in;                 /* the other side has no more to say */
+    uint64_t timer;             /* when to act if no answer comes. 0: no timer */
+    uint32_t cwnd, ssthresh;    /* v3: how much may be on the way */
+    int same;                   /* v3: equal answers in a row */
+    int tries;                  /* goodbyes without an answer */
+    uint8_t sbuf[TCPL_BUF], rbuf[TCPL_BUF], have[TCPL_BUF];
+};
 
-/* ── Packet I/O ─────────────────────────────────────────────────────────────── */
-int  open_tun(const char *ifname);
-void send_packet(int tun_fd, struct tcp_conn *conn, uint8_t flags,
-                 const uint8_t *payload, int payload_len);
+/* what a program uses */
+void tcpl_init(struct tcpl *c, int version, uint32_t iss, uint32_t window);
+void tcpl_listen(struct tcpl *c);
+int  tcpl_connect(struct tcpl *c, uint64_t now, struct tcpl_out *out);   /* -1: not yet */
+int  tcpl_write(struct tcpl *c, const void *bytes, int len, uint64_t now, struct tcpl_out *out);
+int  tcpl_read(struct tcpl *c, void *bytes, int max);
+void tcpl_close(struct tcpl *c, uint64_t now, struct tcpl_out *out);
+void tcpl_input(struct tcpl *c, const struct tcpl_seg *s, uint64_t now, struct tcpl_out *out);
+void tcpl_tick(struct tcpl *c, uint64_t now, struct tcpl_out *out);
 
-/* ── Connection management ─────────────────────────────────────────────────── */
-struct tcp_conn *find_conn(uint32_t src_ip, uint32_t dst_ip,
-                           uint16_t src_port, uint16_t dst_port);
-struct tcp_conn *new_conn(void);
-void             free_conn(struct tcp_conn *conn);
+/* what the four versions share */
+static inline int before(uint32_t a, uint32_t b) { return (int32_t)(a - b) < 0; }
+struct tcpl_seg *tcpl_add(const struct tcpl *c, struct tcpl_out *out, uint8_t flags);
+void tcpl_fill(const struct tcpl *c, uint32_t seq, struct tcpl_seg *s);
+void tcpl_ack(const struct tcpl *c, struct tcpl_out *out);
+uint32_t tcpl_room(const struct tcpl *c);
+int  tcpl_confirm(struct tcpl *c, uint32_t ack);
 
-/* ── Millisecond helpers ────────────────────────────────────────────────────── */
-long ms_elapsed(const struct timespec *since);
+void v0_send(struct tcpl *c, struct tcpl_out *out);
+void v0_input(struct tcpl *c, const struct tcpl_seg *s);
+int  v1_hello(struct tcpl *c, const struct tcpl_seg *s, struct tcpl_out *out);
+void v1_data(struct tcpl *c, const struct tcpl_seg *s, struct tcpl_out *out);
+void v1_send(struct tcpl *c, uint32_t limit, struct tcpl_out *out);
+void v2_data(struct tcpl *c, const struct tcpl_seg *s, struct tcpl_out *out);
+void v2_resend(struct tcpl *c, struct tcpl_out *out);
+void v2_tick(struct tcpl *c, uint64_t now, struct tcpl_out *out);
+void v2_wait(struct tcpl *c, uint64_t now);
+void v3_answer(struct tcpl *c, const struct tcpl_seg *s, struct tcpl_out *out);
+void v3_timeout(struct tcpl *c);
+uint32_t v3_limit(const struct tcpl *c);
 
-#endif /* TCP_H */
+#endif
