@@ -19,7 +19,7 @@ export function bare(text, kind) {
     const c = text[i];
     if (q) { if (c === '\\' && q !== '`') i++; else if (c === q) q = ''; continue; }
     if (c === '"' || (c === '`' && kind === 'go') || (c === "'" && (py || /^'(\\.|[^'\\])'/.test(text.slice(i))))) { q = c; continue; }
-    if (py ? c === '#' : c === '/' && text[i + 1] === '/') return text.slice(0, i).trimEnd();
+    if (py ? c === '#' : c === '/' && (text[i + 1] === '/' || /^\/\*((?!\*\/).)*\*\/\s*$/.test(text.slice(i)))) return text.slice(0, i).trimEnd();
   }
   return text.trimEnd();
 }

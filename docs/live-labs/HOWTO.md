@@ -67,11 +67,13 @@ export const lab = {
 };
 ```
 
+A mission can move a control: write the control's `id` as a field of the mission (`rate: 400`). So no control may be called like a field that every mission has (`name`, `version`, `hint` …), otherwise the title of the mission becomes its value. The checker refuses it.
+
 A mission is a mistake that a good engineer could make. The line is really in the lab's code, the lab's tests stay green without it (or say honestly which one fails), and the damage is real: try it on a copy of the lab first. A button that breaks the version without the change too does not belong in the mission, because then somebody hears "You found it" who has not seen the mistake.
 
 ## code.js
 
-`CODE = { 'v1-append': { file: 'src/v1.rs', after: 'impl Wal {', lines: ['pub fn append(', …] } }`: `after` says where to start, each entry of `lines` is a part of exactly one line, in order. `PIECES[version] = [['v1-append', 'Write a record'], …]`: 1 to 5 pieces for each version, 3 to 12 lines each. The site build reads the lines from the source and stops when one is missing. Lines over 60 letters look bad in the panel.
+`CODE = { 'v1-append': { file: 'src/v1.rs', after: 'impl Wal {', lines: ['pub fn append(', …] } }`: `after` says where to start, each entry of `lines` is a part of exactly one line, in order. A comment at the end of a line is not shown. `PIECES[version] = [['v1-append', 'Write a record'], …]`: 1 to 5 pieces for each version, 3 to 12 lines each. The site build reads the lines from the source and stops when one is missing. Lines over 60 letters look bad in the panel.
 
 ## story.js
 

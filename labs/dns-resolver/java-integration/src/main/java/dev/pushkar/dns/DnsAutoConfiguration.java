@@ -1,29 +1,26 @@
 package dev.pushkar.dns;
 
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
 
-/**
- * Spring auto-configuration for the DNS lab beans.
- *
- * <p>Wires up:
- * <ul>
- *   <li>{@link DnsAdminClient} — HTTP client for the Go resolver's admin API
- *   <li>{@link DnsJavaComparison} — side-by-side dnsjava vs our resolver
- * </ul>
- */
-@Configuration
+import java.io.IOException;
+
+/** An application with this library on its classpath can use both clients. */
+@AutoConfiguration
 @EnableConfigurationProperties(DnsProperties.class)
 public class DnsAutoConfiguration {
 
     @Bean
-    public DnsAdminClient dnsAdminClient(DnsProperties props) {
-        return new DnsAdminClient(props.adminUrl());
+    @ConditionalOnMissingBean
+    DnsClient dnsClient(DnsProperties properties) throws IOException {
+        return new DnsClient(properties.host(), properties.port(), properties.timeout());
     }
 
     @Bean
-    public DnsJavaComparison dnsJavaComparison(DnsProperties props) {
-        return new DnsJavaComparison(props.resolverHost(), props.resolverPort());
+    @ConditionalOnMissingBean
+    DnsAdminClient dnsAdminClient(DnsProperties properties) {
+        return new DnsAdminClient(properties.adminUrl(), properties.timeout());
     }
 }

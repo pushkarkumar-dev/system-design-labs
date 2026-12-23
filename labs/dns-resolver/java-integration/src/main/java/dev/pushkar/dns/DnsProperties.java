@@ -1,29 +1,17 @@
 package dev.pushkar.dns;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 
 import java.time.Duration;
 
-/**
- * Configuration properties for the DNS lab integration.
- *
- * <p>Bound from {@code dns-lab.*} in application.yml.
- * Example:
- * <pre>
- * dns-lab:
- *   resolver-host: 127.0.0.1
- *   resolver-port: 5300
- *   admin-url: http://localhost:5380
- * </pre>
- */
+/** Where our resolver is: {@code dns-lab.*} in application.yml. */
 @ConfigurationProperties(prefix = "dns-lab")
 public record DnsProperties(
-        String resolverHost,
-        int resolverPort,
-        String adminUrl
+        @DefaultValue("127.0.0.1") String host,
+        @DefaultValue("5300") int port,
+        @DefaultValue("http://127.0.0.1:5380") String adminUrl,
+        // The resolver itself gives up after 8 seconds and says so.
+        @DefaultValue("10s") Duration timeout
 ) {
-    /** Defaults match the Go server's default flags. */
-    public DnsProperties() {
-        this("127.0.0.1", 5300, "http://localhost:5380");
-    }
 }

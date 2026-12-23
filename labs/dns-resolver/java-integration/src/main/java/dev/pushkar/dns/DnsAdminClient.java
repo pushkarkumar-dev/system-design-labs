@@ -1,79 +1,40 @@
 package dev.pushkar.dns;
 
 import org.springframework.core.ParameterizedTypeReference;
-import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 
-import java.time.Instant;
+import java.time.Duration;
 import java.util.List;
 
-/**
- * HTTP client for the Go DNS resolver's admin API.
- *
- * <p>Endpoints:
- * <ul>
- *   <li>GET  /cache   — list all live cache entries
- *   <li>DELETE /cache — flush the entire cache
- *   <li>GET  /stats   — query/cache-hit/miss counters
- *   <li>GET  /health  — liveness check
- * </ul>
- *
- * <p>Uses Spring Framework 6.1's {@link RestClient} — the modern,
- * fluent replacement for the deprecated {@code RestTemplate}.
- * Hard cap: this class is kept under 60 lines by design.
- */
+/** Looks into the notebook of our resolver. */
 public class DnsAdminClient {
+
+    /** The questions of the clients, and how many questions to name servers they have cost. */
+    public record Stats(long questions, long sent) { }
+
+    /** One line of the notebook. The type is 0 when the name does not exist. */
+    public record Note(String name, int type, String says, long seconds) { }
 
     private final RestClient http;
 
-    public DnsAdminClient(String adminUrl) {
-        this.http = RestClient.builder()
-                .baseUrl(adminUrl)
-                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
-                .build();
+    public DnsAdminClient(String url, Duration timeout) {
+        var requests = new SimpleClientHttpRequestFactory();
+        requests.setConnectTimeout(timeout);
+        requests.setReadTimeout(timeout);
+        http = RestClient.builder().baseUrl(url).requestFactory(requests).build();
     }
 
-    /** Returns all live (non-expired) cache entries from the resolver. */
-    public List<CacheEntry> getCache() {
-        var result = http.get()
-                .uri("/cache")
-                .retrieve()
-                .body(new ParameterizedTypeReference<List<CacheEntry>>() {});
-        return result != null ? result : List.of();
+    public Stats stats() {
+        return http.get().uri("/stats").retrieve().body(Stats.class);
     }
 
-    /** Flushes all cached entries — forces the next query to recurse from root. */
-    public void clearCache() {
-        http.delete().uri("/cache").retrieve().toBodilessEntity();
+    public List<Note> notes() {
+        return http.get().uri("/notes").retrieve().body(new ParameterizedTypeReference<>() { });
     }
 
-    /** Returns query counters: total queries, cache hits, misses, NXDOMAINs. */
-    public DnsStats getStats() {
-        return http.get().uri("/stats").retrieve().body(DnsStats.class);
-    }
-
-    /** Returns {"status":"ok"} when the resolver is alive. */
-    public HealthResponse health() {
-        return http.get().uri("/health").retrieve().body(HealthResponse.class);
-    }
-
-    // ── Response types ────────────────────────────────────────────────────────
-
-    public record CacheEntry(
-            String key,
-            boolean negative,
-            Instant expiresAt,
-            int recordCount
-    ) {}
-
-    public record DnsStats(
-            long queries,
-            long cacheHits,
-            long cacheMisses,
-            long nxdomains
-    ) {}
-
-    public record HealthResponse(String status) {
-        public boolean isUp() { return "ok".equals(status); }
+    /** After this, the next question goes the whole way from the root again. */
+    public void forget() {
+        http.delete().uri("/notes").retrieve().toBodilessEntity();
     }
 }

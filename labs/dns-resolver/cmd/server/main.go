@@ -1,11 +1,10 @@
-// DNS resolver server — UDP port 5300 + HTTP admin API.
+// The resolver as a server. Try it with
 //
-// UDP server:  DNS queries on port 5300 (use dig @127.0.0.1 -p 5300 example.com)
-// HTTP admin:
-//   GET    /health         → {"status":"ok"}
-//   GET    /stats          → query counters
-//   GET    /cache          → all live cache entries
-//   DELETE /cache          → flush cache
+//	go run ./cmd/server -world small
+//	dig @127.0.0.1 -p 5300 www.example.com
+//
+// and look at what it prints. Without "-world small" it asks the real name
+// servers of the Internet, starting at the root.
 package main
 
 import (
@@ -18,128 +17,97 @@ import (
 	"time"
 
 	"github.com/pushkar1005/system-design-labs/labs/dns-resolver/pkg/dns"
-)
-
-var (
-	udpAddr   = flag.String("udp", "0.0.0.0:5300", "UDP DNS listen address")
-	adminAddr = flag.String("admin", "0.0.0.0:5380", "HTTP admin listen address")
+	"github.com/pushkar1005/system-design-labs/labs/dns-resolver/pkg/world"
 )
 
 func main() {
+	version := flag.Int("version", 2, "0, 1 or 2")
+	which := flag.String("world", "real", "real: the Internet. small: a few names inside this program")
+	port := flag.Int("port", 5300, "for questions, UDP and TCP")
+	admin := flag.Int("admin", 5380, "for a look into the notebook, HTTP")
 	flag.Parse()
+	if *version < 0 || *version > 2 {
+		log.Fatal("there are the versions 0, 1 and 2")
+	}
 
-	resolver := dns.NewResolver()
+	r := dns.New(*version, dns.Internet, dns.RootServers)
+	if *which == "small" {
+		r = dns.New(*version, world.New().Network, world.Root)
+	}
 
-	// Start UDP DNS server
-	go func() {
-		if err := runUDPServer(*udpAddr, resolver); err != nil {
-			log.Fatalf("UDP server: %v", err)
-		}
-	}()
+	// Only this computer may ask. A resolver that answers the whole world is used
+	// to flood others: the question is small, the reply is large, and the address
+	// of the sender is easy to forge.
+	udp, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", *port))
+	if err != nil {
+		log.Fatal(err)
+	}
+	tcp, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *port))
+	if err != nil {
+		log.Fatal(err)
+	}
+	go answerUDP(udp, r)
+	go answerTCP(tcp, r)
+	log.Printf("version %d, world: %s. Try: dig @127.0.0.1 -p %d www.example.com", *version, *which, *port)
+	log.Fatal(http.ListenAndServe(fmt.Sprintf("127.0.0.1:%d", *admin), adminPages(r)))
+}
 
-	// Start HTTP admin server
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
-	})
-	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		stats := resolver.GetStats()
-		json.NewEncoder(w).Encode(stats)
-	})
-	mux.HandleFunc("GET /cache", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		entries := resolver.GetCacheEntries()
-		type entry struct {
-			Key      string    `json:"key"`
-			Negative bool      `json:"negative"`
-			Expires  time.Time `json:"expires_at"`
-			Records  int       `json:"record_count"`
+func answerUDP(conn net.PacketConn, r *dns.Resolver) {
+	atOnce := make(chan struct{}, 1000)
+	buffer := make([]byte, 65535)
+	for {
+		n, client, err := conn.ReadFrom(buffer)
+		if err != nil {
+			return
 		}
-		out := make([]entry, 0, len(entries))
-		for k, v := range entries {
-			out = append(out, entry{
-				Key:      k,
-				Negative: v.GetNegative(),
-				Expires:  v.GetExpiresAt(),
-				Records:  v.RecordCount(),
-			})
+		question := append([]byte{}, buffer[:n]...)
+		atOnce <- struct{}{}
+		go func() {
+			defer func() { <-atOnce }()
+			if reply := r.Serve(question, false); reply != nil {
+				conn.WriteTo(reply, client)
+			}
+		}()
+	}
+}
+
+func answerTCP(listener net.Listener, r *dns.Resolver) {
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
 		}
-		json.NewEncoder(w).Encode(out)
-	})
-	mux.HandleFunc("DELETE /cache", func(w http.ResponseWriter, r *http.Request) {
-		resolver.FlushCache()
+		go func() {
+			defer conn.Close()
+			for {
+				conn.SetDeadline(time.Now().Add(20 * time.Second))
+				question, err := dns.Read(conn, true)
+				if err != nil {
+					return
+				}
+				reply := r.Serve(question, true)
+				if reply == nil || dns.Write(conn, reply, true) != nil {
+					return
+				}
+			}
+		}()
+	}
+}
+
+func adminPages(r *dns.Resolver) http.Handler {
+	pages := http.NewServeMux()
+	show := func(path string, value func() any) {
+		pages.HandleFunc("GET "+path, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(value())
+		})
+	}
+	show("/health", func() any { return map[string]string{"status": "ok"} })
+	show("/stats", func() any { return r.Stats() })
+	show("/notes", func() any { return r.Notes() })
+	pages.HandleFunc("DELETE /notes", func(w http.ResponseWriter, _ *http.Request) {
+		r.Forget()
 		w.WriteHeader(http.StatusNoContent)
 	})
-
-	log.Printf("DNS resolver listening on UDP %s", *udpAddr)
-	log.Printf("HTTP admin API on %s", *adminAddr)
-	log.Printf("Try: dig @127.0.0.1 -p 5300 example.com")
-
-	if err := http.ListenAndServe(*adminAddr, mux); err != nil {
-		log.Fatalf("admin HTTP: %v", err)
-	}
-}
-
-// runUDPServer listens for DNS queries on UDP and responds using the resolver.
-func runUDPServer(addr string, resolver *dns.Resolver) error {
-	pc, err := net.ListenPacket("udp", addr)
-	if err != nil {
-		return fmt.Errorf("ListenPacket %s: %w", addr, err)
-	}
-	defer pc.Close()
-
-	buf := make([]byte, 512)
-	for {
-		n, raddr, err := pc.ReadFrom(buf)
-		if err != nil {
-			log.Printf("UDP read error: %v", err)
-			continue
-		}
-		// Handle each query in a goroutine so slow upstream resolutions don't block others
-		packet := make([]byte, n)
-		copy(packet, buf[:n])
-		go handleQuery(pc, raddr, packet, resolver)
-	}
-}
-
-func handleQuery(pc net.PacketConn, raddr net.Addr, packet []byte, resolver *dns.Resolver) {
-	q, err := dns.ParseQuery(packet)
-	if err != nil {
-		log.Printf("parse error from %s: %v", raddr, err)
-		return
-	}
-	if len(q.Questions) == 0 {
-		return
-	}
-
-	question := q.Questions[0]
-	log.Printf("query from %s: %s type %d", raddr, question.Name, question.QType)
-
-	records, err := resolver.Resolve(question.Name, question.QType)
-
-	var resp []byte
-	if err != nil {
-		// NXDOMAIN or other error
-		resp = dns.BuildNXDOMAIN(q.Header.ID, question.Name)
-	} else if len(records) == 0 {
-		resp = dns.BuildNXDOMAIN(q.Header.ID, question.Name)
-	} else {
-		// Find the first A record in the answer set
-		for _, rec := range records {
-			if ip, ok := dns.ExtractARecord(rec); ok {
-				resp = dns.BuildResponse(q.Header.ID, question.Name, ip)
-				break
-			}
-		}
-		if resp == nil {
-			// Only CNAME records — still return NXDOMAIN for simplicity
-			resp = dns.BuildNXDOMAIN(q.Header.ID, question.Name)
-		}
-	}
-
-	if _, err := pc.WriteTo(resp, raddr); err != nil {
-		log.Printf("write error to %s: %v", raddr, err)
-	}
+	return pages
 }
