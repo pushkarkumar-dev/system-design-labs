@@ -1,197 +1,102 @@
-//go:build linux
-
 package runtime
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
-	"strings"
-	"syscall"
-	"time"
 )
 
-// Container represents a running or stopped container process.
-//
-// v0 populates ID, Image, Command, PID.
-// v1 adds CgroupCfg.
-// v2 adds OverlayCfg.
+// Container is a command and the walls around it.
 type Container struct {
-	ID         string
-	Image      string
-	Command    string
-	PID        int
-	CgroupCfg  *CgroupConfig
-	OverlayCfg *OverlayConfig
+	ID      string // twelve random letters. Inside, this is the hostname
+	Command []string
+	Version int // how many walls: 0, 1, 2 or 3
+
+	Limits Limits   // from version 2 on
+	Layers []string // from version 3 on: the folders of the image, the lowest first
+	Dir    string   // from version 3 on: a folder for this container alone
 }
 
-// NewContainer allocates a Container with a time-based ID.
-func NewContainer(image string, cmd []string) *Container {
-	id := fmt.Sprintf("ctr-%d", time.Now().UnixNano())
+// Limits is how much a container may use.
+type Limits struct {
+	MemoryMB  int
+	Processes int // threads count too, and the half inside needs about ten
+	CPUs      float64
+}
+
+func New(version int, command ...string) *Container {
+	id := make([]byte, 6)
+	rand.Read(id)
 	return &Container{
-		ID:      id,
-		Image:   image,
-		Command: strings.Join(cmd, " "),
+		ID:      hex.EncodeToString(id),
+		Command: command,
+		Version: version,
+		Limits:  Limits{MemoryMB: 64, Processes: 20, CPUs: 0.5},
 	}
 }
 
-// Run starts the container process with the requested command isolated inside
-// Linux namespaces (UTS, PID, mount).
-//
-// The child process:
-//   - sees itself as PID 1 in its own PID namespace
-//   - has an independent hostname (set to the container ID)
-//   - has its own mount namespace so /proc mounts do not leak to the host
-//
-// If c.CgroupCfg is set, resource limits are applied before the process starts.
-// If c.OverlayCfg is set, an OverlayFS root is prepared and pivot_root is called
-// inside the child (via the /proc/self/exe re-exec trick).
-//
-// Run blocks until the container process exits.
-func (c *Container) Run(cmd []string) error {
-	// If this process is the re-exec'd child, perform namespace init and exec.
-	if os.Getenv("CONTAINER_INIT") == "1" {
-		return containerInit()
+// UseImage takes the layers from images/<name>, and a new folder for what the
+// container changes. Without an image there is no container: the command would
+// run on the files of the host.
+func (c *Container) UseImage(home, name string) error {
+	layers, err := filepath.Glob(filepath.Join(home, "images", name, "layer*"))
+	if err != nil {
+		return err
 	}
-
-	// ── Parent side ────────────────────────────────────────────────────────────
-
-	// Prepare the OverlayFS root if configured.
-	if c.OverlayCfg != nil {
-		if err := MountOverlay(c.OverlayCfg); err != nil {
-			return fmt.Errorf("overlay mount: %w", err)
-		}
+	if len(layers) == 0 {
+		return fmt.Errorf("there is no image %s/images/%s with layers in it (see get-image.sh)", home, name)
 	}
-
-	// Build the child command: re-exec this binary so the child can run
-	// containerInit() after the namespaces are set up.
-	child := exec.Command("/proc/self/exe", append([]string{"init"}, cmd...)...)
-	child.Stdin = os.Stdin
-	child.Stdout = os.Stdout
-	child.Stderr = os.Stderr
-	child.Env = append(os.Environ(),
-		"CONTAINER_INIT=1",
-		"CONTAINER_ID="+c.ID,
-		"CONTAINER_CMD="+strings.Join(cmd, "\x00"),
-	)
-	if c.OverlayCfg != nil {
-		child.Env = append(child.Env, "CONTAINER_ROOTFS="+c.OverlayCfg.MergedDir)
-	}
-
-	// Clone into new namespaces: UTS (hostname), PID, mount.
-	child.SysProcAttr = namespaceAttrs()
-
-	if err := child.Start(); err != nil {
-		return fmt.Errorf("start: %w", err)
-	}
-	c.PID = child.Process.Pid
-
-	// Apply cgroup limits after the process is started (before it execs the
-	// real command — init stays in a blocking state until cgroup setup is done
-	// in the real scenario; here we write limits immediately after fork).
-	if c.CgroupCfg != nil {
-		mgr := NewCgroupManager(c.ID)
-		if err := mgr.Apply(c.CgroupCfg, c.PID); err != nil {
-			_ = child.Process.Kill()
-			return fmt.Errorf("cgroup: %w", err)
-		}
-		defer mgr.Cleanup()
-	}
-
-	if err := child.Wait(); err != nil {
-		// Exit codes from the containerised process are expected — not errors.
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			_ = exitErr // allow non-zero exit
-			return nil
-		}
-		return fmt.Errorf("wait: %w", err)
-	}
-
-	// Clean up OverlayFS after the container exits.
-	if c.OverlayCfg != nil {
-		_ = UmountOverlay(c.OverlayCfg)
-	}
-
+	c.Layers = layers // Glob sorts them: layer0, layer1, ...
+	c.Dir = filepath.Join(home, "containers", c.ID)
 	return nil
 }
 
-// containerInit is called inside the re-exec'd child process after the kernel
-// has applied the new namespaces. It sets the container hostname, mounts /proc,
-// optionally pivot_roots into the overlay filesystem, then execs the real command.
-func containerInit() error {
-	id := os.Getenv("CONTAINER_ID")
-	rawCmd := os.Getenv("CONTAINER_CMD")
-	rootfs := os.Getenv("CONTAINER_ROOTFS")
-
-	// Set hostname from container ID (UTS namespace).
-	hostname := id
-	if len(hostname) > 12 {
-		hostname = hostname[:12]
+// Run starts the container and waits until it ends. This is the half outside.
+func (c *Container) Run(kernel Kernel) (err error) {
+	if c.Version < 0 || c.Version > 3 {
+		return fmt.Errorf("there is no version %d", c.Version)
 	}
-	if err := syscall.Sethostname([]byte(hostname)); err != nil {
-		return fmt.Errorf("sethostname: %w", err)
+	if c.Version == 3 && len(c.Layers) == 0 {
+		return errors.New("version 3 needs an image")
 	}
-
-	// Pivot into OverlayFS root if configured.
-	if rootfs != "" {
-		if err := PivotRoot(rootfs); err != nil {
-			return fmt.Errorf("pivot_root: %w", err)
-		}
+	k := &Steps{kernel: kernel}
+	group := ""
+	if c.Version >= 2 {
+		group = c.limit(k)
+		defer func() { err = errors.Join(err, kernel.Rmdir(group)) }()
 	}
-
-	// Mount /proc in the new PID + mount namespace so tools like ps work.
-	if err := syscall.Mount("proc", "/proc", "proc", 0, ""); err != nil {
-		// Non-fatal: /proc may already exist or we may lack permission in test.
-		fmt.Fprintf(os.Stderr, "warning: mount /proc: %v\n", err)
+	if c.Version >= 3 {
+		defer func() { err = errors.Join(err, kernel.RemoveAll(c.Dir)) }()
 	}
-
-	// Parse the real command from the env var (NUL-separated).
-	parts := strings.Split(rawCmd, "\x00")
-	if len(parts) == 0 || parts[0] == "" {
-		return fmt.Errorf("CONTAINER_CMD is empty")
-	}
-
-	// Resolve the binary so we can execve.
-	binary, err := exec.LookPath(parts[0])
-	if err != nil {
-		return fmt.Errorf("lookpath %q: %w", parts[0], err)
-	}
-
-	return syscall.Exec(binary, parts, os.Environ())
+	k.Start(c, group)
+	return k.Err()
 }
 
-// ContainerState returns a human-readable summary for logging.
-func (c *Container) ContainerState() string {
-	return fmt.Sprintf("id=%s image=%s pid=%s cmd=%q",
-		c.ID, c.Image, pidStr(c.PID), c.Command)
+// Init is the half inside. The new process begins here, puts up its walls, and
+// then becomes the command.
+func (c *Container) Init(kernel Kernel) error {
+	k := &Steps{kernel: kernel}
+	if c.Version >= 1 {
+		c.hideTheHost(k)
+	}
+	if c.Version >= 3 {
+		c.changeTheDisk(k)
+	}
+	k.Exec(c.Command)
+	return k.Err()
 }
 
-func pidStr(pid int) string {
-	if pid == 0 {
-		return "not-started"
-	}
-	return strconv.Itoa(pid)
-}
+const searchPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-// imageLayers returns the layer directories for an image stored under the
-// images/ subdirectory relative to the current working directory.
-// Layer directories are returned in order from lowest (oldest) to highest (newest).
-func imageLayers(imageName string) ([]string, error) {
-	base := filepath.Join("images", imageName)
-	entries, err := os.ReadDir(base)
-	if err != nil {
-		return nil, fmt.Errorf("read image dir %q: %w", base, err)
+// environment is what the command gets, and nothing else. There may be passwords
+// in the environment of the host.
+func environment() []string {
+	return []string{
+		"PATH=" + searchPath,
+		"HOME=/root",
+		"TERM=" + os.Getenv("TERM"),
 	}
-	var layers []string
-	for _, e := range entries {
-		if e.IsDir() && strings.HasPrefix(e.Name(), "layer") {
-			layers = append(layers, filepath.Join(base, e.Name()))
-		}
-	}
-	if len(layers) == 0 {
-		return nil, fmt.Errorf("image %q has no layers in %s", imageName, base)
-	}
-	return layers, nil
 }

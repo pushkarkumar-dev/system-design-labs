@@ -1,26 +1,18 @@
-// Package runtime implements a minimal OCI-compatible container runtime.
+// Package runtime runs a command in a container, in four versions.
 //
-// Three progressive stages live across the files in this package:
+// A container is a normal process with walls around it. Every version adds one
+// wall, and version 3 is a small runc:
 //
-//	container.go  — shared Container type and v0 Run() using Linux namespaces
-//	namespace.go  — namespace setup helpers (UTS, PID, mount; Linux-only)
-//	cgroup.go     — cgroup v2 resource limits (Linux-only)
-//	overlay.go    — OverlayFS mount + pivot_root filesystem isolation (Linux-only)
+//	v0     No wall. The command sees everything and may do everything.
+//	v1.go  What it sees: its own list of processes, its own hostname.
+//	       But it can still use up the whole machine.
+//	v2.go  How much it may use: memory, processes, CPU.
+//	       But its files are still the files of the host.
+//	v3.go  Which files it has: those of an image. What it changes goes into a
+//	       folder of its own.
 //
-// Stage overview:
-//
-//	v0 — Process isolation via CLONE_NEWUTS + CLONE_NEWPID + CLONE_NEWNS.
-//	     The child process sees PID 1, its own hostname, and its own /proc mount.
-//	     The host is unaffected by any changes the child makes.
-//
-//	v1 — cgroup v2 resource limits. Writes memory.max, cpu.weight, pids.max to
-//	     /sys/fs/cgroup/container-runtime/<id>/. Adds the child PID to
-//	     cgroup.procs before exec. Cleans up on container exit.
-//
-//	v2 — OverlayFS + pivot_root. Mounts image layers as a read-only lower dir,
-//	     a per-container upper dir for writes, and calls pivot_root to make that
-//	     merged view the container's root filesystem.
-//
-// All files that use Linux-specific syscalls carry a //go:build linux build tag.
-// On non-Linux systems, cmd/run/main.go prints a helpful message and exits.
+// container.go is the frame: the half that runs outside, and the half that runs
+// inside. Both only make a list of requests to the kernel (steps.go). linux.go
+// sends them to a real Linux. paper.go writes them down as shell commands, on
+// every computer. The tests have a small Linux of their own (toy_test.go).
 package runtime

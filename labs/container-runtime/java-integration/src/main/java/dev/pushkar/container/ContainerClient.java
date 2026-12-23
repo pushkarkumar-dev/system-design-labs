@@ -1,37 +1,16 @@
 package dev.pushkar.container;
 
-/**
- * ContainerClient documents how the Java ecosystem calls into the same Linux
- * primitives that our Go runtime implements directly.
- *
- * <p><b>The delegation chain for a Testcontainers PostgreSQL container:</b>
- * <pre>
- *   @Testcontainers / PostgreSQLContainer
- *       │  calls Docker Engine API (UNIX socket /var/run/docker.sock)
- *       ▼
- *   Docker daemon  (dockerd)
- *       │  delegates image management + container lifecycle to
- *       ▼
- *   containerd
- *       │  spawns via OCI runtime interface
- *       ▼
- *   runc  (reference OCI runtime, written in Go)
- *       │  calls the kernel:
- *       │    clone(CLONE_NEWUTS | CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWUSER)
- *       │    cgroup v2 limits: memory.max, cpu.weight, pids.max
- *       │    mount overlay -o lowerdir=...,upperdir=...,workdir=...
- *       │    pivot_root(new_root, put_old)
- *       ▼
- *   Container process (postgres server) sees PID 1, isolated hostname,
- *   isolated network, isolated filesystem root, and resource-capped cgroup.
- * </pre>
- *
- * <p>Our Go lab does steps 3–4 directly. Testcontainers does steps 1–4.
- * The kernel operations are identical.
- *
- * <p>Keep this class under 60 lines of logic; Spring wiring lives in
- * {@link ContainerAutoConfiguration}.
- */
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+/** Runs a command in a container of this lab, and waits for its end. */
 public class ContainerClient {
 
     private final ContainerProperties props;
@@ -40,33 +19,39 @@ public class ContainerClient {
         this.props = props;
     }
 
-    /**
-     * Returns the configured image name.
-     *
-     * <p>In a real Testcontainers usage this would be passed to
-     * {@code new GenericContainer<>(image)} or a typed container like
-     * {@code new PostgreSQLContainer<>(image)}.
-     */
-    public String getImage() {
-        return props.getImage();
+    /** Every word is a word of its own. No shell reads them, so nobody can add a second command. */
+    public Result run(String... command) throws IOException, InterruptedException, TimeoutException {
+        var process = new ProcessBuilder(line(command)).redirectErrorStream(true).start();
+
+        // Read while it runs: when nobody reads, a program with a lot to say stops in the middle.
+        var output = CompletableFuture.supplyAsync(() -> read(process));
+        if (!process.waitFor(props.timeout().toMillis(), TimeUnit.MILLISECONDS)) {
+            process.destroy(); // SIGTERM. The program ends the container and cleans up
+            throw new TimeoutException(command[0] + " took longer than " + props.timeout());
+        }
+        return new Result(process.exitValue(), output.join());
     }
 
-    /**
-     * Returns a human-readable summary of the isolation stack.
-     *
-     * <p>This mirrors what our Go runtime sets up:
-     * CLONE_NEWUTS (hostname), CLONE_NEWPID (PID 1), CLONE_NEWNS (mount),
-     * cgroup v2 limits, OverlayFS root.
-     */
-    public String describeIsolation() {
-        return String.format(
-            "Image: %s%n" +
-            "Namespace isolation: UTS + PID + mount (+ NET + USER in Docker)%n" +
-            "cgroup v2 limits: memory.max, cpu.weight, pids.max%n" +
-            "Root filesystem: OverlayFS (lower=image layers, upper=container writes)%n" +
-            "pivot_root: container process sees isolated / (not host /)%n" +
-            "OCI runtime: runc (same syscalls as our Go lab, production-hardened)",
-            props.getImage()
-        );
+    private List<String> line(String... command) {
+        var home = Path.of(props.home()).toAbsolutePath().normalize();
+        var line = new ArrayList<>(List.of(home.resolve("container").toString(), "run",
+                "-home", home.toString(),
+                "-version", String.valueOf(props.version()),
+                "-memory", String.valueOf(props.memoryMb()),
+                "-processes", String.valueOf(props.processes())));
+        if (props.plan()) line.add("-plan");
+        line.add(props.image());
+        line.addAll(List.of(command));
+        return line;
     }
+
+    private static String read(Process process) {
+        try (var in = process.getInputStream()) {
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    public record Result(int exitCode, String output) {}
 }
