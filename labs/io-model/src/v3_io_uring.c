@@ -1,244 +1,124 @@
-/*
- * v3_io_uring.c — io_uring server with SQPOLL
- *
- * Architecture:
- *   Two shared ring buffers (SQ + CQ) mapped into userspace.
- *   Submissions written directly without a syscall.
- *   Completions read directly without a syscall.
- *   SQPOLL mode: kernel thread polls SQ ring — hot path makes zero system calls.
- *
- * Requires: Linux 5.1+ for io_uring, Linux 5.11+ for SQPOLL without CAP_SYS_ADMIN.
- *
- * Compile: gcc -O2 -Wall -o v3_io_uring v3_io_uring.c -luring
- */
+/* v3: two trays. Linux only (5.6 or newer), with the system calls themselves and no library.
 
-#include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <liburing.h>
-#include <netinet/in.h>
-#include <signal.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <unistd.h>
+   The worker does not read or write any more. It puts orders into one tray (the submission queue) and takes finished
+   work out of another (the completion queue). Both trays are memory that the program shares with the kernel. One walk,
+   io_uring_enter, hands in all new orders and sleeps until something is finished.
 
-#define PORT        8080
-#define BACKLOG     512
-#define QUEUE_DEPTH 256
-#define BUF_SZ      4096
-#define MAX_CONNS   4096
+   This file has not been run: it was written on a system without Linux. */
+#include <linux/io_uring.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include "common.h"
 
-static volatile int running = 1;
+#define DOORS 1024
+#define TRAY 256
 
-static void handle_sigint(int sig) {
-    (void)sig;
-    running = 0;
+enum { ACCEPT, READ, WRITE };
+
+static struct door { struct talk t; size_t sent; char part[PART]; } doors[DOORS];
+
+static struct {
+    int fd;
+    unsigned *sq_head, *sq_tail, *sq_mask, *sq_array, *cq_head, *cq_tail, *cq_mask;
+    struct io_uring_sqe *orders;
+    struct io_uring_cqe *finished;
+} ring;
+
+/* the two trays are shared with the kernel: read and write their ends in order */
+static unsigned load(const unsigned *end) { return __atomic_load_n(end, __ATOMIC_ACQUIRE); }
+static void store(unsigned *end, unsigned value) { __atomic_store_n(end, value, __ATOMIC_RELEASE); }
+
+static void ring_open(void) {
+    struct io_uring_params p = {0};
+    ring.fd = (int)syscall(__NR_io_uring_setup, TRAY, &p);
+    if (ring.fd < 0) { perror("io_uring_setup"); exit(1); }
+    size_t sq_len = p.sq_off.array + p.sq_entries * sizeof(unsigned);
+    size_t cq_len = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+    char *sq = mmap(NULL, sq_len, PROT_READ | PROT_WRITE, MAP_SHARED, ring.fd, IORING_OFF_SQ_RING);
+    char *cq = mmap(NULL, cq_len, PROT_READ | PROT_WRITE, MAP_SHARED, ring.fd, IORING_OFF_CQ_RING);
+    ring.orders = mmap(NULL, p.sq_entries * sizeof(struct io_uring_sqe), PROT_READ | PROT_WRITE,
+                       MAP_SHARED, ring.fd, IORING_OFF_SQES);
+    if (sq == MAP_FAILED || cq == MAP_FAILED || ring.orders == MAP_FAILED) { perror("mmap"); exit(1); }
+    ring.sq_head = (unsigned *)(sq + p.sq_off.head);
+    ring.sq_tail = (unsigned *)(sq + p.sq_off.tail);
+    ring.sq_mask = (unsigned *)(sq + p.sq_off.ring_mask);
+    ring.sq_array = (unsigned *)(sq + p.sq_off.array);
+    ring.cq_head = (unsigned *)(cq + p.cq_off.head);
+    ring.cq_tail = (unsigned *)(cq + p.cq_off.tail);
+    ring.cq_mask = (unsigned *)(cq + p.cq_off.ring_mask);
+    ring.finished = (struct io_uring_cqe *)(cq + p.cq_off.cqes);
 }
 
-/*
- * Operation types stored in the user_data field of each SQE/CQE.
- * io_uring identifies what completed via the user_data we set on submission.
- */
-enum op_type {
-    OP_ACCEPT = 0,
-    OP_RECV   = 1,
-    OP_SEND   = 2,
-};
-
-/* user_data packs op_type + fd into a single uint64 */
-static inline uint64_t make_user_data(enum op_type op, int fd) {
-    return ((uint64_t)op << 32) | (uint64_t)(uint32_t)fd;
-}
-static inline enum op_type ud_op(uint64_t ud)  { return (enum op_type)(ud >> 32); }
-static inline int          ud_fd(uint64_t ud)  { return (int)(uint32_t)(ud & 0xFFFFFFFF); }
-
-/* Per-connection buffers */
-typedef struct {
-    char   rbuf[BUF_SZ];
-    char   wbuf[BUF_SZ];
-    int    wlen;
-    struct sockaddr_in addr;
-    socklen_t          addrlen;
-} conn_ctx_t;
-
-static conn_ctx_t conn_pool[MAX_CONNS];
-
-/* Prepare the next accept SQE */
-static void submit_accept(struct io_uring *ring, int server_fd, int slot) {
-    conn_ctx_t *ctx = &conn_pool[slot];
-    ctx->addrlen = sizeof(ctx->addr);
-
-    struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
-    if (!sqe) {
-        fprintf(stderr, "[v3] SQ ring full — cannot submit accept\n");
-        return;
-    }
-    io_uring_prep_accept(sqe, server_fd,
-                         (struct sockaddr *)&ctx->addr, &ctx->addrlen, 0);
-    sqe->user_data = make_user_data(OP_ACCEPT, slot);
+/* hands in every order in the tray, and sleeps until at least one is finished */
+static void walk_enter(void) {
+    unsigned waiting = *ring.sq_tail - load(ring.sq_head);
+    walks.waits++;
+    syscall(__NR_io_uring_enter, ring.fd, waiting,
+            1, IORING_ENTER_GETEVENTS, NULL, 0);
 }
 
-/* Prepare a recv SQE for an accepted connection */
-static void submit_recv(struct io_uring *ring, int client_fd) {
-    if (client_fd >= MAX_CONNS) { close(client_fd); return; }
-    conn_ctx_t *ctx = &conn_pool[client_fd];
-
-    struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
-    if (!sqe) { close(client_fd); return; }
-
-    io_uring_prep_recv(sqe, client_fd, ctx->rbuf, sizeof(ctx->rbuf) - 1, 0);
-    sqe->user_data = make_user_data(OP_RECV, client_fd);
+/* writes one order into the tray. No walk to the kernel, unless the tray is full */
+static void order(int kind, int door, const void *buffer, size_t len) {
+    unsigned tail = *ring.sq_tail;
+    if (tail - load(ring.sq_head) > *ring.sq_mask)
+        walk_enter();
+    unsigned i = tail & *ring.sq_mask;
+    struct io_uring_sqe *e = &ring.orders[i];
+    memset(e, 0, sizeof *e);
+    e->opcode = kind == ACCEPT ? IORING_OP_ACCEPT : kind == READ ? IORING_OP_RECV : IORING_OP_SEND;
+    e->fd = door;
+    e->addr = (uintptr_t)buffer;
+    e->len = (unsigned)len;
+    e->user_data = (uint64_t)door << 8 | (uint64_t)kind;
+    ring.sq_array[i] = i;
+    store(ring.sq_tail, tail + 1);
 }
 
-/* Prepare a send SQE with the HTTP response */
-static const char *RESPONSE =
-    "HTTP/1.1 200 OK\r\n"
-    "Content-Type: text/plain\r\n"
-    "Content-Length: 6\r\n"
-    "Connection: close\r\n"
-    "\r\n"
-    "hello\n";
+static void order_read(int door) { order(READ, door, doors[door].part, PART); }
 
-static void submit_send(struct io_uring *ring, int client_fd, int recv_len) {
-    if (client_fd >= MAX_CONNS) { close(client_fd); return; }
-    conn_ctx_t *ctx = &conn_pool[client_fd];
-    (void)recv_len;
-
-    ctx->wlen = (int)strlen(RESPONSE);
-    memcpy(ctx->wbuf, RESPONSE, (size_t)ctx->wlen);
-
-    struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
-    if (!sqe) { close(client_fd); return; }
-
-    io_uring_prep_send(sqe, client_fd, ctx->wbuf, (size_t)ctx->wlen, 0);
-    sqe->user_data = make_user_data(OP_SEND, client_fd);
+static void order_write(int door) {
+    struct door *d = &doors[door];
+    size_t len;
+    const char *out = answer_for(&d->t, &len);
+    order(WRITE, door, out + d->sent, len - d->sent);
 }
 
-int main(void) {
-    signal(SIGINT, handle_sigint);
-
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd < 0) { perror("socket"); return 1; }
-
-    int opt = 1;
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    struct sockaddr_in addr = {
-        .sin_family      = AF_INET,
-        .sin_port        = htons(PORT),
-        .sin_addr.s_addr = INADDR_ANY,
-    };
-
-    if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        perror("bind"); close(server_fd); return 1;
-    }
-    if (listen(server_fd, BACKLOG) < 0) {
-        perror("listen"); close(server_fd); return 1;
-    }
-
-    /*
-     * io_uring_queue_init_params with IORING_SETUP_SQPOLL.
-     *
-     * SQPOLL: the kernel spawns a background thread that continuously polls
-     * the submission ring.  On the hot path your process writes an SQE and
-     * the kernel thread picks it up without any syscall.
-     *
-     * The 26% syscall reduction (vs epoll path) comes from eliminating
-     * both the epoll_ctl() and the epoll_wait() per-event overhead.
-     */
-    struct io_uring ring;
-    struct io_uring_params params;
-    memset(&params, 0, sizeof(params));
-    params.flags = IORING_SETUP_SQPOLL;
-    params.sq_thread_idle = 2000; /* kernel SQPOLL thread idle timeout (ms) */
-
-    int ret = io_uring_queue_init_params(QUEUE_DEPTH, &ring, &params);
-    if (ret < 0) {
-        fprintf(stderr, "[v3] io_uring_queue_init_params failed: %s\n"
-                        "     (SQPOLL needs Linux 5.11+ or CAP_SYS_ADMIN)\n"
-                        "     Falling back to standard io_uring...\n",
-                strerror(-ret));
-        /* Fallback: standard io_uring without SQPOLL */
-        ret = io_uring_queue_init(QUEUE_DEPTH, &ring, 0);
-        if (ret < 0) {
-            fprintf(stderr, "[v3] io_uring unavailable: %s\n", strerror(-ret));
-            close(server_fd);
-            return 1;
-        }
-        printf("[v3] io_uring server on port %d (standard mode — no SQPOLL)\n", PORT);
+/* one piece of finished work: what comes next for this door */
+static void finished(int kind, int door, int result, int front) {
+    if (kind == ACCEPT) {
+        order(ACCEPT, front, NULL, 0);
+        if (result < 0) return;
+        if (result >= DOORS) { close(result); return; }
+        doors[result] = (struct door){0};
+        order_read(result);
+    } else if (result <= 0) {
+        close(door);
+    } else if (kind == READ) {
+        hear(&doors[door].t, doors[door].part, result);
+        if (doors[door].t.done) order_write(door);
+        else order_read(door);
     } else {
-        printf("[v3] io_uring server on port %d (SQPOLL mode — zero syscall hot path)\n",
-               PORT);
+        struct door *d = &doors[door];
+        size_t len;
+        answer_for(&d->t, &len);
+        d->sent += (size_t)result;
+        if (d->sent < len) order_write(door);
+        else { walks.answered++; close(door); }
     }
+}
 
-    printf("[v3] SQ ring depth=%d  zero-copy between userspace and kernel\n", QUEUE_DEPTH);
-
-    /* Submit initial accept — slot 0 used for the accept address */
-    submit_accept(&ring, server_fd, 0);
-    io_uring_submit(&ring);
-
-    struct io_uring_cqe *cqe;
-
-    while (running) {
-        /*
-         * io_uring_wait_cqe blocks until at least one completion is available.
-         * In SQPOLL mode the kernel thread handles the SQ ring; we only call
-         * io_uring_wait_cqe to consume completions.
-         */
-        ret = io_uring_wait_cqe(&ring, &cqe);
-        if (ret < 0) {
-            if (ret == -EINTR) break;
-            fprintf(stderr, "[v3] io_uring_wait_cqe: %s\n", strerror(-ret));
-            break;
-        }
-
-        uint64_t ud    = cqe->user_data;
-        int      res   = cqe->res;
-        enum op_type op = ud_op(ud);
-        int          fd  = ud_fd(ud);
-        io_uring_cqe_seen(&ring, cqe);
-
-        switch (op) {
-        case OP_ACCEPT:
-            if (res < 0) {
-                fprintf(stderr, "[v3] accept error: %s\n", strerror(-res));
-            } else {
-                int client_fd = res;
-                char ip[INET_ADDRSTRLEN];
-                conn_ctx_t *ctx = &conn_pool[fd]; /* fd = slot index */
-                inet_ntop(AF_INET, &ctx->addr.sin_addr, ip, sizeof(ip));
-                printf("[v3] accepted fd=%-4d from %s\n", client_fd, ip);
-                submit_recv(&ring, client_fd);
-            }
-            /* Always resubmit accept so we keep listening */
-            submit_accept(&ring, server_fd, fd);
-            io_uring_submit(&ring);
-            break;
-
-        case OP_RECV:
-            if (res <= 0) {
-                /* Connection closed or error */
-                close(fd);
-            } else {
-                conn_pool[fd].rbuf[res] = '\0';
-                submit_send(&ring, fd, res);
-                io_uring_submit(&ring);
-            }
-            break;
-
-        case OP_SEND:
-            if (res < 0)
-                fprintf(stderr, "[v3] send error fd=%d: %s\n", fd, strerror(-res));
-            close(fd);
-            break;
+int main(int argc, char **argv) {
+    int front = serve_open(argc, argv, "v3, two trays");
+    ring_open();
+    order(ACCEPT, front, NULL, 0);
+    for (;;) {
+        walk_enter();
+        unsigned head = *ring.cq_head;
+        while (head != load(ring.cq_tail)) {
+            struct io_uring_cqe *c = &ring.finished[head & *ring.cq_mask];
+            finished((int)(c->user_data & 255), (int)(c->user_data >> 8), c->res, front);
+            store(ring.cq_head, ++head);
         }
     }
-
-    printf("\n[v3] shutting down\n");
-    io_uring_queue_exit(&ring);
-    close(server_fd);
-    return 0;
 }
