@@ -43,6 +43,7 @@ export interface InterviewData {
 }
 
 let cached: Promise<InterviewData> | null = null;
+let loadedAt = 0;
 
 async function load(): Promise<InterviewData> {
   const [sources, questions, companies, walkthroughs, guide, labs, answers] = await Promise.all([
@@ -79,9 +80,10 @@ async function load(): Promise<InterviewData> {
   };
 }
 
-/** Cached for the whole static build; reloaded on every request in dev so edits show up. */
+/** Cached for the whole static build. In dev it is kept for two seconds: the list of questions asks for it once per
+    question, and an edit still shows up at the next reload. */
 export function loadInterviewData(): Promise<InterviewData> {
-  if (import.meta.env.DEV) return load();
+  if (import.meta.env.DEV && Date.now() - loadedAt > 2000) { cached = null; loadedAt = Date.now(); }
   return (cached ??= load());
 }
 
