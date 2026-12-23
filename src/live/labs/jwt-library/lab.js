@@ -25,7 +25,7 @@ export const lab = {
   ],
   meters: ['logged in', 'logins a minute', 'asked for the list'],
   harm: [
-    { id: 'forge', name: 'Forge an admin letter', sub: 'The thief does the best he can.' },
+    { id: 'forge', name: 'Forge an admin letter', sub: 'The thief does whatever works best.' },
     { id: 'other', name: "Use the printer's letter", sub: 'A real seal, but not for the shop.' },
     { id: 'copy', name: 'Copy a real letter', sub: 'For how long does it work?' },
     { id: 'key', name: 'Change the key', sub: 'How many people are thrown out?' },
@@ -33,7 +33,7 @@ export const lab = {
   ],
   found: (r) => (r.harm === 'names' ? r.questions === 1 ? '1 question' : `${r.questions.toLocaleString('en-US')} questions` : r.harm === 'key' ? `${r.out} people thrown out` : 'The thief is in'),
   harmHead: 'What came out',
-  harmHint: 'Does he get in, for how long, and who pays for it? Try every version, and fill the table.',
+  harmHint: 'Does the thief get in, for how long, and who pays for it? Try every version, and fill the table.',
 
   missions: [
     {
