@@ -92,7 +92,7 @@ export function createLive({ version = 1, rate = 8, how = {}, same = null, rando
     if (live.result?.harm) { const v = verdict(live.result); return { text: (live.result.right === null ? '' : live.result.right ? '**Right.** ' : '**Not this time.** ') + v.text, bad: v.bad, acts: v.go && !task ? [[`Try v${v.go}`, () => to(v.go)]] : [] }; }
     if (live.result) return { text: live.result.errors ? `**${live.result.errors} error pages.** The question left with the first fan.` : 'The first fan left, and the other 99 got their page.', bad: live.result.errors > 0, acts: [] };
     if (task) return version === 1 ? is('100 fans can wait for one question. **Make them lose it.**', ['100 new fans', press]) : is('Lisbon tells everybody to forget the old page. **Get an old score back into a city.**');
-    return is(version === 0 ? 'Every city keeps a copy for 10 seconds, and then every fan asks Lisbon himself. **Watch the questions fly, or break something.**' : version === 1 ? 'One question for everybody who waits, and the old copy while it is on its way. **Break something.**' : 'Ten cities ask one shared copy in Rome, and only Rome asks Lisbon. **Break something.**', ['100 new fans', press]);
+    return is(version === 0 ? 'A copy is good for 10 seconds. After that, every fan asks Lisbon. **Watch the questions fly, or break something.**' : version === 1 ? 'One question for everybody who waits, and the old copy while it is on its way. **Break something.**' : 'Ten cities ask one shared copy in Rome, and only Rome asks Lisbon. **Break something.**', ['100 new fans', press]);
   };
   return live;
 }
