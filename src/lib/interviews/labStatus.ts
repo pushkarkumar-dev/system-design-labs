@@ -1,13 +1,15 @@
 // What the interview guide may claim about each lab.
-// Source of truth: the "Lab status" list in docs/ai-interviews/BRIEF.md (2026-10-11).
 //
 //   proof             real code + tests; can back a claim (walkthrough role "proof")
-//   partial           some parts real, some mocked or bookkeeping only; cite with the caveat
+//   partial           an important part is simulated, or has never run; cite with the caveat
 //   not-llm           the name suggests an LLM topic but the lab is something else
-//   needs-measurement not audited for the guide yet; numbers on the lab page are estimates
+//   needs-measurement not audited for the guide yet
 //
-// Any lab not listed here is "needs-measurement". Update this file when a lab is
-// measured or fixed (Phase M), never to make a walkthrough build.
+// "proof" means that the lab's own tests pass. All labs with a page were run on 2026-12-22 (Go, Rust, Python, C, and
+// the Java client of each lab), and every test passed. A lab that isn't in the lists below is "proof".
+// Labs that are being rebuilt (src/lib/live/hidden.mjs) have no page. Their status is that of 2026-10-11, for the code
+// on GitHub. Update this file when a lab changes, never to make a walkthrough build.
+import { hidden } from '../live/hidden.mjs';
 
 export type LabStatus = 'proof' | 'partial' | 'not-llm' | 'needs-measurement';
 
@@ -17,102 +19,41 @@ export interface LabStatusInfo {
   caveat: string;
 }
 
-// "proof" means the lab's own tests pass. On 2026-10-11 every Python and Go lab's suite was run
-// (Python 3.13 venv; Go 1.26 with `go test ./...`). Rust labs (vector-index, wal) are covered by
-// the Rust CI workflow and weren't re-run here.
-const PROOF_AI = [
-  'vector-index', 'rag', 'embedding-pipeline', 'llm-eval', 'mcp-server', 'transformer',
-  'tokenizer',
-] as const;
-
-const PROOF_INFRA = [
-  'rate-limiter', 'load-balancer', 'feature-flags', 'faas-runtime', 'kafka-lite', 'cicd-engine',
-  'websocket-gateway', 'wal', 'crdt', 'dist-lock', 'distributed-cron', 'http-server',
-  'jwt-library', 'oauth-provider', 'logical-clocks',
-  'cdn-edge',
-] as const;
-
-/** Labs whose own test suite failed when run on 2026-10-11. tokenizer and cdn-edge were fixed and pass as of 2026-10-13. */
-const FAILING_TESTS: Record<string, string> = {
-  'lora-finetune': '2 of 13 tests fail',
-  'observability': 'the Go package does not compile',
-  'container-orchestrator': 'the informer test fails and the suite times out',
-  'message-queue': 'the delayed-message test panics',
-  'service-discovery': '3 tests fail (watch expiry, graceful degradation, cache refresh)',
-  'consistent-hashing': 'the virtual-nodes test fails',
-  'stream-processor': 'the sliding-window test fails',
-  'rpc-framework': '3 tests fail (large payload, panic recovery, metrics middleware)',
-  'gossip': 'the demo does not build and the revived-node test fails',
-  'raft': 'the leader re-election test panics',
-  'pubsub': '2 tests fail and the suite times out',
-  'dns-resolver': 'the CNAME-loop test fails',
-  'saga': 'the module fails to set up',
-  'container-runtime': 'the demo does not build',
+const LABS: Record<string, LabStatusInfo> = {
+  'agent-framework': { status: 'proof', caveat: 'A script plays the model, so nothing here shows how often a real model gets a tool call wrong.' },
+  'comfyui-executor': { status: 'partial', caveat: 'Partial: the graph, result cache and offload are real code, but the models are names with a size and the GPU counts megabytes.' },
+  'container-orchestrator': { status: 'partial', caveat: 'Partial: the control loops and first-fit scheduler are real code, but nodes and pods are simulated in memory, so no container starts.' },
+  'container-runtime': { status: 'partial', caveat: 'Partial: the Linux part has never run on a real Linux kernel; it is tested against a stand-in.' },
+  'crdt': { status: 'proof', caveat: 'It merges sets such as a shared list, not text: the ordered sequence that co-editing needs is left out.' },
+  'faas-runtime': { status: 'proof', caveat: 'Rooms are plain processes with no sandbox, and the snapshot is a copy of one Go value, not of the memory of a machine.' },
+  'io-model': { status: 'partial', caveat: 'Partial: v0 to v2 are tested on macOS; the epoll path and the v3 io_uring server have never run on a real Linux machine.' },
+  'kv-cache': { status: 'not-llm', caveat: 'Not an LLM KV cache: this lab is a Redis-style key-value cache. Use llm-inference for attention KV caching.' },
+  'lora-finetune': { status: 'proof', caveat: 'It learns on a toy model of 4,096 weights; the GPT-2 path is tested on a tiny random GPT-2, not on the real weights.' },
+  'message-queue': { status: 'proof', caveat: 'Jobs are kept in memory on one machine, so a restart loses them.' },
+  'pubsub': { status: 'proof', caveat: 'One broker with everything in memory, so a restart loses the messages.' },
+  'speculative-decoding': { status: 'partial', caveat: 'Partial: the models are small tables over 14 words, and times are computed from set costs, so no real speedup is measured.' },
+  'tcp-stack': { status: 'partial', caveat: 'Partial: the protocol is tested on a simulated network; the program for a real one, through a Linux TUN device, has never run.' },
 };
 
-const SPECIAL: Record<string, LabStatusInfo> = {
-  'llm-inference': {
-    status: 'partial',
-    caveat: 'Partial: the KV cache is real, but paged attention is bookkeeping only, continuous batching runs one forward pass per request, and there is no token streaming or TTFT/TPOT measurement.',
-  },
-  'speculative-decoding': {
-    status: 'partial',
-    caveat: 'Partial: the acceptance math is correct, but the draft and target are mock models.',
-  },
-  'model-quantizer': {
-    status: 'partial',
-    caveat: 'Partial: sizes and GPT-2 weight error are measured; the perplexity figures are an illustration, not a measurement.',
-  },
-  'multimodal-server': {
-    status: 'partial',
-    caveat: 'Partial: every model call in this lab is a stub.',
-  },
-  'prompt-optimization': {
-    status: 'partial',
-    caveat: 'Partial: the optimizer runs against a mock LLM, so its accuracy numbers say nothing about real models.',
-  },
-  'kv-cache': {
-    status: 'not-llm',
-    caveat: 'Not an LLM KV cache: this lab is a Redis-style key-value cache. Use llm-inference for attention KV caching.',
-  },
-  'agent-framework': {
-    status: 'partial',
-    caveat: 'Partial: the agent loop, tools and state handling are real but the LLM is a mock, and 3 of 15 tests fail (the parser can\'t read nested tool-call JSON) as of 2026-10-11.',
-  },
-  'io-model': {
-    status: 'needs-measurement',
-    caveat: 'Linux-only C code (epoll, io_uring): not built or tested for this guide.',
-  },
-  'wal': {
-    status: 'proof',
-    caveat: '',
-  },
-  'rate-limiter': {
-    status: 'proof',
-    caveat: 'Tests pass, though one concurrency test fails intermittently (about 5% to 37% of runs, depending on load).',
-  },
-  'llm-eval': {
-    status: 'proof',
-    caveat: 'The eval harness is real; the bundled server answers with a mock LLM.',
-  },
+const REBUILT: Record<string, LabStatusInfo> = {
+  'rag': { status: 'proof', caveat: '' },
+  'embedding-pipeline': { status: 'proof', caveat: '' },
+  'mcp-server': { status: 'proof', caveat: '' },
+  'transformer': { status: 'proof', caveat: '' },
+  'llm-eval': { status: 'proof', caveat: 'The eval harness is real; the bundled server answers with a mock LLM.' },
+  'model-quantizer': { status: 'partial', caveat: 'Partial: sizes and GPT-2 weight error are measured; the perplexity figures are an illustration, not a measurement.' },
+  'multimodal-server': { status: 'partial', caveat: 'Partial: every model call in this lab is a stub.' },
+  'prompt-optimization': { status: 'partial', caveat: 'Partial: the optimizer runs against a mock LLM, so its accuracy numbers say nothing about real models.' },
 };
 
+const PROOF: LabStatusInfo = { status: 'proof', caveat: '' };
 const NEEDS_MEASUREMENT: LabStatusInfo = {
   status: 'needs-measurement',
-  caveat: 'Not yet audited for this guide: treat the numbers on its page as estimates.',
-};
-
-export const LAB_STATUS: Record<string, LabStatusInfo> = {
-  ...Object.fromEntries([...PROOF_AI, ...PROOF_INFRA].map((s) => [s, { status: 'proof', caveat: '' }])),
-  ...Object.fromEntries(Object.entries(FAILING_TESTS).map(([s, what]) => [s, {
-    status: 'partial',
-    caveat: `Partial: the code is real, but its tests don't pass yet (${what}, as of 2026-10-11).`,
-  }])),
-  ...SPECIAL,
+  caveat: 'Not yet audited for this guide: treat its numbers as estimates.',
 };
 
 export function labStatus(slug: string): LabStatusInfo {
-  return LAB_STATUS[slug] ?? NEEDS_MEASUREMENT;
+  return hidden.has(slug) ? REBUILT[slug] ?? NEEDS_MEASUREMENT : LABS[slug] ?? PROOF;
 }
 
 export const LAB_STATUS_LABEL: Record<LabStatus, string> = {
@@ -128,7 +69,6 @@ export const PLANNED_LABS: Record<string, string> = {
   guardrails: 'Guardrails and prompt-injection defence',
   'llm-judge-evals': 'LLM-as-judge and RAG faithfulness evals',
   'gpu-scheduler': 'GPU-aware scheduler',
-  'multi-lora-serving': 'Multi-LoRA serving',
   'llm-observability': 'LLM observability (traces, token cost, quality signals)',
   'training-parallelism': 'Training parallelism (DP / TP / PP)',
   'sharded-checkpointing': 'Sharded checkpointing',

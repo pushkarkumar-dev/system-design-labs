@@ -1,5 +1,10 @@
 # Lab health check (2026-10-11, updated 2026-10-13)
 
+**Out of date for 51 labs.** They were rewritten in December 2026, and on 2026-12-22 all their tests passed: Go, Rust,
+Python and C, and the Java client of each lab. What the guide may claim about them stands in
+`src/lib/interviews/labStatus.ts`. The tables below are still true for the 11 labs in `src/lib/live/hidden.mjs`, and for
+the code before the rewrite (commit `bfab312`), which some drills in the guide use on purpose.
+
 While building the AI Interviews guide, every Python and Go lab's own test suite was run on this
 machine (Apple M1 Ultra, macOS). This matters because the guide links labs as "proof", and
 `src/lib/interviews/labStatus.ts` now only allows that for labs whose tests pass. The build enforces it.

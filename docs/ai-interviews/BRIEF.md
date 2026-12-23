@@ -92,18 +92,11 @@ anthropic:
 ```
 
 ## Lab status (what the guide may claim)
-- **Proof labs**: only labs whose own tests pass (run 2026-10-11): vector-index, rag, embedding-pipeline,
-  llm-eval, mcp-server, transformer, wal, and the Go labs rate-limiter, load-balancer, feature-flags,
-  faas-runtime, kafka-lite, cicd-engine, websocket-gateway, crdt, dist-lock, distributed-cron,
-  http-server, jwt-library, oauth-provider, logical-clocks. **Source of truth: `src/lib/interviews/labStatus.ts`**;
-  test results and known bugs: `docs/ai-interviews/LAB-HEALTH.md`. Labs with failing tests (e.g. observability,
-  message-queue, container-orchestrator, gossip, lora-finetune, agent-framework) are `partial`; cdn-edge and
-  tokenizer were fixed on 2026-10-13 (see LAB-HEALTH).
-- **Partial**: llm-inference (KV cache real; paged attention is bookkeeping only; continuous batching runs
-  sequential per-request forwards; no TTFT/TPOT or token streaming), speculative-decoding (math correct,
-  mock models), model-quantizer (sizes + weight error measured; perplexity illustrative), multimodal-server
-  (all stubs). `kv-cache` is a Redis-lite, **not** an LLM KV cache. agent-framework, prompt-optimization and
-  the llm-eval server use mock LLMs.
+- **Source of truth: `src/lib/interviews/labStatus.ts`.** All labs with a page passed their own tests on 2026-12-22. The file
+  lists those with a caveat: what is simulated, or has never run.
+- 11 AI labs are being rebuilt and have no page (`src/lib/live/hidden.mjs`). Links to them lead to their code.
+- `kv-cache` is a store like Redis, **not** an LLM KV cache. That one is in llm-inference.
+- Some drills use the code before the rewrite, because it has real bugs. They name the commit: `bfab312`.
 - **Measured numbers you may cite** (Apple M1 Ultra, 2026-10-11): GPT-2 INT4 weight error 10.5% with one
   scale per 32 weights vs 74.3% per-tensor (model-quantizer); quantizing all GPT-2 weights 0.36 s INT4 /
   0.19 s INT8; MiniLM-L6 vs L12 matched-pair cosine distance 0.49 and neighbour overlap@10 0.65
