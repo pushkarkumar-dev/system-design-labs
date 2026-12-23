@@ -1,32 +1,26 @@
 package dev.pushkar.cicd;
 
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.web.client.RestClient;
 
-/**
- * Auto-configuration that wires the CI/CD engine client into the Spring context.
- *
- * This is the Spring Boot equivalent of the Go Executor struct:
- *   - Executor.Run(pipeline) → CicdClient.run(pipeline)
- *   - Per-step context timeout → cicd.default-timeout-seconds
- *   - Parallel stage steps → cicd.max-parallel-steps
- *
- * Spring's @Async + virtual threads (Java 21+) replace goroutines for
- * concurrent step execution inside a stage. The structural pattern is
- * identical: fan out, collect results, cancel on first failure.
- */
-@Configuration
+import java.net.http.HttpClient;
+import java.time.Duration;
+
+/** Gives an application a {@link CicdClient}. Spring Boot finds this class in AutoConfiguration.imports. */
+@AutoConfiguration
 @EnableConfigurationProperties(CicdProperties.class)
 public class CicdAutoConfiguration {
 
-    /**
-     * Expose the CicdClient as a bean so services can inject it with @Autowired.
-     * The RestClient inside uses Spring's default connection pool (HttpClient 5),
-     * which corresponds to Go's net/http Transport with keep-alives.
-     */
     @Bean
-    public CicdClient cicdClient(CicdProperties properties) {
-        return new CicdClient(properties);
+    @ConditionalOnMissingBean
+    CicdClient cicdClient(RestClient.Builder builder, CicdProperties props) {
+        // with the default client, a runner that hangs ends as "Error while extracting response"
+        var calls = new JdkClientHttpRequestFactory(HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build());
+        calls.setReadTimeout(props.timeout());   // without it, a runner that hangs would block our thread for ever
+        return new CicdClient(builder.baseUrl(props.runnerUrl()).requestFactory(calls).build());
     }
 }

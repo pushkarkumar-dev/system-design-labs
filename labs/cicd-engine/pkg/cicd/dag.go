@@ -2,112 +2,86 @@ package cicd
 
 import "fmt"
 
-// Stage groups steps that run in parallel.
-// DependsOn lists stage names that must complete before this stage starts.
-type Stage struct {
-	Name      string
-	Steps     []Step
-	DependsOn []string
-}
-
-// PipelineConfig is a named collection of stages forming a DAG.
-// Stages are executed in topological order derived from DependsOn edges.
-type PipelineConfig struct {
-	Name   string
-	Stages []Stage
-}
-
-// ValidateDAG checks that the stage dependency graph contains no cycles.
-// Returns an error describing the cycle if one is found.
-func ValidateDAG(stages []Stage) error {
-	// Build adjacency list: name → Stage
-	stageMap := make(map[string]*Stage, len(stages))
-	for i := range stages {
-		stageMap[stages[i].Name] = &stages[i]
+// ValidateDAG finds names that are used twice, needs that do not exist, and
+// steps that wait for each other in a circle.
+func ValidateDAG(steps []Step) error {
+	byName := make(map[string]Step, len(steps))
+	for _, step := range steps {
+		if step.Name == "" {
+			return fmt.Errorf("a step has no name")
+		}
+		if _, twice := byName[step.Name]; twice {
+			return fmt.Errorf("two steps have the name %q", step.Name)
+		}
+		byName[step.Name] = step
 	}
 
-	// DFS with three states: 0=unvisited, 1=in-progress, 2=done
-	state := make(map[string]int, len(stages))
-
-	var dfs func(name string) error
-	dfs = func(name string) error {
+	// A step is unseen, open (we are looking at what it needs) or done. Whoever
+	// meets an open step again has walked in a circle.
+	const unseen, open, done = 0, 1, 2
+	state := make(map[string]int, len(steps))
+	var visit func(name string) error
+	visit = func(name string) error {
 		switch state[name] {
-		case 2:
-			return nil // already fully processed
-		case 1:
-			return fmt.Errorf("cycle detected: stage %q is part of a dependency cycle", name)
+		case done:
+			return nil
+		case open:
+			return fmt.Errorf("cycle: step %q waits for itself", name)
 		}
-		state[name] = 1
-		s, ok := stageMap[name]
-		if !ok {
-			return fmt.Errorf("stage %q references unknown dependency %q", name, name)
-		}
-		for _, dep := range s.DependsOn {
-			if _, exists := stageMap[dep]; !exists {
-				return fmt.Errorf("stage %q depends on unknown stage %q", name, dep)
+		state[name] = open
+		for _, need := range byName[name].Needs {
+			if _, exists := byName[need]; !exists {
+				return fmt.Errorf("step %q needs %q, which does not exist", name, need)
 			}
-			if err := dfs(dep); err != nil {
+			if err := visit(need); err != nil {
 				return err
 			}
 		}
-		state[name] = 2
+		state[name] = done
 		return nil
 	}
-
-	for _, s := range stages {
-		if err := dfs(s.Name); err != nil {
+	for _, step := range steps {
+		if err := visit(step.Name); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// TopoSort returns stage names in a valid execution order using Kahn's algorithm.
-// Stages with no dependencies run first; dependents follow when their deps are done.
-// Returns an error if ValidateDAG was not called first and a cycle is present.
-func TopoSort(stages []Stage) ([]string, error) {
-	if err := ValidateDAG(stages); err != nil {
+// TopoSort puts the steps in an order in which every step comes after the
+// steps that it needs. It is Kahn's algorithm: again and again, take a step
+// that waits for nothing any more.
+func TopoSort(steps []Step) ([]Step, error) {
+	if err := ValidateDAG(steps); err != nil {
 		return nil, err
 	}
-
-	// Build in-degree count and adjacency list (dep → dependents).
-	inDegree := make(map[string]int, len(stages))
-	dependents := make(map[string][]string, len(stages))
-
-	for _, s := range stages {
-		if _, ok := inDegree[s.Name]; !ok {
-			inDegree[s.Name] = 0
+	waitsFor := make(map[string]int, len(steps)) // how many needs are not done
+	neededBy := make(map[string][]Step, len(steps))
+	var free []Step
+	for _, step := range steps {
+		waitsFor[step.Name] = len(step.Needs)
+		for _, need := range step.Needs {
+			neededBy[need] = append(neededBy[need], step)
 		}
-		for _, dep := range s.DependsOn {
-			inDegree[s.Name]++
-			dependents[dep] = append(dependents[dep], s.Name)
+		if len(step.Needs) == 0 {
+			free = append(free, step)
 		}
 	}
 
-	// Kahn's algorithm: start with all zero-in-degree stages.
-	queue := make([]string, 0, len(stages))
-	for _, s := range stages {
-		if inDegree[s.Name] == 0 {
-			queue = append(queue, s.Name)
-		}
-	}
-
-	order := make([]string, 0, len(stages))
-	for len(queue) > 0 {
-		curr := queue[0]
-		queue = queue[1:]
-		order = append(order, curr)
-
-		for _, dep := range dependents[curr] {
-			inDegree[dep]--
-			if inDegree[dep] == 0 {
-				queue = append(queue, dep)
+	order := make([]Step, 0, len(steps))
+	for len(free) > 0 {
+		step := free[0]
+		free = free[1:]
+		order = append(order, step)
+		for _, next := range neededBy[step.Name] {
+			waitsFor[next.Name]--
+			if waitsFor[next.Name] == 0 {
+				free = append(free, next)
 			}
 		}
 	}
-
-	if len(order) != len(stages) {
-		return nil, fmt.Errorf("cycle detected during topological sort")
+	if len(order) != len(steps) {
+		return nil, fmt.Errorf("a cycle: only %d of %d steps can start", len(order), len(steps))
 	}
 	return order, nil
 }

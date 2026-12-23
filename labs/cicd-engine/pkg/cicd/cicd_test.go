@@ -1,358 +1,503 @@
-package cicd
+package cicd_test
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/pushkar1005/system-design-labs/labs/cicd-engine/pkg/cicd"
 )
 
-// ── v0: Sequential Executor tests ────────────────────────────────────────────
+// shop is the example without its breaks: they are there for people who watch.
+func shop(t *testing.T) cicd.Pipeline {
+	t.Helper()
+	data, err := os.ReadFile("../../examples/shop.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p cicd.Pipeline
+	if err := json.Unmarshal(data, &p); err != nil {
+		t.Fatal(err)
+	}
+	for i := range p.Steps {
+		p.Steps[i].Command = strings.TrimPrefix(p.Steps[i].Command, "sleep 0.2; ")
+	}
+	return p
+}
 
-// TestSequentialOrder verifies that steps execute in declaration order.
-func TestSequentialOrder(t *testing.T) {
-	pipeline := Pipeline{
-		Name: "order-test",
-		Steps: []Step{
-			{Name: "first", Command: "echo first"},
-			{Name: "second", Command: "echo second"},
-			{Name: "third", Command: "echo third"},
-		},
-	}
-	e := &Executor{}
-	result := e.Run(pipeline)
-	if result.Status != PipelinePassed {
-		t.Fatalf("expected passed, got %s", result.Status)
-	}
-	if len(result.Steps) != 3 {
-		t.Fatalf("expected 3 step results, got %d", len(result.Steps))
-	}
-	for i, sr := range result.Steps {
-		if sr.Status != StatusPassed {
-			t.Errorf("step[%d] %q: expected passed, got %s", i, sr.StepName, sr.Status)
+// edit changes one file of one step, like a push.
+func edit(p *cicd.Pipeline, step, file, old, new string) {
+	for i := range p.Steps {
+		if p.Steps[i].Name == step {
+			files := map[string]string{}
+			for name, content := range p.Steps[i].Files {
+				files[name] = content
+			}
+			if !strings.Contains(files[file], old) {
+				panic("nothing to edit in " + step)
+			}
+			files[file] = strings.Replace(files[file], old, new, 1)
+			p.Steps[i].Files = files
 		}
 	}
 }
 
-// TestStepFailureSkipsRemaining verifies that failure marks remaining steps Skipped.
-func TestStepFailureSkipsRemaining(t *testing.T) {
-	pipeline := Pipeline{
-		Name: "fail-test",
-		Steps: []Step{
-			{Name: "ok", Command: "echo ok"},
-			{Name: "fail", Command: "exit 1"},
-			{Name: "should-skip", Command: "echo skipped"},
-		},
-	}
-	e := &Executor{}
-	result := e.Run(pipeline)
-	if result.Status != PipelineFailed {
-		t.Fatalf("expected failed, got %s", result.Status)
-	}
-	if result.Steps[1].Status != StatusFailed {
-		t.Errorf("step[1]: expected failed, got %s", result.Steps[1].Status)
-	}
-	if result.Steps[2].Status != StatusSkipped {
-		t.Errorf("step[2]: expected skipped, got %s", result.Steps[2].Status)
-	}
-}
-
-// TestTimeoutKillsStep verifies that a step exceeding its timeout is marked Failed.
-func TestTimeoutKillsStep(t *testing.T) {
-	pipeline := Pipeline{
-		Name: "timeout-test",
-		Steps: []Step{
-			{Name: "slow", Command: "sleep 5", Timeout: 100 * time.Millisecond},
-		},
-	}
-	e := &Executor{}
-	result := e.Run(pipeline)
-	if result.Steps[0].Status != StatusFailed {
-		t.Errorf("expected failed (timeout), got %s", result.Steps[0].Status)
-	}
-}
-
-// TestEnvVarsPassedToSubprocess verifies that step Env overrides are visible in the command.
-func TestEnvVarsPassedToSubprocess(t *testing.T) {
-	pipeline := Pipeline{
-		Name: "env-test",
-		Steps: []Step{
-			{
-				Name:    "echo-env",
-				Command: "echo $CICD_TEST_VAR",
-				Env:     map[string]string{"CICD_TEST_VAR": "hello-cicd"},
-			},
-		},
-	}
-	e := &Executor{}
-	result := e.Run(pipeline)
-	if result.Status != PipelinePassed {
-		t.Fatalf("expected passed, got %s", result.Status)
-	}
-	if !strings.Contains(result.Steps[0].Stdout, "hello-cicd") {
-		t.Errorf("expected stdout to contain 'hello-cicd', got %q", result.Steps[0].Stdout)
-	}
-}
-
-// TestExitCodeCaptured verifies that non-zero exit codes are recorded.
-func TestExitCodeCaptured(t *testing.T) {
-	pipeline := Pipeline{
-		Name: "exitcode-test",
-		Steps: []Step{
-			{Name: "exit-42", Command: "exit 42"},
-		},
-	}
-	e := &Executor{}
-	result := e.Run(pipeline)
-	if result.Steps[0].ExitCode != 42 {
-		t.Errorf("expected exit code 42, got %d", result.Steps[0].ExitCode)
-	}
-}
-
-// TestStderrCaptured verifies that stderr output is recorded separately from stdout.
-func TestStderrCaptured(t *testing.T) {
-	pipeline := Pipeline{
-		Name: "stderr-test",
-		Steps: []Step{
-			{Name: "stderr-step", Command: "echo error-msg >&2"},
-		},
-	}
-	e := &Executor{}
-	result := e.Run(pipeline)
-	if result.Status != PipelinePassed {
-		t.Fatalf("expected passed, got %s", result.Status)
-	}
-	if !strings.Contains(result.Steps[0].Stderr, "error-msg") {
-		t.Errorf("expected stderr to contain 'error-msg', got %q", result.Steps[0].Stderr)
-	}
-}
-
-// TestEmptyPipelineSucceeds verifies that a pipeline with no steps passes immediately.
-func TestEmptyPipelineSucceeds(t *testing.T) {
-	e := &Executor{}
-	result := e.Run(Pipeline{Name: "empty"})
-	if result.Status != PipelinePassed {
-		t.Errorf("expected passed for empty pipeline, got %s", result.Status)
-	}
-	if len(result.Steps) != 0 {
-		t.Errorf("expected 0 step results, got %d", len(result.Steps))
-	}
-}
-
-// ── v1: DAG + ParallelExecutor tests ─────────────────────────────────────────
-
-// TestDAGTopologicalOrder verifies that stages respect dependency ordering.
-func TestDAGTopologicalOrder(t *testing.T) {
-	config := PipelineConfig{
-		Name: "dag-order",
-		Stages: []Stage{
-			{Name: "test", Steps: []Step{{Name: "t", Command: "echo test"}}, DependsOn: []string{"build"}},
-			{Name: "build", Steps: []Step{{Name: "b", Command: "echo build"}}},
-		},
-	}
-	pe := NewParallelExecutor()
-	results, err := pe.Run(config)
+func run(t *testing.T, engine cicd.Engine, p cicd.Pipeline) cicd.Report {
+	t.Helper()
+	report, err := engine.Run(context.Background(), p)
 	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if len(results) != 2 {
-		t.Fatalf("expected 2 stage results, got %d", len(results))
+	return report
+}
+
+// one runs a pipeline of a single command.
+func one(t *testing.T, step cicd.Step) cicd.Result {
+	t.Helper()
+	step.Name = "one"
+	return run(t, cicd.NewSequential(cicd.Shell), cicd.Pipeline{Steps: []cicd.Step{step}}).Steps[0]
+}
+
+// ran lists the steps that really ran: not from the cache, and not skipped.
+func ran(r cicd.Report) (names []string) {
+	for _, step := range r.Steps {
+		if !step.Cached && step.Status != cicd.Skipped {
+			names = append(names, step.Step)
+		}
 	}
-	// build must run before test
-	if results[0].StageName != "build" {
-		t.Errorf("expected build first, got %s", results[0].StageName)
+	return names
+}
+
+func status(r cicd.Report) (all string) {
+	for _, step := range r.Steps {
+		all += step.Step + " " + string(step.Status) + ", "
 	}
-	if results[1].StageName != "test" {
-		t.Errorf("expected test second, got %s", results[1].StageName)
+	return strings.TrimSuffix(all, ", ")
+}
+
+func same(a []string, b ...string) bool { return fmt.Sprint(a) == fmt.Sprint(b) }
+
+// fake is an Exec without a shell. Its output is made of the results it needs.
+type fake struct {
+	mu      sync.Mutex
+	log     []string // "start x" and "end x"
+	running int
+	most    int
+	fails   string
+	wait    func(ctx context.Context, step string)
+}
+
+func (f *fake) exec(ctx context.Context, step cicd.Step, needs map[string]string) cicd.Result {
+	f.mu.Lock()
+	f.log = append(f.log, "start "+step.Name)
+	f.running++
+	f.most = max(f.most, f.running)
+	f.mu.Unlock()
+	if f.wait != nil {
+		f.wait(ctx, step.Name)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.running--
+	f.log = append(f.log, "end "+step.Name)
+	if step.Name == f.fails {
+		return cicd.Result{Step: step.Name, Status: cicd.Failed, Exit: 1}
+	}
+	if ctx.Err() != nil {
+		return cicd.Result{Step: step.Name, Status: cicd.Cancelled, Exit: -1}
+	}
+	return cicd.Result{Step: step.Name, Status: cicd.Passed, Output: fmt.Sprint(step.Name, step.Command, step.Files, needs)}
+}
+
+func (f *fake) at(event string) int {
+	for i, line := range f.log {
+		if line == event {
+			return i
+		}
+	}
+	return -1
+}
+
+// ── the graph ───────────────────────────────────────────────────────────────
+
+func TestOrderPutsNeedsFirst(t *testing.T) {
+	order, err := cicd.TopoSort([]cicd.Step{
+		{Name: "deploy", Needs: []string{"build", "test"}},
+		{Name: "test", Needs: []string{"build"}},
+		{Name: "build"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, step := range order {
+		names = append(names, step.Name)
+	}
+	if !same(names, "build", "test", "deploy") {
+		t.Errorf("order %v", names)
 	}
 }
 
-// TestCycleDetectionReturnsError verifies that a cyclic dependency graph is rejected.
-func TestCycleDetectionReturnsError(t *testing.T) {
-	stages := []Stage{
-		{Name: "a", DependsOn: []string{"b"}},
-		{Name: "b", DependsOn: []string{"a"}},
-	}
-	if err := ValidateDAG(stages); err == nil {
-		t.Error("expected cycle error, got nil")
+func TestABadGraphIsRefused(t *testing.T) {
+	for want, steps := range map[string][]cicd.Step{
+		"cycle":          {{Name: "a", Needs: []string{"c"}}, {Name: "b", Needs: []string{"a"}}, {Name: "c", Needs: []string{"b"}}},
+		"does not exist": {{Name: "a", Needs: []string{"nobody"}}},
+		"two steps":      {{Name: "a"}, {Name: "a"}},
+		"no name":        {{Command: "true"}},
+	} {
+		for _, engine := range []cicd.Engine{
+			cicd.NewSequential(cicd.Shell), cicd.NewParallel(cicd.Shell, 3), cicd.NewCached(cicd.Shell, 3),
+		} {
+			if _, err := engine.Run(context.Background(), cicd.Pipeline{Steps: steps}); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%T: want an error with %q, got %v", engine, want, err)
+			}
+		}
 	}
 }
 
-// TestParallelStepsInSameStage verifies that steps within one stage run concurrently.
-func TestParallelStepsInSameStage(t *testing.T) {
-	// Each step sleeps 200ms; if sequential, total > 600ms. If parallel, total ≈ 200ms.
-	config := PipelineConfig{
-		Name: "parallel-steps",
-		Stages: []Stage{
-			{
-				Name: "concurrent",
-				Steps: []Step{
-					{Name: "s1", Command: "sleep 0.2"},
-					{Name: "s2", Command: "sleep 0.2"},
-					{Name: "s3", Command: "sleep 0.2"},
-				},
-			},
-		},
+// ── one step ────────────────────────────────────────────────────────────────
+
+func TestAStepSeesItsFilesItsEnvAndWhatItNeeds(t *testing.T) {
+	t.Setenv("SECRET", "of the runner")
+	report := run(t, cicd.NewSequential(cicd.Shell), cicd.Pipeline{Steps: []cicd.Step{
+		{Name: "flour", Command: "echo flour"},
+		{Name: "bread", Needs: []string{"flour"}, Files: map[string]string{"in/water": "water\n"}, Env: map[string]string{"SALT": "salt"},
+			Command: `cat needs/flour in/water; echo "$SALT [$SECRET]"; echo hot >&2; ls`},
+	}})
+	bread := report.Steps[1]
+	if want := "flour\nwater\nsalt []\nin\nneeds\n"; bread.Output != want || bread.Log != "hot\n" || bread.Status != cicd.Passed {
+		t.Errorf("%+v, want %q", bread, want)
 	}
-	pe := NewParallelExecutor()
+}
+
+func TestAFailureKeepsTheExitCodeAndTheLog(t *testing.T) {
+	got := one(t, cicd.Step{Command: "echo half; echo no >&2; exit 42"})
+	if got.Status != cicd.Failed || got.Exit != 42 || got.Log != "no\n" || got.Output != "half\n" {
+		t.Errorf("%+v", got)
+	}
+}
+
+func TestAStepCannotWriteOutsideOfItsFolder(t *testing.T) {
+	got := one(t, cicd.Step{Command: "true", Files: map[string]string{"../outside": "x"}})
+	if got.Status != cicd.Failed || !strings.Contains(got.Log, "outside of the folder") {
+		t.Errorf("%+v", got)
+	}
+}
+
+// ends waits until the program whose number is in the file is gone. A program
+// that was killed needs a moment for that.
+func ends(t *testing.T, file string) bool {
+	t.Helper()
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(data)))
+	for i := 0; i < 1000; i++ {
+		if syscall.Kill(pid, 0) != nil {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
+// Before the fix, only the shell was killed, and the step ended after 30 s.
+func TestTheTimeLimitStopsWhatTheShellStarted(t *testing.T) {
+	pid := filepath.Join(t.TempDir(), "pid")
 	start := time.Now()
-	results, err := pe.Run(config)
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	got := one(t, cicd.Step{TimeoutMs: 200, Command: `sleep 30 & echo $! > "$PID"; wait; echo done`, Env: map[string]string{"PID": pid}})
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("it took %v", took)
 	}
-	if results[0].Status != PipelinePassed {
-		t.Errorf("expected stage passed, got %s", results[0].Status)
+	if got.Status != cicd.Failed || got.Exit != -1 || got.Log != "stopped after 200 ms\n" {
+		t.Errorf("%+v", got)
 	}
-	// Parallel execution should finish well under 500ms (3×200ms would be 600ms).
-	if elapsed > 500*time.Millisecond {
-		t.Errorf("parallel steps took too long: %v (expected < 500ms)", elapsed)
+	if !ends(t, pid) {
+		t.Error("the sleep still runs")
 	}
 }
 
-// TestFailFastCancelsSiblingSteps verifies that a failing step cancels siblings.
-func TestFailFastCancelsSiblingSteps(t *testing.T) {
-	config := PipelineConfig{
-		Name: "failfast",
-		Stages: []Stage{
-			{
-				Name: "mixed",
-				Steps: []Step{
-					{Name: "fail", Command: "exit 1"},
-					{Name: "slow", Command: "sleep 10"},
-				},
-			},
-		},
+func TestAProgramInTheBackgroundEndsWithTheStep(t *testing.T) {
+	pid := filepath.Join(t.TempDir(), "pid")
+	quiet := one(t, cicd.Step{Command: `sleep 30 >/dev/null 2>&1 & echo $! > "$PID"; echo ok`, Env: map[string]string{"PID": pid}})
+	if quiet.Status != cicd.Passed || quiet.Output != "ok\n" || !ends(t, pid) {
+		t.Errorf("%+v", quiet)
 	}
-	pe := NewParallelExecutor()
+	loud := one(t, cicd.Step{Command: `sleep 30 & echo $! > "$PID"; echo ok`, Env: map[string]string{"PID": pid}})
+	if loud.Status != cicd.Failed || !strings.Contains(loud.Log, "background") || !ends(t, pid) {
+		t.Errorf("%+v", loud)
+	}
+}
+
+// ── all versions ────────────────────────────────────────────────────────────
+
+func versions(exec cicd.Exec) map[string]cicd.Engine {
+	return map[string]cicd.Engine{
+		"v0": cicd.NewSequential(exec), "v1": cicd.NewParallel(exec, 3), "v2": cicd.NewCached(exec, 3),
+	}
+}
+
+func TestAllVersionsBuildTheSame(t *testing.T) {
+	want := run(t, cicd.NewSequential(cicd.Shell), shop(t))
+	for name, engine := range versions(cicd.Shell) {
+		got := run(t, engine, shop(t))
+		if got.Status != cicd.Passed {
+			t.Fatalf("%s: %+v", name, got)
+		}
+		for i := range got.Steps {
+			if got.Steps[i].Output != want.Steps[i].Output || got.Steps[i].Step != want.Steps[i].Step {
+				t.Errorf("%s: step %d is %+v, want %+v", name, i, got.Steps[i], want.Steps[i])
+			}
+		}
+	}
+	web := want.Steps[9]
+	if web.Step != "web" || !strings.Contains(web.Output, "bill()") || !strings.HasSuffix(web.Output, "<h1>Bread</h1>\n") {
+		t.Errorf("the page has %q", web.Output)
+	}
+}
+
+func TestAStepStartsAfterWhatItNeeds(t *testing.T) {
+	for _, name := range []string{"v0", "v1", "v2"} {
+		f := &fake{}
+		run(t, versions(f.exec)[name], shop(t))
+		for _, step := range shop(t).Steps {
+			for _, need := range step.Needs {
+				if f.at("end "+need) > f.at("start "+step.Name) {
+					t.Errorf("%s: %s started before %s was done", name, step.Name, need)
+				}
+			}
+		}
+	}
+}
+
+func TestAFailureSkipsTheRest(t *testing.T) {
+	for name, engine := range versions(cicd.Shell) {
+		p := shop(t)
+		edit(&p, "checkout", "checkout.sh", "- $(discount $1)", "")
+		got := run(t, engine, p)
+		want := "utils passed, styles passed, icons passed, prices passed, stock passed, users passed, cart passed, report passed, checkout failed, web skipped"
+		if got.Status != cicd.Failed || status(got) != want {
+			t.Errorf("%s: %s", name, status(got))
+		}
+		if log := got.Steps[8].Log; log != "got 1070, want 1016\n" {
+			t.Errorf("%s: checkout says %q", name, log)
+		}
+	}
+}
+
+func TestNothingToDoPasses(t *testing.T) {
+	for name, engine := range versions(cicd.Shell) {
+		if got := run(t, engine, cicd.Pipeline{Name: "empty"}); got.Status != cicd.Passed || len(got.Steps) != 0 {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
+
+func TestTheCallerCanStopARun(t *testing.T) {
+	for name, engine := range versions(cicd.Shell) {
+		ctx, stop := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		start := time.Now()
+		report, err := engine.Run(ctx, cicd.Pipeline{Steps: []cicd.Step{
+			{Name: "slow", Command: "sleep 30; echo done"}, {Name: "after", Needs: []string{"slow"}, Command: "echo after"},
+		}})
+		stop()
+		if err != nil || status(report) != "slow cancelled, after skipped" || report.Status != cicd.Cancelled || time.Since(start) > 10*time.Second {
+			t.Errorf("%s: %v, %s, %v", name, err, status(report), time.Since(start))
+		}
+	}
+}
+
+// ── v1 ──────────────────────────────────────────────────────────────────────
+
+// Before the fix, the stages ran one after the other, also when nothing
+// connected them.
+func TestV1StepsThatNeedNothingRunTogether(t *testing.T) {
+	var arrived sync.WaitGroup
+	arrived.Add(3)
+	all := make(chan struct{})
+	go func() { arrived.Wait(); close(all) }()
+	f := &fake{wait: func(_ context.Context, step string) {
+		arrived.Done()
+		select {
+		case <-all: // the other two are here too
+		case <-time.After(20 * time.Second):
+			t.Errorf("%s waited alone", step)
+		}
+	}}
+	run(t, cicd.NewParallel(f.exec, 3), cicd.Pipeline{Steps: []cicd.Step{{Name: "a"}, {Name: "b"}, {Name: "c"}}})
+}
+
+func TestV1HasNoMoreWorkersThanItSays(t *testing.T) {
+	f := &fake{wait: func(context.Context, string) { time.Sleep(time.Millisecond) }}
+	p := cicd.Pipeline{}
+	for i := 0; i < 50; i++ {
+		p.Steps = append(p.Steps, cicd.Step{Name: fmt.Sprint(i)})
+	}
+	if run(t, cicd.NewParallel(f.exec, 4), p); f.most > 4 {
+		t.Errorf("%d steps at the same time", f.most)
+	}
+}
+
+// Before the fix, a step that was stopped was called "failed", like the one
+// that broke, and whoever looked for the error opened the wrong log.
+func TestV1AFailureStopsTheOthersAndTheyAreCalledCancelled(t *testing.T) {
 	start := time.Now()
-	results, err := pe.Run(config)
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	report := run(t, cicd.NewParallel(cicd.Shell, 3), cicd.Pipeline{Steps: []cicd.Step{
+		{Name: "slow", Command: "sleep 30; echo done"},
+		{Name: "bad", Command: "exit 1"},
+		{Name: "after", Needs: []string{"slow"}, Command: "echo after"},
+	}})
+	if want := "slow cancelled, bad failed, after skipped"; status(report) != want || report.Status != cicd.Failed {
+		t.Errorf("%s, want %s", status(report), want)
 	}
-	if results[0].Status != PipelineFailed {
-		t.Errorf("expected stage failed, got %s", results[0].Status)
-	}
-	// The sleep 10 step should be cancelled quickly, not run for 10 seconds.
-	if elapsed > 3*time.Second {
-		t.Errorf("fail-fast did not cancel siblings: elapsed %v", elapsed)
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("it took %v", took)
 	}
 }
 
-// TestStageDependencyRespected verifies that a stage only runs after its dependency completes.
-func TestStageDependencyRespected(t *testing.T) {
-	config := PipelineConfig{
-		Name: "dependency-order",
-		Stages: []Stage{
-			{Name: "lint", Steps: []Step{{Name: "l", Command: "echo lint"}}},
-			{Name: "build", Steps: []Step{{Name: "b", Command: "echo build"}}, DependsOn: []string{"lint"}},
-			{Name: "deploy", Steps: []Step{{Name: "d", Command: "echo deploy"}}, DependsOn: []string{"build"}},
+// ── v2 ──────────────────────────────────────────────────────────────────────
+
+func TestV2OnlyRunsWhatCanHaveChanged(t *testing.T) {
+	for name, c := range map[string]struct {
+		push func(*cicd.Pipeline)
+		want []string
+	}{
+		"nothing": {func(*cicd.Pipeline) {}, nil},
+		"a page":  {func(p *cicd.Pipeline) { edit(p, "web", "index.html", "Bread", "Our bread") }, []string{"web"}},
+		// seven others need utils, directly or not
+		"a function in utils": {
+			func(p *cicd.Pipeline) { edit(p, "utils", "utils.sh", "tax()", "free() { echo 0; }\ntax()") },
+			[]string{"utils", "prices", "stock", "users", "cart", "report", "checkout", "web"},
 		},
-	}
-	pe := NewParallelExecutor()
-	results, err := pe.Run(config)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(results) != 3 {
-		t.Fatalf("expected 3 stage results, got %d", len(results))
-	}
-	names := []string{results[0].StageName, results[1].StageName, results[2].StageName}
-	if names[0] != "lint" || names[1] != "build" || names[2] != "deploy" {
-		t.Errorf("unexpected stage order: %v", names)
-	}
-}
-
-// ── v2: Artifact cache tests ──────────────────────────────────────────────────
-
-// TestCacheHitSkipsStep verifies that a warm cache skips step execution.
-func TestCacheHitSkipsStep(t *testing.T) {
-	cache := NewArtifactCache()
-	store := NewArtifactStore()
-	ce := NewCachableExecutor(cache, store)
-
-	step := Step{Name: "build", Command: "echo output"}
-	inputHash := HashBytes([]byte("unchanged-input"))
-	key := ComputeCacheKey(step, inputHash)
-
-	// Pre-populate the cache.
-	artifact, _ := store.Upload("build", "", []byte("cached-output"))
-	cache.Put(key, artifact)
-
-	pipeline := Pipeline{Name: "cached", Steps: []Step{step}}
-	result := ce.Run(pipeline, []string{inputHash})
-
-	if ce.Stats.CachedSteps.Load() != 1 {
-		t.Errorf("expected 1 cached step, got %d", ce.Stats.CachedSteps.Load())
-	}
-	if ce.Stats.BuiltSteps.Load() != 0 {
-		t.Errorf("expected 0 built steps, got %d", ce.Stats.BuiltSteps.Load())
-	}
-	if result.Status != PipelinePassed {
-		t.Errorf("expected passed, got %s", result.Status)
+		// the comment does not get into the result of utils
+		"a comment in utils": {func(p *cicd.Pipeline) { edit(p, "utils", "utils.sh", "in cents", "in cent") }, []string{"utils"}},
+		// the bug of the first version of this lab
+		"a command":  {func(p *cicd.Pipeline) { p.Steps[2].Command += "; echo '<!-- icons -->'" }, []string{"icons", "web"}},
+		"a variable": {func(p *cicd.Pipeline) { p.Steps[1].Env = map[string]string{"THEME": "dark"} }, []string{"styles"}},
+	} {
+		engine := cicd.NewCached(cicd.Shell, 3)
+		first := run(t, engine, shop(t))
+		p := shop(t)
+		c.push(&p)
+		second := run(t, engine, p)
+		if got := ran(second); !same(got, c.want...) || second.Status != cicd.Passed {
+			t.Errorf("%s: %v ran, want %v", name, got, c.want)
+		}
+		if name == "nothing" {
+			for i := range first.Steps {
+				if !second.Steps[i].Cached || second.Steps[i].Output != first.Steps[i].Output {
+					t.Errorf("step %d came back as %+v", i, second.Steps[i])
+				}
+			}
+		}
 	}
 }
 
-// TestCacheMissRunsStep verifies that a cold cache executes the step.
-func TestCacheMissRunsStep(t *testing.T) {
-	cache := NewArtifactCache()
-	store := NewArtifactStore()
-	ce := NewCachableExecutor(cache, store)
-
-	step := Step{Name: "build", Command: "echo fresh-output"}
-	inputHash := HashBytes([]byte("new-input"))
-
-	pipeline := Pipeline{Name: "uncached", Steps: []Step{step}}
-	result := ce.Run(pipeline, []string{inputHash})
-
-	if ce.Stats.BuiltSteps.Load() != 1 {
-		t.Errorf("expected 1 built step, got %d", ce.Stats.BuiltSteps.Load())
-	}
-	if ce.Stats.CachedSteps.Load() != 0 {
-		t.Errorf("expected 0 cached steps, got %d", ce.Stats.CachedSteps.Load())
-	}
-	if result.Status != PipelinePassed {
-		t.Errorf("expected passed, got %s", result.Status)
+// Rounding up looks right in utils: its own test uses 1000. Fay's bill in
+// checkout is a cent too high. Checkout has not changed, and it must run.
+func TestV2AMistakeInUtilsIsFoundInCheckout(t *testing.T) {
+	engine := cicd.NewCached(cicd.Shell, 3)
+	run(t, engine, shop(t))
+	p := shop(t)
+	edit(&p, "utils", "utils.sh", "$1 * 107 / 100", "($1 * 107 + 99) / 100")
+	got := run(t, engine, p)
+	want := "utils passed, styles passed, icons passed, prices passed, stock passed, users passed, cart passed, report passed, checkout failed, web skipped"
+	if status(got) != want || got.Steps[8].Log != "got 1017, want 1016\n" {
+		t.Errorf("%s\n%s", status(got), got.Steps[8].Log)
 	}
 }
 
-// TestSameContentDeduplicatedInStore verifies that identical content is stored only once.
-func TestSameContentDeduplicatedInStore(t *testing.T) {
-	store := NewArtifactStore()
-	content := []byte("identical build output")
-
-	a1, err := store.Upload("artifact-a", "", content)
-	if err != nil {
-		t.Fatalf("first upload: %v", err)
-	}
-	a2, err := store.Upload("artifact-b", "", content)
-	if err != nil {
-		t.Fatalf("second upload: %v", err)
-	}
-
-	if store.Len() != 1 {
-		t.Errorf("expected 1 artifact in store, got %d", store.Len())
-	}
-	if a1.SHA256 != a2.SHA256 {
-		t.Errorf("expected same SHA256: %s vs %s", a1.SHA256, a2.SHA256)
+// Before the fix, only the name of the old result came back, and the next step
+// had nothing to work with.
+func TestV2AStepWorksWithAResultFromTheCache(t *testing.T) {
+	engine := cicd.NewCached(cicd.Shell, 3)
+	build := cicd.Step{Name: "build", Command: "echo built"}
+	run(t, engine, cicd.Pipeline{Steps: []cicd.Step{build}})
+	got := run(t, engine, cicd.Pipeline{Steps: []cicd.Step{build, {Name: "ship", Needs: []string{"build"}, Command: "cat needs/build"}}})
+	if !got.Steps[0].Cached || got.Steps[1].Output != "built\n" {
+		t.Errorf("%+v", got)
 	}
 }
 
-// TestCacheKeyChangesWithEnvVarChange verifies that different env vars produce different keys.
-func TestCacheKeyChangesWithEnvVarChange(t *testing.T) {
-	step := Step{
-		Name:    "compile",
-		Command: "go build ./...",
-		Env:     map[string]string{"GOARCH": "amd64"},
+func TestV2AFailureIsNotRemembered(t *testing.T) {
+	f := &fake{fails: "a"}
+	engine := cicd.NewCached(f.exec, 1)
+	p := cicd.Pipeline{Steps: []cicd.Step{{Name: "a"}}}
+	run(t, engine, p)
+	f.fails = ""
+	if got := run(t, engine, p); got.Steps[0].Cached || got.Status != cicd.Passed {
+		t.Errorf("%+v", got)
 	}
-	input := HashBytes([]byte("source.go content"))
+}
 
-	key1 := ComputeCacheKey(step, input)
-
-	step.Env["GOARCH"] = "arm64"
-	key2 := ComputeCacheKey(step, input)
-
-	if key1 == key2 {
-		t.Error("expected different cache keys for different GOARCH env values")
+// Everything that the command can see is in the key, and nothing can pretend
+// to be something else.
+func TestKey(t *testing.T) {
+	step := cicd.Step{Name: "x", Command: "make", Env: map[string]string{"A": "1", "B": "2"}, Files: map[string]string{"f": "1"}}
+	needs := map[string]string{"utils": "1"}
+	keys := map[string]string{}
+	for name, change := range map[string]func(){
+		"nothing": func() {},
+		"command": func() { step.Command = "make -k" },
+		"env":     func() { step.Env = map[string]string{"A": "1", "B": "3"} },
+		// the first version of this lab gave this the same key as "nothing"
+		"env that looks like two": func() { step.Env = map[string]string{"A": "1\nenv:B=2"} },
+		"no env":                  func() { step.Env = nil },
+		"file":                    func() { step.Files = map[string]string{"f": "2"} },
+		"name of a file":          func() { step.Files = map[string]string{"g": "1"} },
+		"result":                  func() { needs = map[string]string{"utils": "2"} },
+		"name of a result":        func() { needs = map[string]string{"tools": "1"} },
+		"file instead of result": func() {
+			step.Files = map[string]string{"f": "1", "needs/utils": "1"}
+			needs = nil
+		},
+	} {
+		oldStep, oldNeeds := step, needs
+		change()
+		key := cicd.Key(step, needs)
+		if other, twice := keys[key]; twice {
+			t.Errorf("%q and %q have the same key", name, other)
+		}
+		keys[key] = name
+		step, needs = oldStep, oldNeeds
 	}
+	for i := 0; i < 100; i++ {
+		if keys[cicd.Key(step, needs)] != "nothing" {
+			t.Fatal("the same step got another key")
+		}
+	}
+	step.Name, step.TimeoutMs = "y", 5
+	if keys[cicd.Key(step, needs)] != "nothing" {
+		t.Error("the command cannot see its name or its time limit, so they do not belong into the key")
+	}
+}
+
+func TestV2ManyRunsAtOnce(t *testing.T) {
+	engine := cicd.NewCached((&fake{}).exec, 3)
+	want := run(t, engine, shop(t))
+	var all sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		all.Add(1)
+		go func() {
+			defer all.Done()
+			got, err := engine.Run(context.Background(), shop(t))
+			for i := range got.Steps {
+				got.Steps[i].Cached = false
+			}
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("%v: %+v", err, got)
+			}
+		}()
+	}
+	all.Wait()
 }
