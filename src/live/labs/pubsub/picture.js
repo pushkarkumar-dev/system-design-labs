@@ -141,6 +141,7 @@ function ledges(api, f, r, y) {
   const { g, pad, X, Y, U, fs } = api, G = f.G, wy = y + (G.narrow ? .86 : .92);
   if (r.id !== 'paper' && !r.items.some((m) => m.try > 0 && m.due > f.t && r.hands?.id !== m.id)) return;
   PAUSES.forEach((p, i) => {
+    if (G.narrow && r.dead.length && i === PAUSES.length - 1) return;   // on a phone the dead letters lie there
     const x = X(G.x1 - .55 - i * (G.narrow ? 1.05 : 1.1)), w = U(.8);
     g.strokeStyle = 'rgba(160,198,232,.55)'; g.lineWidth = 2; g.beginPath(); g.moveTo(x - w / 2, Y(wy + G.R * .8)); g.lineTo(x + w / 2, Y(wy + G.R * .8)); g.stroke();
     pad.words(`${p} s`, x + w / 2 + 2 * pad.k, Y(wy) + fs * .36, 600, Math.max(10.6, fs * .9), SOFT, 'left');

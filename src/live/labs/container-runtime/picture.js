@@ -99,7 +99,7 @@ export function createStage(canvas, { calm = false } = {}) {
   }
   /* the name of the computer, on the back wall */
   function hostName() {
-    const [x, y0, y1] = L.host, hacked = val('name', 'hacked') > .5; if (lost('host', !hacked)) { pad.burst(X(x), Y(y1), 22); pad.jolt(1); } words('host name', X(x), Y(y0), 500, fs * .9, SOFT, 'center');
+    const [x, y0, y1] = L.host, hacked = val('name', 'hacked') > .5; if (lost('host', !hacked)) { pad.burst(X(x), Y(y1), 22); pad.jolt(1); } if (!(pad.narrow && view.focus === 'name')) words('host name', X(x), Y(y0), 500, fs * .9, SOFT, 'center');
     font(700, fs * 1.15); const w = Math.max(g.measureText(view.host).width, g.measureText(NAME).width) + fs * 2, h = fs * 1.9;
     box(X(x) - w / 2, Y(y1) - h / 2, w, h, 5, hacked ? PINK : '#D5DEE6', 'rgba(6,11,17,.7)', 1.5);
     for (const d of [-1, 1]) { g.fillStyle = '#5A6E82'; g.beginPath(); g.arc(X(x) + d * (w / 2 - fs * .5), Y(y1), fs * .17, 0, 7); g.fill(); }
@@ -128,7 +128,7 @@ export function createStage(canvas, { calm = false } = {}) {
       if (lost(name, here > .5)) { pad.shatter(x + 6, ry + m + 2, w - 12, rh - 2 * m - 4, ry + rh + 20); pad.jolt(.7); }
       if (here > .02) {
         g.globalAlpha = here * (1 - .6 * dim); const letter = name === 'letter'; box(x + 6, ry + m + 2, w - 12, rh - 2 * m - 4, 3, letter ? '#EEF1F3' : '#B9C7D4', null);
-        if (letter) { const ew = Math.min(rh * .7, w * .2), eh = ew * .62, ex = x + 12, ey = ry + rh / 2 - eh / 2; box(ex, ey, ew, eh, 1.5, '#fff', '#5A6E82', 1.2); path([ex, ey], [ex + ew / 2, ey + eh * .6], [ex + ew, ey]); g.strokeStyle = '#5A6E82'; g.stroke(); }
+        if (letter) { const ew = Math.min(rh * .7, w * .2, pad.narrow ? 11 : 99), eh = ew * .62, ex = x + (pad.narrow ? 9 : 12), ey = ry + rh / 2 - eh / 2; box(ex, ey, ew, eh, 1.5, '#fff', '#5A6E82', 1.2); path([ex, ey], [ex + ew / 2, ey + eh * .6], [ex + ew, ey]); g.strokeStyle = '#5A6E82'; g.stroke(); }
         font(700, fs); g.textAlign = 'center'; g.fillStyle = INK; g.fillText(name, x + w * .58, ry + rh / 2 + fs * .36);
       } else { words('gone', x + w / 2, ry + rh / 2 + fs * .36, 700, fs, '#FFB4A6', 'center'); }
       g.globalAlpha = 1 - .6 * dim;
@@ -168,14 +168,15 @@ export function createStage(canvas, { calm = false } = {}) {
     g.save(); g.globalAlpha = a; g.translate(0, -(1 - a) * Y(.4));
     path([x, sy], [x + d, sy - d * .7], [x + w + d, sy - d * .7], [x + w, sy]); g.fillStyle = '#F2F5F7'; g.fill(); path([x + w, sy], [x + w + d, sy - d * .7], [x + w + d, sy + slab - d * .7], [x + w, sy + slab]); g.fillStyle = '#7C8C9C'; g.fill(); box(x, sy, w, slab, 2, '#C3CED8', 'rgba(16,25,35,.6)', 1.2);
     font(700, Math.max(10.5, fs * .92)); g.textAlign = 'center'; g.fillStyle = INK; g.fillText(two > .5 ? 'one image' : 'image', x + w / 2, sy + slab / 2 + fs * .33);
-    const fh = sy - top - Y(.1), gap = X(.07), sheet = (sx, sw, red, names, title) => {
+    const fh = sy - top - Y(.1), gap = X(.07), titles = [], sheet = (sx, sw, red, names, title) => {
       const tw = (sw - gap * 4) / 3; ['sh', 'motd', 'passwd'].forEach((f, i) => { const fx = sx + gap + i * (tw + gap), fy = sy - fh - Y(.02); box(fx, fy, tw, fh, 2.5, '#AEBCC9', 'rgba(16,25,35,.55)'); if (names) { font(700, Math.max(10.5, fs * .82)); g.textAlign = 'center'; g.fillStyle = INK; g.fillText(L.names[f], fx + tw / 2, fy + fh * .7); } });
       const gy = sy - fh - Y(.12); path([sx, sy - Y(.1)], [sx + sw, sy - Y(.1)], [sx + sw + d, gy], [sx + d, gy]); g.fillStyle = rgba(GLASS, .2); g.fill(); g.strokeStyle = rgba([225, 242, 255], .9); g.lineWidth = 1.5; g.stroke();
       if (red > .02) { g.strokeStyle = rgba(FAIL, red); g.lineWidth = Math.max(2, 3 * pad.k); g.lineCap = 'round'; for (let i = 0; i < 3; i++) { const fx = sx + gap + i * (tw + gap) + tw / 2, fy = sy - fh * .78, r = Math.min(tw, fh) * .26; g.beginPath(); g.moveTo(fx - r, fy - r * .8); g.lineTo(fx + r, fy + r * .8); g.moveTo(fx + r, fy - r * .8); g.lineTo(fx - r, fy + r * .8); g.stroke(); } g.lineCap = 'butt'; }
-      if (title) plate(title, sx + sw / 2 + d, gy - fs * .5, fs * .86, '#14283B', '#D6ECFF');
+      if (title) titles.push([title, sx + sw / 2 + d, gy - fs * .5]);
     };
     if (two > .5) { sheet(x, w / 2 - X(.04), marks, false, 'sheet 1'); sheet(x + w / 2 + X(.04), w / 2 - X(.04) - d, 0, false, 'sheet 2'); } else sheet(x, w - d, marks, true, 'sheet');
     if (view.focus === 'files') gold(x, top, w + d, Y(yb) - top);
+    for (const t of titles) plate(...t, fs * .86, '#14283B', '#D6ECFF');   // after the yellow frame, which runs through this place
     g.restore(); pad.hit('wipe', x, top, w, Y(yb) - top);
   }
   /* the small tank of the container, with its limit as a lid */

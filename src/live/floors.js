@@ -116,8 +116,9 @@ export function createStage(canvas, { calm = false, onlayout = null } = {}) {
   }
   function names(i) {
     const [name, sub] = view.floors[i], y = ys[i], c = floorOn[i] > .5 ? '#ECEEEF' : '#A2AEB9';
-    /* no room beside the records on a phone: the names stand on the front of the floors, and records pass in front of them */
-    if (narrow) { const t = thick(i), x = 12, at = !i ? y + 15 : i === 3 ? y + t + 15 : y + t * .5 + 4.3; font(700, 12.5); const w = g.measureText(name + ' ').width; words(name, x, at, 700, 12.5, c); if (sub && i < 3) words(sub, x + w + 3, at, 500, 12, floorOn[i] > .5 ? '#C3CDD6' : '#A9B4BF'); return; }
+    /* no room beside the records on a phone: the names stand on the front of the floors, and records pass in front of them.
+       A record that stops on its ride stays there for the whole step, so the name gives way */
+    if (narrow) { const hangs = i === 2 && view.lift && view.lift.lev < 3, t = thick(i), x = hangs && !view.lift.from ? X(view.lift.to) + 14 : 12, at = !i ? y + 15 : i === 3 ? y + t + 15 : y + t * .5 + 4.3; font(700, 12.5); const w = g.measureText(name + ' ').width; words(name, x, at, 700, 12.5, c); if (sub && i < 3 && !(hangs && view.lift.from)) words(sub, x + w + 3, at, 500, 12, floorOn[i] > .5 ? '#C3CDD6' : '#A9B4BF'); return; }
     const up = i ? plan().dy + 9 * k : 6 * k; words(name, 30 * k, y - up - (sub ? 18 * k : 8 * k), 750, 16 * k, c); if (sub) words(sub, 30 * k, y - up, 500, 13 * k, '#B4BEC8');
   }
 
@@ -187,7 +188,7 @@ export function createStage(canvas, { calm = false, onlayout = null } = {}) {
     if (c.hold > .02) { g.globalCompositeOperation = 'lighter'; light(glow.ask, x + 8 * s, y - h * .5, 12 * s, c.a * c.hold * (.75 + .25 * Math.sin(time * 3 + o.seed))); g.globalCompositeOperation = 'source-over'; }
     if (s > .5 || (narrow && s > .42)) {
       const fs = narrow ? 11.5 : 13 * k; g.globalAlpha = c.a; if (it.name && !narrow) words(it.name, x, ys[0] + 13 * k, 600, fs, c.mute > .5 ? '#A9B4BF' : '#E3E8EC', 'center');
-      const top = y - h - 21 * s; if (c.ok > .02 && c.lost < .5) { g.globalAlpha = Math.min(1, c.ok) * c.a; plate('OK', x, top, fs * c.ok, PAPER, INK); } if (c.lost > .02) { g.globalAlpha = Math.min(1, c.lost) * c.a; plate('lost', x, top, fs * c.lost, '#F3D6CF', '#51150A'); } if (c.mute > .02 && it.mute === 2) { g.globalAlpha = c.mute * c.a; plate('no answer', x, top, fs * .92, '#24313E', '#D5DCE2'); }
+      const top = y - h - 21 * s; if (c.ok > .02 && c.lost < .5) { g.globalAlpha = Math.min(1, c.ok) * c.a; plate('OK', x, top, fs * c.ok, PAPER, INK); } if (c.lost > .02) { g.globalAlpha = Math.min(1, c.lost) * c.a; plate('lost', x, top, fs * c.lost, '#F3D6CF', '#51150A'); } if (c.mute > .02 && it.mute === 2) { g.globalAlpha = c.mute * c.a; plate(narrow ? 'no OK' : 'no answer', x, top, fs * .92, '#24313E', '#D5DCE2'); }
     } g.globalAlpha = 1;
   }
 

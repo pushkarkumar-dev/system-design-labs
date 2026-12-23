@@ -73,7 +73,8 @@ export function sheet(s, room = {}) {
 
   /* pieces of a command on their way (v1): { k, text, at: 'app' | 'way' | 'buffer' | 'whole' } */
   for (const b of s.bytes || []) {
-    const spot = narrow ? { app: [.35, 2.12], way: [1.5, 2.3], buffer: [2.0, 2.5], second: [3.95, 2.5] } : { app: [2.6, 2.6], way: [4.1, 2.75], buffer: [4.9, 3.0], second: [6.85, 3.0] };
+    const behind = s.bytes.some((o) => o.at === 'buffer');
+    const spot = narrow ? { app: [.1, 2.44], way: behind ? [.1, 2.5] : [2.0, 2.44], buffer: [2.0, 2.5], second: [3.95, 2.5] } : { app: [2.6, 2.6], way: behind ? [2.95, 2.85] : [4.6, 2.75], buffer: [4.9, 3.0], second: [6.85, 3.0] };
     v.bricks.push({ k: b.k, at: spot[b.at], size: narrow ? [1.85, .42] : [1.9, .45], text: b.text, mono: true, tone: b.tone, solid: b.solid, big: .85, focus: b.focus });
   }
   if (s.buffer) v.labels.push({ k: 'buffer', at: narrow ? [2.0, 3.12] : [4.9, 3.62], text: s.buffer, align: 'left', size: .9, tone: 'plain' });

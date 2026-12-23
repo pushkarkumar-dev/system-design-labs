@@ -28,7 +28,7 @@ const draw = (s) => ({ narrow }) => {
   if (s.flag) labels.push({ k: 'flag', at: [x, narrow ? .24 : .3], text: s.flag, align: 'left', mono: true, tone: s.light === 'dark' ? 3 : 'plain' });
   if (s.have !== undefined) labels.push({ k: 'have', at: [x + w, narrow ? .24 : .3], value: s.have, show: (v) => `${many(v)} of ${s.of || 500}${narrow && !s.what ? '' : ` ${s.what || 'have it'}`}`, align: 'right', weight: 700, size: narrow ? 1 : 1.12, tone: s.both ? 'gold' : undefined });
   if (s.failed) labels.push({ k: 'failed', at: narrow ? [x + w, p.size[1] - .12] : [x + w - 3.5, .3], value: s.failed, show: (v) => `${many(v)} ${s.after ? 'after the switch' : 'failed orders'}`, align: 'right', tone: 'fail', weight: 700, size: narrow ? 1 : 1.12 });
-  if (s.note) labels.push({ k: 'note', at: [narrow ? x : p.lever[0], narrow ? p.size[1] - .12 : 6.6], text: s.note, align: narrow ? 'left' : 'center', tone: 'plain' });
+  if (s.note) labels.push({ k: 'note', at: [narrow ? .1 : p.lever[0], narrow ? p.lever[1] + 1.35 : 6.6], text: narrow ? s.note.replace(' seconds', ' s') : s.note, align: narrow ? 'left' : 'center', tone: 'plain' });
   return { size: p.size, stretch: [.7, 1.45], quick: s.quick, boxes, wires, labels, beams, marks, sends: s.sends || [], jolt: s.jolt, own: { ...s, p, narrow } };
 };
 

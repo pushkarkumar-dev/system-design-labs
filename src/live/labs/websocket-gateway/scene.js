@@ -69,7 +69,7 @@ export function look(shot, room, more = {}) {
   }
   if (shot.task) brick('u' + shot.task.key, { event: 'message', user: shot.task.user, text: shot.task.text }, upX(shot.task.user), P.door, { w: P.upw, text: shot.task.text });
   const waiting = {};
-  for (const m of shot.door.slice(0, 1)) labels.push({ k: 'waits', at: [upX(m.user), P.door + tube.bh + (P.narrow ? .14 : .18)], text: 'waits', size: .88, plate: true });
+  for (const m of shot.door.slice(0, 1)) labels.push({ k: 'waits', at: P.narrow ? [upX(m.user) + (PEOPLE.indexOf(m.user) < 2 ? 1 : -1) * (P.upw / 2 + .46), P.door + tube.bh * .5 + .1] : [upX(m.user), P.door + tube.bh + .18], text: 'waits', size: .88, plate: true });
   for (const m of shot.door) { const k = waiting[m.user] = (waiting[m.user] ?? (shot.task && shot.task.user === m.user ? 1 : 0)) + 1; brick('u' + m.key, { event: 'message', user: m.user, text: m.text }, upX(m.user), P.door - (k - 1) * tube.slot, { w: P.upw, text: m.text }); }
 
   /* the copies: on the cart, in a tube, at the mouth of the line, and on the way down */
@@ -96,9 +96,9 @@ export function look(shot, room, more = {}) {
   }
   /* what did not fit drops beside the tube */
   for (const { user, event } of more.lost || []) {
-    const l = linesOf(shot, user).at(-1); if (!l) continue; const x = tubeX(shot, P, l) - (P.narrow ? .5 : 1.3), y = slotY(0) + .05;
+    const l = linesOf(shot, user).at(-1); if (!l) continue; const x = tubeX(shot, P, l) - (P.narrow ? .94 : 1.3), y = slotY(P.narrow ? 1 : 0) + .05;
     brick(`x${event.id}:${l.id}`, event, x, y, { w: P.upw, more: { hurt: true, from: 'u' + event.key } });
-    labels.push({ k: 'lost' + l.id, at: [x, y + tube.bh + (P.narrow ? .14 : .2)], text: 'lost', size: .9, plate: true, tone: 'bad' });
+    labels.push({ k: 'lost' + l.id, at: [x, y + tube.bh + (P.narrow ? .32 : .2)], text: 'lost', size: .9, plate: true, tone: 'bad' });
   }
 
   /* the shelf of v3: the last messages with their numbers */

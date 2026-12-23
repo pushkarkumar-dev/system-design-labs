@@ -89,7 +89,7 @@ function shelf(api, o) {
   g.fillStyle = node.down ? '#1C1517' : '#1B2C3D'; g.fillRect(r.x, r.y, r.w, h);
   g.fillStyle = node.down ? rgba(FAIL, .8) : 'rgba(150,184,218,.45)'; g.fillRect(r.x, r.y, r.w, 1.5 * Math.max(1, k));
   /* its name stands on the front of the plank */
-  words(node.down ? `node ${node.no} is down` : `node ${node.no}`, r.x + 6 * k, r.y + h * .5 + fs * .36, 700, fs * .94, node.down ? rgba(FAIL) : SOFT);
+  words(node.down ? `node ${node.no}${pad.narrow ? '' : ' is'} down` : `node ${node.no}`, pad.narrow ? r.x + r.w - 5 : r.x + 6 * k, r.y + h * .5 + fs * .36, 700, fs * .94, node.down ? rgba(FAIL) : SOFT, pad.narrow ? 'right' : 'left');
   g.globalAlpha = 1;
 }
 function card(api, o) {

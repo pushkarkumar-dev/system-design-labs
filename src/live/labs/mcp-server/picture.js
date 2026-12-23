@@ -27,7 +27,7 @@ export const scene = (s) => ({ narrow }) => {
   s.gpus.forEach((g, i) => put('g' + i, L.gpu(i), { gpu: { ...g, n: i + 1, dim: !!s.dim && !g.test } }));
   const cols = s.cols || [{ jobs: s.jobs }];
   cols.forEach((col, c) => col.jobs.forEach(([name, run, hours, gone, wait], i) => {
-    const b = L.jobs(i), box = cols.length > 1 ? (narrow ? [b[0], 2.72 + c * 1.62 + i * .76, b[2], .72] : [b[0], 3.3 + c * 1.78 + i * .82, b[2], .76]) : b;
+    const b = L.jobs(i), box = cols.length > 1 ? (narrow ? [b[0], 2.72 + c * 1.62 + i, b[2], i ? .6 : .97] : [b[0], 3.3 + c * 1.78 + i * .82, b[2], .76]) : b;
     put(`job${s.round || 0}-${c}-${name}`, box, { job: { name, run, hours, gone, wait: wait || 0, small: cols.length > 1, hue: i, title: cols.length > 1 && !i ? (narrow ? col.short : col.title) : null, dim: !!s.dim } });
   }));
   /* ---------- the programs, and the way to each of them ---------- */
@@ -57,6 +57,7 @@ export const scene = (s) => ({ narrow }) => {
     if (m.web) pts = [[L.web[0] + L.web[2] * .6, L.web[1]], [x1 - (narrow ? .9 : 1.6), L.web[1] - .9], [x1, chipY(m.chip || 0) + L.chipH * .2]];
     else if (!v) pts = pts.map(([x, y]) => [x, y + (m.back ? .23 : -.23)]);
     else if (m.back) pts = narrow ? pts.map(([x, y]) => [x, y + .5]) : [pts[0], [pts[1][0], pts[1][1] + .42], pts[2]];
+    if (narrow && (v ? m.end && m.stamp && !m.back : m.back && m.wait)) pts = pts.map(([x, y]) => [x, y + (v ? -.62 : .56)]);   // two at a time: one above the other
     if (m.back) pts = [pts[2], pts[1], pts[0]];
     put('msg' + m.k, [pts[0][0], pts[0][1], .01, .01], { msg: { ...m, pts, text: narrow && m.short !== undefined ? m.short : m.text, end: narrow && !m.back && m.end ? m.end * .74 : m.end } });
   }

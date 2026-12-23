@@ -93,7 +93,7 @@ export const shop = (s) => (room) => {
     if (!s.asked.rows.length) v.labels.push({ k: 'none', at: [x, y + .66], text: 'no row', align: 'left', tone: 'fail' });
   }
   if (z.mia) v.boxes.push({ k: 'mia', at: z.mia, kind: 'person', size: .84, act: .2, dim: s.dead });
-  if (s.say) v.marks.push({ k: 'say' + s.say, to: z.mia ? [z.mia[0], z.mia[1] - 1.02] : [z.size[0] / 2, z.out[1] + 1.02], text: s.say, tone: s.tone || 'plain', side: 'top' });
+  if (s.say) v.marks.push({ k: 'say' + s.say, to: z.mia ? [z.mia[0], z.mia[1] - 1.02] : [z.size[0] / 2, z.out[1] + (s.asked ? 1.62 : 1.02)], text: s.say, tone: s.tone || 'plain', side: 'top' });
   return v;
 };
 

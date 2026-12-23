@@ -66,12 +66,12 @@ export function createStage(canvas, o) {
     const z = clamp(14 * k, 11.5, 19); pad.font(700, z, MONO); const tw = g.measureText(word).width + z, fall = ease(clamp(t / .28, 0, 1)), ty = y - R - z * 1.05 - (1 - fall) * z * 1.6; g.globalAlpha = fall; g.fillStyle = PINK; g.beginPath(); g.roundRect(x - tw / 2, ty - z * .8, tw, z * 1.6, 4); g.fill(); g.fillStyle = BLOOD; g.textAlign = 'center'; g.fillText(word, x, ty + z * .36); g.globalAlpha = 1;
   }
   /* the thief's copy of the table: it slides away from the wall */
-  function loot(api, P, narrow, s) {
+  function loot(api, P, narrow, s, counted) {
     const { g, pad } = api; if (!s.loot || (narrow && s.guess)) return; const [lx, ly, lw, lh] = P.loot, [wx, wy, ww, wh] = P.wall, p = ease(clamp((since(pad, 'loot', s.loot) - .35) / 1.1, 0, 1));
     const x = api.X(wx + ww / 2 - 2 + (lx - wx - ww / 2 + 2) * p), y = api.Y(wy + .3 + (ly - wy - .3) * p), w = api.U(4 + (lw - 4) * p), h = api.V(2 + (lh - 2) * p);
     g.fillStyle = 'rgba(3,7,12,.5)'; g.fillRect(x + 3, y + 4, w, h); g.fillStyle = '#4C6E8E'; g.fillRect(x, y, w, h); g.strokeStyle = PAPER; g.lineWidth = 1.2; g.strokeRect(x, y, w, h);
     g.fillStyle = '#C5D8EA'; for (let i = 0; i < 10; i++) g.fillRect(x + (i % 5 + .14) * w / 5, y + (Math.floor(i / 5) + .2) * h / 2, w / 5 * .72, h / 2 * .6);
-    if (p >= 1) pad.words('a copy', x + w / 2, y + h + 14, 700, 11.5, PAPER, 'center');
+    if (p >= 1 && !(narrow && counted)) pad.words('a copy', x + w / 2, y + h + 14, 700, 11.5, PAPER, 'center');
   }
   /* ---------- the middle: what this step is about ---------- */
   function frame(api, P, m, red) {
@@ -150,7 +150,7 @@ export function createStage(canvas, o) {
     const hashes = s.count === undefined ? undefined : at(s.count, a?.count), shown = s.panel?.kind === 'list' ? at(s.panel.to, a?.words) : 0;
     pad.words(s.title || 'The table of users', api.X(wx) + 4 * k, api.Y(wy) - 3 * k, 700, z, PAPER);
     USERS.forEach((u, i) => safe(api, P, narrow, s, u, i));
-    loot(api, P, narrow, s);
+    loot(api, P, narrow, s, hashes !== undefined);
     /* the lights: a result of the mill to a safe, or a question of your server */
     const l = s.lights; if (l && since(pad, 'lights', l.k) === 0 && !still && !pad.calm) { const at = l.from === 'server' ? [P.server[0], P.server[1] - (narrow ? .9 : 1.5)] : P.mill, from = [api.X(at[0]), api.Y(at[1])]; for (const [u, hit, wait] of l.list) pad.spark(hit ? 'fail' : l.from === 'server' ? 'back' : 'ask', from, spots.get(u), 420, wait, narrow ? 9 : 14); }
     const ping = s.ping; if (ping && since(pad, 'ping', ping.k) === 0 && !still && !pad.calm) { const from = [api.X(P.server[0]), api.Y(P.server[1] - (narrow ? .9 : 1.5))]; pad.spark(ping.ok ? 'back' : 'fail', from, spots.get(ping.user), 520, 150, narrow ? 12 : 20); if (!ping.ok) pad.spark('fail', spots.get(ping.user), from, 420, 750, 12); }
