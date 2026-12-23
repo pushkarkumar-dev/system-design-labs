@@ -25,7 +25,7 @@ export async function mount() {
   const say = (html, cls = '') => { if (saying === html + cls) return; saying = html + cls; $('say').className = 'say ' + cls; $('sayText').innerHTML = html; };
   /* the buttons next to it: [words, what it does, number]. Left alone while they stay the same, so focus is not lost */
   function act(...l) {
-    const box = $('sayDo'), k = l.map((x) => x[0]).join('|'); if (k === doing) { l.forEach(([, fn], i) => { box.children[i].onclick = fn; }); return; } const had = box.contains(document.activeElement); doing = k; box.hidden = !l.length; box.classList.toggle('many', l.length > 2);
+    const box = $('sayDo'), k = l.map((x) => x[0]).join('|'); if (k === doing) { l.forEach(([, fn], i) => { box.children[i].onclick = fn; }); return; } const had = box.contains(document.activeElement); doing = k; box.hidden = !l.length; box.classList.toggle('many', l.length > 1 || (l.length > 0 && mode === 'follow' && saying.length > 80));
     box.replaceChildren(...l.map(([t, fn, n]) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'btn'; if (n) { const i = document.createElement('i'); i.textContent = n; b.append(i); } b.append(t); b.onclick = fn; return b; })); if (had) (box.firstChild || $('play')).focus({ preventScroll: true });
   }
 
