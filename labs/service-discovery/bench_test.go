@@ -1,102 +1,78 @@
-// bench_test.go — benchmarks for the service discovery registry.
+// What one question to the registry costs, and what a caller saves with a list of
+// its own.
 //
-// Run from labs/service-discovery/:
-//
-//	go test -bench=. -benchmem -benchtime=3s ./...
+//	go test -bench . -benchmem
 package discovery_test
 
 import (
 	"fmt"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/pushkar1005/system-design-labs/labs/service-discovery/pkg/discovery"
 )
 
-// BenchmarkRegistry_Lookup measures the read-path cost when 100 instances
-// are registered. This exercises the RWMutex + slice copy in Lookup.
-func BenchmarkRegistry_Lookup(b *testing.B) {
-	r := discovery.NewRegistry()
-	for i := 0; i < 100; i++ {
-		_ = r.Register(discovery.ServiceInstance{
-			ID:          fmt.Sprintf("inst-%d", i),
-			ServiceName: "bench-svc",
-			Host:        fmt.Sprintf("10.0.0.%d", i%256),
-			Port:        "8080",
-		})
+func fullRegistry(servers int) *discovery.WatchRegistry {
+	r := discovery.NewWatchRegistry(time.Hour, time.Now)
+	for i := range servers {
+		r.Register(instance(i))
 	}
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_ = r.Lookup("bench-svc")
-	}
+	return r
 }
 
-// BenchmarkRegistry_Register measures the write-path cost: exclusive lock +
-// map insertion + byID update.
-func BenchmarkRegistry_Register(b *testing.B) {
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		b.StopTimer()
-		r := discovery.NewRegistry()
-		b.StartTimer()
-		_ = r.Register(discovery.ServiceInstance{
-			ID:          "bench-inst",
-			ServiceName: "bench-svc",
-			Host:        "10.0.0.1",
-			Port:        "8080",
+func instance(i int) discovery.Instance {
+	return discovery.Instance{Service: "payment", ID: fmt.Sprintf("pay-%d", i), Addr: fmt.Sprintf("10.0.0.%d:8080", i)}
+}
+
+// BenchmarkLookup is the question in the same process.
+func BenchmarkLookup(b *testing.B) {
+	for _, servers := range []int{5, 100} {
+		b.Run(fmt.Sprintf("%d servers", servers), func(b *testing.B) {
+			r := fullRegistry(servers)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				r.Lookup("payment")
+			}
 		})
 	}
 }
 
-// BenchmarkServiceClient_Resolve measures the hot path: atomic counter +
-// in-process slice index. No lock contention in the common case.
-func BenchmarkServiceClient_Resolve(b *testing.B) {
-	hr := discovery.NewHealthRegistry(30 * time.Second)
-	defer hr.Stop()
-
-	for i := 0; i < 5; i++ {
-		_ = hr.Register(discovery.ServiceInstance{
-			ID:          fmt.Sprintf("inst-%d", i),
-			ServiceName: "bench-svc",
-			Host:        fmt.Sprintf("10.0.0.%d", i),
-			Port:        "8080",
-		}, 30*time.Second)
-	}
-
-	sc := discovery.NewServiceClient(hr)
-	defer sc.Stop()
-
-	// Warm up the cache.
-	_, _, _ = sc.Resolve("bench-svc")
-
+// BenchmarkLookupOverHTTP is what a caller of v0 and v1 waits for before every
+// request, here without a real network in between.
+func BenchmarkLookupOverHTTP(b *testing.B) {
+	server := httptest.NewServer(discovery.Handler(fullRegistry(5)))
+	defer server.Close()
+	registry := discovery.Remote(server.URL)
 	b.ResetTimer()
-	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
-		_, _, _ = sc.Resolve("bench-svc")
+		if _, err := registry.Lookup("payment"); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 
-// BenchmarkWatchEventDelivery measures the latency from Register to Watch
-// channel delivery. This exercises the notify path: lock, copy slice, send.
-func BenchmarkWatchEventDelivery(b *testing.B) {
-	b.ReportAllocs()
+// BenchmarkNextFromOwnList is what a caller of v3 does before every request.
+func BenchmarkNextFromOwnList(b *testing.B) {
+	caller := &discovery.WatchingCaller{}
+	caller.Update(fullRegistry(5).Lookup("payment"))
+	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		b.StopTimer()
-		hr := discovery.NewHealthRegistry(30 * time.Second)
-		events := hr.Watch("bench-svc")
-		b.StartTimer()
+		if _, err := caller.Next(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
 
-		_ = hr.Register(discovery.ServiceInstance{
-			ID:          fmt.Sprintf("inst-%d", i),
-			ServiceName: "bench-svc",
-			Host:        "10.0.0.1",
-			Port:        "8080",
-		}, 30*time.Second)
-
-		<-events // block until the event arrives
-		b.StopTimer()
-		hr.Stop()
-		b.StartTimer()
+// BenchmarkHeartbeat is a registration that changes nothing, with 1,000 callers
+// that watch.
+func BenchmarkHeartbeat(b *testing.B) {
+	r := fullRegistry(100)
+	for range 1000 {
+		r.Watch("payment")
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		r.Register(instance(i % 100))
 	}
 }

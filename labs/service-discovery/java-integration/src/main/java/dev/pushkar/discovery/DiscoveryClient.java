@@ -1,108 +1,92 @@
 package dev.pushkar.discovery;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 
-import java.time.Instant;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
-import java.util.Map;
+import java.util.function.Consumer;
 
 /**
- * HTTP client for the Go service discovery registry.
+ * Thin HTTP client for the registry, written in Go.
  *
- * <p>Wraps four endpoints:
- * <ul>
- *   <li>{@code POST /register}             — register a service instance
- *   <li>{@code DELETE /instances/{id}}     — deregister by ID
- *   <li>{@code GET /instances/{service}}   — list healthy instances
- *   <li>{@code PUT /instances/{id}/heartbeat} — renew TTL
- * </ul>
- *
- * <p>Built with Spring Framework 6.1's {@code RestClient} (synchronous, fluent).
- * For reactive usage, swap to {@code WebClient} from spring-boot-starter-webflux.
- *
- * <p>Compare with Spring Cloud's {@code DiscoveryClient}:
- * Spring Cloud injects a {@code LoadBalancerInterceptor} that calls
- * {@code DiscoveryClient.getInstances("payment-service")} before each request.
- * Our client makes the same lookup explicit so the mechanism is visible.
+ * <p>{@link RestClient} throws a RestClientException on any answer that is not
+ * 2xx, so there is no status to check by hand.
  */
 public class DiscoveryClient {
+
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     private final RestClient http;
 
     public DiscoveryClient(String baseUrl) {
-        this.http = RestClient.builder()
-                .baseUrl(baseUrl)
-                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
-                .build();
+        var connections = new SimpleClientHttpRequestFactory();
+        connections.setConnectTimeout(Duration.ofSeconds(2));
+        // The registry writes to a watcher every ten seconds, also when nothing
+        // has changed. Half a minute of silence means that the line is dead.
+        connections.setReadTimeout(Duration.ofSeconds(30));
+        this.http = RestClient.builder().baseUrl(baseUrl).requestFactory(connections).build();
     }
 
-    // ── Lookup ────────────────────────────────────────────────────────────────
-
-    /** Returns all healthy instances registered for {@code serviceName}. */
-    public List<ServiceInstance> getInstances(String serviceName) {
-        var result = http.get()
-                .uri("/instances/{svc}", serviceName)
-                .retrieve()
-                .body(new ParameterizedTypeReference<List<ServiceInstance>>() {});
-        return result != null ? result : List.of();
-    }
-
-    // ── Registration ──────────────────────────────────────────────────────────
-
-    /** Registers a service instance with the given TTL in seconds. */
-    public void register(ServiceInstance instance, int ttlSeconds) {
-        var body = Map.of(
-                "id",           instance.id(),
-                "serviceName",  instance.serviceName(),
-                "host",         instance.host(),
-                "port",         instance.port(),
-                "tags",         instance.tags() != null ? instance.tags() : List.of(),
-                "ttl_seconds",  ttlSeconds
-        );
-        http.post()
-                .uri("/register")
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(body)
-                .retrieve()
-                .toBodilessEntity();
-    }
-
-    /** Removes a service instance from the registry. */
-    public void deregister(String instanceId) {
-        http.delete()
-                .uri("/instances/{id}", instanceId)
-                .retrieve()
-                .toBodilessEntity();
-    }
-
-    /** Renews the TTL for a registered instance. Call this on a schedule. */
-    public void heartbeat(String instanceId) {
+    /** Write a server in, or renew its lease. */
+    public void register(Instance server) {
         http.put()
-                .uri("/instances/{id}/heartbeat", instanceId)
+                .uri("/services/{service}/{id}", server.service(), server.id())
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(server)
                 .retrieve()
                 .toBodilessEntity();
     }
 
-    // ── DTOs ──────────────────────────────────────────────────────────────────
+    /** Take a server out. */
+    public void deregister(Instance server) {
+        http.delete()
+                .uri("/services/{service}/{id}", server.service(), server.id())
+                .retrieve()
+                .toBodilessEntity();
+    }
+
+    /** The servers of a service right now. */
+    public List<Instance> getInstances(String service) {
+        return http.get()
+                .uri("/services/{service}", service)
+                .retrieve()
+                .body(new ParameterizedTypeReference<>() {});
+    }
 
     /**
-     * A registered service instance returned by the Go registry.
-     * Java 17 record — immutable, zero-boilerplate.
+     * Gives the list to {@code onChange} right away, and again after every change.
+     * Returns when the registry closes the connection.
      */
-    public record ServiceInstance(
-            String id,
-            String serviceName,
-            String host,
-            String port,
-            List<String> tags,
-            Map<String, String> metadata,
-            Instant registeredAt
-    ) {
-        /** Convenience: returns "host:port" for use in HTTP clients. */
-        public String address() {
-            return host + ":" + port;
-        }
+    public void watch(String service, Consumer<List<Instance>> onChange) {
+        http.get().uri("/services/{service}/watch", service).exchange((request, response) -> {
+            if (response.getStatusCode().isError()) {
+                throw new IOException("the registry answers " + response.getStatusCode());
+            }
+            var lines = new BufferedReader(
+                    new InputStreamReader(response.getBody(), StandardCharsets.UTF_8));
+            for (String line; (line = lines.readLine()) != null; ) {
+                if (line.startsWith("data: ")) {
+                    onChange.accept(JSON.readValue(line.substring(6), new TypeReference<>() {}));
+                }
+            }
+            return null;
+        });
     }
+
+    /**
+     * One server of a service.
+     *
+     * @param id   stays the same when the server starts again
+     * @param addr where requests go, host:port
+     */
+    public record Instance(String service, String id, String addr) {}
 }

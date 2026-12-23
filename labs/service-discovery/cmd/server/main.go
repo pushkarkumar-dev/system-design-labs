@@ -1,24 +1,18 @@
-// Service Discovery Registry HTTP Server
+// The registry on the network. The Java client in java-integration/ uses it.
 //
-// Wraps the HealthRegistry (v1) with a full HTTP API.
-// This is the integration target for the Java Spring Boot client.
+//	go run ./cmd/server
 //
-// Routes:
+// Watch the list in one terminal:
 //
-//	POST   /register                   — register a service instance
-//	DELETE /instances/{id}             — deregister by ID
-//	GET    /instances/{serviceName}    — list healthy instances
-//	PUT    /instances/{id}/heartbeat   — renew TTL
-//	GET    /watch/{serviceName}        — SSE stream of registry events
-//	GET    /health                     — liveness probe
+//	curl -N localhost:8080/services/payment/watch
 //
-// Usage:
+// and be a server in another one. The entry is gone after 30 seconds, unless you
+// send the same line again:
 //
-//	go run ./cmd/server --port 8080 --ttl 30s
+//	curl -X PUT localhost:8080/services/payment/pay-1 -d '{"addr":"10.0.0.1:8080"}'
 package main
 
 import (
-	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -29,40 +23,18 @@ import (
 )
 
 func main() {
-	port := flag.Int("port", 8080, "HTTP port to listen on")
-	ttlStr := flag.String("ttl", "30s", "Default instance TTL (e.g. 30s, 1m)")
+	port := flag.Int("port", 8080, "HTTP port")
+	ttl := flag.Duration("ttl", discovery.TTL, "how long an entry lives without a heartbeat")
 	flag.Parse()
 
-	defaultTTL, err := time.ParseDuration(*ttlStr)
-	if err != nil {
-		log.Fatalf("invalid TTL %q: %v", *ttlStr, err)
-	}
+	registry := discovery.NewWatchRegistry(*ttl, time.Now)
+	go func() {
+		for range time.Tick(discovery.SweepEvery) {
+			registry.Sweep()
+		}
+	}()
 
-	hr := discovery.NewHealthRegistry(defaultTTL)
-
-	hs := discovery.NewHealthServer(hr)
-	mux := hs.Routes()
-
-	// Wrap with a simple access log.
-	logged := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		log.Printf("%s %s", r.Method, r.URL.Path)
-		mux.ServeHTTP(w, r)
-	})
-
-	// Add a liveness probe not handled by HealthServer.
-	finalMux := http.NewServeMux()
-	finalMux.Handle("/", logged)
-	finalMux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
-	})
-
-	addr := fmt.Sprintf(":%d", *port)
-	log.Printf("service discovery registry starting on %s (default TTL: %s)", addr, defaultTTL)
-	log.Printf("endpoints: POST /register  DELETE /instances/{id}  GET /instances/{svc}")
-	log.Printf("           PUT /instances/{id}/heartbeat  GET /watch/{svc}  GET /health")
-
-	if err := http.ListenAndServe(addr, finalMux); err != nil {
-		log.Fatalf("HTTP server failed: %v", err)
-	}
+	addr := fmt.Sprintf("127.0.0.1:%d", *port)
+	log.Printf("registry on %s, an entry lives %s", addr, *ttl)
+	log.Fatal(http.ListenAndServe(addr, discovery.Handler(registry)))
 }

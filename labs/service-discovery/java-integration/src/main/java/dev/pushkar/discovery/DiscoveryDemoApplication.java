@@ -1,28 +1,23 @@
 package dev.pushkar.discovery;
 
+import dev.pushkar.discovery.DiscoveryClient.Instance;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
 
-import java.util.List;
-import java.util.Map;
-
 /**
- * Demo application: registers 3 mock services, resolves them round-robin,
- * deregisters one, and shows the registry adapts.
+ * This application is "orders" and wants to call "payment". It plays three
+ * payment servers, takes one out, and shows how fast its own list follows.
  *
- * <p>Requires the Go registry to be running:
- * <pre>
- *   cd labs/service-discovery
- *   go run ./cmd/server --port 8080 --ttl 30s
- * </pre>
+ * Start the registry first, in labs/service-discovery:
+ *   go run ./cmd/server
  *
- * <p>Then in a separate terminal:
- * <pre>
- *   cd labs/service-discovery/java-integration
+ * Then run this, in labs/service-discovery/java-integration:
  *   mvn spring-boot:run
- * </pre>
+ *
+ * It keeps running, and curl localhost:8080/services/orders shows it on the list.
+ * Stop it, and it is gone at once.
  */
 @SpringBootApplication
 public class DiscoveryDemoApplication {
@@ -32,63 +27,37 @@ public class DiscoveryDemoApplication {
     }
 
     @Bean
-    CommandLineRunner demo(DiscoveryClient client, DiscoveryProperties props) {
+    ServiceList payment(DiscoveryClient registry) {
+        return new ServiceList(registry, "payment");
+    }
+
+    @Bean
+    CommandLineRunner demo(DiscoveryClient registry, ServiceList payment) {
         return args -> {
-            System.out.println("\n=== Service Discovery — Spring Integration Demo ===\n");
-
-            // ── Step 1: Register 3 payment-service instances ──────────────────
-            var instances = List.of(
-                    new DiscoveryClient.ServiceInstance(
-                            "payment-1", "payment-service", "10.0.0.1", "8080",
-                            List.of("primary"), Map.of("region", "us-east"), null),
-                    new DiscoveryClient.ServiceInstance(
-                            "payment-2", "payment-service", "10.0.0.2", "8080",
-                            List.of("replica"), Map.of("region", "us-west"), null),
-                    new DiscoveryClient.ServiceInstance(
-                            "payment-3", "payment-service", "10.0.0.3", "8080",
-                            List.of("replica"), Map.of("region", "eu-west"), null)
-            );
-
-            System.out.println("Registering 3 payment-service instances...");
-            for (var inst : instances) {
-                client.register(inst, props.defaultTtlSeconds());
-                System.out.printf("  Registered: %s (%s)%n", inst.id(), inst.address());
+            for (int i = 1; i <= 3; i++) {
+                registry.register(new Instance("payment", "pay-" + i, "10.0.0." + i + ":8080"));
+            }
+            waitFor(payment, 3);
+            for (int i = 1; i <= 4; i++) {
+                System.out.printf("request %d goes to %s%n", i, payment.next().addr());
             }
 
-            // ── Step 2: Lookup and round-robin resolve ─────────────────────────
-            System.out.println("\nLooking up payment-service (round-robin over 6 calls):");
-            var alive = client.getInstances("payment-service");
-            System.out.printf("  Registry reports %d healthy instances%n", alive.size());
-
-            for (int i = 0; i < 6; i++) {
-                var picked = alive.get(i % alive.size());
-                System.out.printf("  Call %d → %s (%s)%n", i + 1, picked.id(), picked.address());
+            var second = payment.servers().get(1);
+            var began = System.nanoTime();
+            registry.deregister(second);
+            waitFor(payment, 2);
+            System.out.printf("%s has left, and %.1f ms later our own list is right%n",
+                    second.id(), (System.nanoTime() - began) / 1e6);
+            for (int i = 5; i <= 8; i++) {
+                System.out.printf("request %d goes to %s%n", i, payment.next().addr());
             }
-
-            // ── Step 3: Deregister one instance ──────────────────────────────
-            System.out.println("\nDeregistering payment-2...");
-            client.deregister("payment-2");
-
-            var remaining = client.getInstances("payment-service");
-            System.out.printf("  Registry now reports %d healthy instances:%n", remaining.size());
-            for (var inst : remaining) {
-                System.out.printf("    %s (%s)%n", inst.id(), inst.address());
-            }
-
-            // ── Step 4: Heartbeat demonstration ───────────────────────────────
-            System.out.println("\nSending heartbeat for payment-1...");
-            client.heartbeat("payment-1");
-            System.out.println("  Heartbeat sent — TTL renewed.");
-
-            // ── Step 5: Cleanup ───────────────────────────────────────────────
-            System.out.println("\nCleaning up: deregistering all instances...");
-            client.deregister("payment-1");
-            client.deregister("payment-3");
-            System.out.println("  Done.\n");
-
-            System.out.println("=== Demo complete ===");
-            System.out.println("Compare with Spring Cloud DiscoveryClient:");
-            System.out.println("  SpringCloudDiscoveryComparison.java shows the Eureka equivalent.");
+            System.out.println("on the list of orders: " + registry.getInstances("orders"));
         };
+    }
+
+    private static void waitFor(ServiceList list, int size) throws InterruptedException {
+        while (list.servers().size() != size) {
+            Thread.sleep(1);
+        }
     }
 }
