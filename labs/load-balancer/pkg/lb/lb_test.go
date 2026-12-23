@@ -1,151 +1,279 @@
 package lb_test
 
 import (
-	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pushkar1005/system-design-labs/labs/load-balancer/pkg/lb"
 )
 
-// ─── Test 1: Round-robin distributes evenly ───────────────────────────────────
+const seed = 1
 
-func TestRoundRobinDistribution(t *testing.T) {
-	backends := []*lb.Backend{
-		lb.NewBackend("http://host1"),
-		lb.NewBackend("http://host2"),
-		lb.NewBackend("http://host3"),
+// run plays ten quiet seconds, then the trouble, and then the rest of a minute.
+// It counts what the clients saw from the start of the trouble.
+func run(version string, trouble func(*lb.Sim)) *lb.Sim {
+	s := lb.NewSim(version, 70, seed)
+	s.Run(10 * time.Second)
+	s.Good, s.Failed, s.Second = 0, 0, 0
+	for _, server := range s.Servers {
+		server.Got = 0
 	}
-	rr := lb.NewRoundRobin(backends)
+	start := s.Now
+	trouble(s)
+	s.Run(start + time.Minute - s.Now)
+	return s
+}
 
-	counts := map[string]int{}
-	const requests = 300
+func oneSlow(s *lb.Sim) { s.Server(2).Work = 500 * time.Millisecond }
+func oneDies(s *lb.Sim) { s.Crash(s.Server(2)) }
 
-	for i := 0; i < requests; i++ {
-		b := rr.Next()
-		if b == nil {
-			t.Fatal("Next() returned nil with all backends healthy")
+func storm(s *lb.Sim) {
+	work := func(d time.Duration) {
+		for _, server := range s.Servers {
+			server.Work = d
 		}
-		counts[b.URL]++
 	}
+	work(time.Second)
+	s.Run(5 * time.Second)
+	work(100 * time.Millisecond)
+}
 
-	// Each backend should receive ~100 requests (100 ±5 for rounding tolerance).
-	expected := requests / len(backends)
-	for _, b := range backends {
-		got := counts[b.URL]
-		if got < expected-5 || got > expected+5 {
-			t.Errorf("backend %s got %d requests, expected ~%d", b.URL, got, expected)
-		}
+func halfErrors(s *lb.Sim) {
+	for _, server := range s.Servers {
+		server.Errors = 0.5
 	}
 }
 
-// ─── Test 2: Unhealthy backend is skipped ────────────────────────────────────
-
-func TestUnhealthyBackendSkipped(t *testing.T) {
-	b1 := lb.NewBackend("http://healthy")
-	b2 := lb.NewBackend("http://unhealthy")
-	b3 := lb.NewBackend("http://also-healthy")
-
-	// Force b2 to be unhealthy: 3 consecutive health-check failures.
-	for i := 0; i < 3; i++ {
-		b2.RecordHealthCheck(false)
+func TestOneAfterTheOtherLetsASlowServerFillUp(t *testing.T) {
+	s := run("v0", oneSlow)
+	if s.Server(2).Inside() < 500 || s.Server(1).Inside() > 10 {
+		t.Errorf("v0: %v", s)
 	}
+	if s := run("v1", oneSlow); s.Failed != 0 || s.Server(2).Got > s.Server(1).Got/2 {
+		t.Errorf("v1 should send less to the slow server: %d, %d, %v", s.Server(1).Got, s.Server(2).Got, s)
+	}
+}
 
-	rr := lb.NewRoundRobin([]*lb.Backend{b1, b2, b3})
-	for i := 0; i < 30; i++ {
-		got := rr.Next()
-		if got == nil {
-			t.Fatal("Next() returned nil with 2 healthy backends")
+func TestTheShortestQueueIsADeadServer(t *testing.T) {
+	s := run("v1", oneDies)
+	if got, all := s.Server(2).Got, s.Good+s.Failed; got < all*7/10 {
+		t.Errorf("v1: the dead server got %d of %d", got, all)
+	}
+}
+
+func TestSecondTryGoesToAnotherServer(t *testing.T) {
+	s := run("v2", oneDies)
+	if s.Failed != 0 || s.Second == 0 {
+		t.Errorf("v2: %d second tries, %v", s.Second, s)
+	}
+}
+
+func TestSecondTriesKeepAStormGoing(t *testing.T) {
+	s := run("v2", storm)
+	s.Good, s.Failed = 0, 0
+	s.Run(time.Minute)
+	if s.Good != 0 || s.Server(1).Inside() < 100 {
+		t.Errorf("v2 was expected to stay under: %v", s)
+	}
+	if s := run("v1", storm); s.Server(1).Inside() > 10 {
+		t.Errorf("v1 has no second tries and recovers: %v", s)
+	}
+}
+
+func TestFuseAndJarEndTheStorm(t *testing.T) {
+	s := run("v3", storm)
+	s.Good, s.Failed = 0, 0
+	s.Run(time.Minute)
+	if s.Failed != 0 {
+		t.Errorf("v3: %v", s)
+	}
+}
+
+// clock is a v3 balancer whose time only the test moves.
+func clock(urls ...string) (*lb.Breaker, *time.Duration) {
+	var now time.Duration
+	b := lb.NewBreaker(urls...)
+	b.Now = func() time.Duration { return now }
+	return b, &now
+}
+
+// fail lets requests end badly until the server is out.
+func fail(b *lb.Breaker, server *lb.Server) {
+	for !server.Out {
+		server.Open++
+		b.Done(server, lb.Bad)
+	}
+}
+
+func picked(b *lb.Breaker, server *lb.Server, times int) (got int) {
+	for range times {
+		s := b.Pick()
+		if s == server {
+			got++
+			continue // its request stays open
 		}
-		if got.URL == "http://unhealthy" {
-			t.Error("RoundRobin chose an unhealthy backend")
-		}
+		b.Done(s, lb.Good)
+	}
+	return got
+}
+
+func TestFuseBlowsAfterFiveFailuresInARow(t *testing.T) {
+	b, _ := clock("one", "two")
+	one := b.Servers()[0]
+	for _, how := range []lb.Result{lb.Bad, lb.Bad, lb.Bad, lb.Bad, lb.Good, lb.Bad, lb.Bad, lb.Bad, lb.Bad} {
+		one.Open++
+		b.Done(one, how)
+	}
+	if one.Out {
+		t.Fatal("four in a row are not enough")
+	}
+	one.Open++
+	b.Done(one, lb.Bad)
+	if !one.Out || picked(b, one, 100) != 0 {
+		t.Errorf("after five it should get nothing: %+v", *one)
 	}
 }
 
-// ─── Test 3: Circuit breaker opens after 5 consecutive 5xx ───────────────────
+func TestHalfOpenFuseLetsExactlyOneRequestThrough(t *testing.T) {
+	b, now := clock("one", "two")
+	one := b.Servers()[0]
+	fail(b, one)
 
-func TestCircuitBreakerOpens(t *testing.T) {
-	b := lb.NewBackend("http://flaky")
-
-	// 4 failures should not open the circuit.
-	for i := 0; i < 4; i++ {
-		b.RecordResponse(500)
+	*now = lb.Rest - time.Millisecond
+	if got := picked(b, one, 100); got != 0 {
+		t.Fatalf("no test before the rest is over, got %d", got)
 	}
-	if !b.IsAvailable() {
-		t.Error("circuit should still be closed after 4 failures")
+	*now = lb.Rest
+	if got := picked(b, one, 100); got != 1 {
+		t.Fatalf("one test, and only one: got %d", got)
 	}
-
-	// 5th failure should open it.
-	b.RecordResponse(500)
-	if b.IsAvailable() {
-		t.Error("circuit should be open (backend unavailable) after 5 consecutive 5xx")
+	b.Done(one, lb.Bad) // the test fails: rest again
+	if got := picked(b, one, 100); got != 0 || !one.Out {
+		t.Fatalf("after a bad test it rests again, got %d", got)
 	}
-
-	info := b.HealthInfo()
-	if info.CBState != "open" {
-		t.Errorf("expected circuit state 'open', got %q", info.CBState)
+	*now += lb.Rest
+	if got := picked(b, one, 100); got != 1 {
+		t.Fatalf("one more test: got %d", got)
 	}
-}
-
-// ─── Test 4: Least-conn picks backend with fewest active connections ──────────
-
-func TestLeastConnSelection(t *testing.T) {
-	b1 := lb.NewBackend("http://b1")
-	b2 := lb.NewBackend("http://b2")
-	b3 := lb.NewBackend("http://b3")
-
-	// Simulate b1 and b2 being busy.
-	b1.AddConn()
-	b1.AddConn()
-	b1.AddConn() // 3 active
-	b2.AddConn() // 1 active
-	// b3 has 0 active connections
-
-	chosen := lb.LeastConn([]*lb.Backend{b1, b2, b3})
-	if chosen == nil {
-		t.Fatal("LeastConn returned nil")
-	}
-	if chosen.URL != "http://b3" {
-		t.Errorf("LeastConn should pick b3 (0 conns), got %s", chosen.URL)
+	b.Done(one, lb.Good)
+	if one.Out || one.Fails != 0 {
+		t.Errorf("a good answer brings it back: %+v", *one)
 	}
 }
 
-// ─── Test 5: Retry budget is respected ───────────────────────────────────────
+func TestALateAnswerDoesNotMendTheFuse(t *testing.T) {
+	b, _ := clock("one", "two")
+	one := b.Servers()[0]
+	one.Open = 1 // a request from before
+	fail(b, one)
+	b.Done(one, lb.Good)
+	if !one.Out {
+		t.Errorf("only the test may bring it back: %+v", *one)
+	}
+}
 
-func TestRetryBudget(t *testing.T) {
-	// A backend that always returns 500.
-	alwaysFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
+func TestTheJarHasALid(t *testing.T) {
+	b, _ := clock("one", "two")
+	for range 100_000 { // a quiet night
+		b.Done(b.Pick(), lb.Good)
+	}
+	tries := 0
+	for b.Again(b.Servers()[0]) != nil && tries < 1000 {
+		tries++
+	}
+	if tries != lb.MaxCoins {
+		t.Errorf("%d second tries in a row, the jar holds %d", tries, lb.MaxCoins)
+	}
+}
+
+func TestOneRequestInFiveComesTwiceAtMost(t *testing.T) {
+	s := run("v3", halfErrors)
+	if most := int(lb.MaxCoins + lb.CoinsPerRequest*float64(s.Good+s.Failed) + 1); s.Second > most {
+		t.Errorf("%d second tries, at most %d are allowed", s.Second, most)
+	}
+	if v2 := run("v2", halfErrors); v2.Second < 2*s.Second {
+		t.Errorf("v2 has no budget: %d against %d", v2.Second, s.Second)
+	}
+}
+
+/* ---------- over HTTP ---------- */
+
+// server is a real server that answers with a status, and counts.
+func server(t *testing.T, status int, wait time.Duration) (string, *atomic.Int32) {
+	var got atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got.Add(1)
+		time.Sleep(wait)
+		w.WriteHeader(status)
+		w.Write([]byte(http.StatusText(status)))
 	}))
-	defer alwaysFail.Close()
+	t.Cleanup(s.Close)
+	return s.URL, &got
+}
 
-	// A backend that always returns 200.
-	alwaysOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer alwaysOK.Close()
-
-	b1 := lb.NewBackend(alwaysFail.URL)
-	b2 := lb.NewBackend(alwaysOK.URL)
-
-	proxy := lb.NewProxy([]*lb.Backend{b1, b2})
-	var retryCount atomic.Int64
-	proxy.OnRetry = func() { retryCount.Add(1) }
-
-	const total = 100
-	for i := 0; i < total; i++ {
-		req := httptest.NewRequest(http.MethodGet, "/", nil)
-		w := httptest.NewRecorder()
-		proxy.ServeHTTP(w, req)
+// ask sends some requests through a v2 balancer and returns the statuses.
+func ask(t *testing.T, method string, times int, urls ...string) (statuses map[int]int) {
+	balancer, err := lb.New("v2", urls...)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Retry rate should never exceed 20%.
-	rate := proxy.RetryRate()
-	if rate > 0.20+0.02 { // 2% tolerance for edge cases
-		t.Errorf("retry rate %.2f exceeds 20%% budget", rate)
+	front := httptest.NewServer(lb.NewProxy(balancer))
+	defer front.Close()
+	statuses = map[int]int{}
+	for range times {
+		var body strings.Reader
+		body.Reset("")
+		if method == http.MethodPost {
+			body.Reset("one order")
+		}
+		r, err := http.NewRequest(method, front.URL, &body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := front.Client().Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		statuses[resp.StatusCode]++
 	}
-	_ = fmt.Sprintf("retry rate: %.2f%%", rate*100)
+	return statuses
+}
+
+func TestTheClientDoesNotSeeTheFirstFailure(t *testing.T) {
+	bad, got := server(t, 500, 0)
+	good, _ := server(t, 200, 0)
+	if s := ask(t, http.MethodGet, 10, bad, good); s[200] != 10 || got.Load() == 0 {
+		t.Errorf("statuses %v, the bad server got %d", s, got.Load())
+	}
+}
+
+func TestADeadServerIsTriedAgainSomewhereElse(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	dead.Close() // the connection is refused
+	good, _ := server(t, 200, 0)
+	if s := ask(t, http.MethodGet, 10, dead.URL, good); s[200] != 10 {
+		t.Errorf("statuses %v", s)
+	}
+}
+
+func TestNoAnswerInTimeIsTriedAgainSomewhereElse(t *testing.T) {
+	silent, got := server(t, 200, lb.Timeout+200*time.Millisecond)
+	good, _ := server(t, 200, 0)
+	if s := ask(t, http.MethodGet, 1, silent, good); s[200] != 1 || got.Load() != 1 {
+		t.Errorf("statuses %v, the silent server got %d", s, got.Load())
+	}
+}
+
+func TestAPostDoesNotComeTwice(t *testing.T) {
+	bad, gotBad := server(t, 500, 0)
+	good, gotGood := server(t, 200, 0)
+	s := ask(t, http.MethodPost, 10, bad, good)
+	if sum := gotBad.Load() + gotGood.Load(); sum != 10 || s[500] != int(gotBad.Load()) {
+		t.Errorf("statuses %v, the servers got %d requests", s, sum)
+	}
 }
