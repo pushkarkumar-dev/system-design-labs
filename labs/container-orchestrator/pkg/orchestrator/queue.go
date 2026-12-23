@@ -1,98 +1,82 @@
 package orchestrator
 
-import (
-	"sync"
-)
+import "sync"
 
-// WorkQueue is a bounded FIFO queue with key deduplication.
-// If the same key is enqueued multiple times before it is processed, it is
-// only processed once. This matches Kubernetes' workqueue.Interface behaviour:
-// a burst of 100 Pod-changed events for the same pod results in one reconcile.
-//
-// The queue is bounded by maxSize. Enqueue blocks if the queue is full.
-// A maxSize of 0 means unbounded.
-type WorkQueue struct {
+// Queue holds the names that need a look. A name waits at most once, however
+// often it changes. And two workers never have the same name at the same time:
+// a name that changes while somebody works on it waits until that is Done.
+type Queue struct {
 	mu      sync.Mutex
-	cond    *sync.Cond
-	items   []string          // ordered keys
-	inQueue map[string]bool   // deduplication set
+	more    *sync.Cond
+	waiting []string
+	changed map[string]bool // needs a look that has not begun yet
+	busy    map[string]bool // a worker has it now
 	closed  bool
-	maxSize int
 }
 
-// NewWorkQueue creates a WorkQueue with the given capacity.
-// Pass 0 for unbounded capacity.
-func NewWorkQueue(maxSize int) *WorkQueue {
-	wq := &WorkQueue{
-		inQueue: make(map[string]bool),
-		maxSize: maxSize,
-	}
-	wq.cond = sync.NewCond(&wq.mu)
-	return wq
+func NewQueue() *Queue {
+	q := &Queue{changed: make(map[string]bool), busy: make(map[string]bool)}
+	q.more = sync.NewCond(&q.mu)
+	return q
 }
 
-// Enqueue adds key to the queue if it is not already present.
-// If the queue is full and bounded, Enqueue blocks until space is available
-// or the queue is closed. Returns false if the queue is closed.
-func (wq *WorkQueue) Enqueue(key string) bool {
-	wq.mu.Lock()
-	defer wq.mu.Unlock()
-
-	if wq.closed {
-		return false
+func (q *Queue) Add(names ...string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, name := range names {
+		if q.changed[name] {
+			continue // it waits already: one look is enough
+		}
+		q.changed[name] = true
+		if !q.busy[name] {
+			q.push(name)
+		}
 	}
-
-	// Deduplication: skip if already queued.
-	if wq.inQueue[key] {
-		return true
-	}
-
-	// Block if bounded and full.
-	for wq.maxSize > 0 && len(wq.items) >= wq.maxSize && !wq.closed {
-		wq.cond.Wait()
-	}
-	if wq.closed {
-		return false
-	}
-
-	wq.items = append(wq.items, key)
-	wq.inQueue[key] = true
-	wq.cond.Signal()
-	return true
 }
 
-// Dequeue blocks until a key is available and returns it.
-// Returns ("", false) if the queue is closed and empty.
-func (wq *WorkQueue) Dequeue() (string, bool) {
-	wq.mu.Lock()
-	defer wq.mu.Unlock()
-
-	for len(wq.items) == 0 && !wq.closed {
-		wq.cond.Wait()
+// Take waits for a name. It returns false when the queue is closed.
+func (q *Queue) Take() (string, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for len(q.waiting) == 0 && !q.closed {
+		q.more.Wait()
 	}
-	if len(wq.items) == 0 {
+	if q.closed {
 		return "", false
 	}
-
-	key := wq.items[0]
-	wq.items = wq.items[1:]
-	delete(wq.inQueue, key)
-	wq.cond.Signal() // wake blocked Enqueue if queue was full
-	return key, true
+	name := q.waiting[0]
+	q.waiting = q.waiting[1:]
+	delete(q.changed, name)
+	q.busy[name] = true
+	return name, true
 }
 
-// Len returns the current number of items in the queue.
-func (wq *WorkQueue) Len() int {
-	wq.mu.Lock()
-	defer wq.mu.Unlock()
-	return len(wq.items)
+// Done says that the look is over. Did the name change in the meantime? Then it
+// needs another one.
+func (q *Queue) Done(name string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.busy, name)
+	if q.changed[name] {
+		q.push(name)
+	}
 }
 
-// Close shuts down the queue. Pending Dequeue calls return immediately.
-// After Close, Enqueue always returns false.
-func (wq *WorkQueue) Close() {
-	wq.mu.Lock()
-	defer wq.mu.Unlock()
-	wq.closed = true
-	wq.cond.Broadcast()
+func (q *Queue) push(name string) {
+	q.waiting = append(q.waiting, name)
+	q.more.Signal()
+}
+
+// Len is how many names wait.
+func (q *Queue) Len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.waiting)
+}
+
+func (q *Queue) Close() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.closed = true
+	q.more.Broadcast()
 }

@@ -3,105 +3,59 @@ package bench_test
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	o "github.com/pushkar1005/system-design-labs/labs/container-orchestrator/pkg/orchestrator"
 )
 
-// BenchmarkSchedule measures the throughput of Scheduler.Schedule (first-fit)
-// with 100 nodes each having ample capacity.
-func BenchmarkSchedule(b *testing.B) {
-	nodes := make([]*o.Node, 100)
-	for i := range nodes {
-		nodes[i] = &o.Node{
-			Name:        fmt.Sprintf("node-%d", i),
-			Capacity:    o.Resources{CPU: 32000, MemoryMB: 65536},
-			Allocatable: o.Resources{CPU: 32000, MemoryMB: 65536},
+// readyCluster has this many deployments with three pods each, all as wanted.
+func readyCluster(b *testing.B, deployments int) *o.Cluster {
+	c := o.NewCluster(o.Node{Name: "n1", Capacity: o.Resources{CPU: 1 << 30, MemoryMB: 1 << 30}})
+	for i := range deployments {
+		d := o.Deployment{Name: fmt.Sprint("app-", i), Image: "app:1", Replicas: 3, MaxSurge: 1, Request: o.Resources{CPU: 100, MemoryMB: 64}}
+		if err := c.Apply(d); err != nil {
+			b.Fatal(err)
+		}
+		for range d.Replicas {
+			c.Start(d)
 		}
 	}
-	scheduler := o.NewScheduler(nodes)
+	for range 3 {
+		c.Tick()
+	}
+	return c
+}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		pod := &o.Pod{
-			Name:    fmt.Sprintf("bench-pod-%d", i),
-			Image:   "bench:latest",
-			Request: o.Resources{CPU: 10, MemoryMB: 8},
-		}
-		if _, err := scheduler.Schedule(pod); err != nil {
-			b.Fatalf("Schedule: %v", err)
-		}
-		// Restore allocatable so the benchmark is repeatable.
-		nodes[0].Allocatable.CPU += pod.Request.CPU
-		nodes[0].Allocatable.MemoryMB += pod.Request.MemoryMB
+// One round of v2 in a cluster where nothing is different: what a robot pays for
+// looking at everything.
+func BenchmarkOneQuietRoundOfV2(b *testing.B) {
+	for _, n := range []int{10, 100, 1000} {
+		b.Run(fmt.Sprint(n, "-deployments"), func(b *testing.B) {
+			c := readyCluster(b, n)
+			robot, err := o.NewRobot(2, c, time.Hour)
+			if err != nil {
+				b.Fatal(err)
+			}
+			v2 := robot.(*o.V2)
+			b.ResetTimer()
+			for range b.N {
+				v2.LookAtAll()
+			}
+		})
 	}
 }
 
-// BenchmarkReconcileNoOp measures the reconcile hot path when desired state
-// already matches actual state (no-op: map diff with 10 pods).
-func BenchmarkReconcileNoOp(b *testing.B) {
-	node := &o.Node{
-		Name:        "bench-node",
-		Capacity:    o.Resources{CPU: 32000, MemoryMB: 65536},
-		Allocatable: o.Resources{CPU: 32000, MemoryMB: 65536},
+// The queue with one name after the other, and nobody else around.
+func BenchmarkQueue(b *testing.B) {
+	names := make([]string, 1000)
+	for i := range names {
+		names[i] = fmt.Sprint("app-", i)
 	}
-	reconciler := o.NewReconciler(o.NewScheduler([]*o.Node{node}))
-
-	for i := 0; i < 10; i++ {
-		pod := &o.Pod{
-			Name:    fmt.Sprintf("bench-pod-%d", i),
-			Image:   "app:v1",
-			Request: o.Resources{CPU: 100, MemoryMB: 64},
-		}
-		reconciler.SetDesired(pod.Name, pod)
-	}
-	// Initial reconcile to populate actual state.
-	if err := reconciler.Reconcile(); err != nil {
-		b.Fatalf("setup Reconcile: %v", err)
-	}
-
+	q := o.NewQueue()
 	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if err := reconciler.Reconcile(); err != nil {
-			b.Fatalf("Reconcile: %v", err)
-		}
-	}
-}
-
-// BenchmarkStoreWatch measures the event delivery throughput of Store.Watch.
-func BenchmarkStoreWatch(b *testing.B) {
-	store := o.NewStore[*o.Pod]()
-	ch := store.Watch()
-
-	// Drain events in a background goroutine.
-	done := make(chan struct{})
-	go func() {
-		for range ch {
-		}
-		close(done)
-	}()
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		pod := &o.Pod{Name: fmt.Sprintf("p-%d", i), Image: "app:v1"}
-		_ = store.Add(fmt.Sprintf("p-%d", i), pod)
-	}
-	b.StopTimer()
-}
-
-// BenchmarkWorkQueueThroughput measures the enqueue + dequeue throughput of
-// the WorkQueue with unique keys (no deduplication overhead).
-func BenchmarkWorkQueueThroughput(b *testing.B) {
-	wq := o.NewWorkQueue(0)
-
-	// Pre-fill with unique keys.
-	keys := make([]string, b.N)
-	for i := range keys {
-		keys[i] = fmt.Sprintf("deployments/app-%d", i)
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		wq.Enqueue(keys[i])
-		wq.Dequeue()
+	for i := range b.N {
+		q.Add(names[i%len(names)])
+		name, _ := q.Take()
+		q.Done(name)
 	}
 }

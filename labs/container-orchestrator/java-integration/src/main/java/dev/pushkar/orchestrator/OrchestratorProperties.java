@@ -1,38 +1,15 @@
 package dev.pushkar.orchestrator;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 
 /**
- * Configuration properties for the OrchestratorClient demo.
- *
- * <p>Bind via {@code application.properties}:
- * <pre>
- *   orchestrator.namespace=default
- *   orchestrator.kubeconfig-path=~/.kube/config
- * </pre>
+ * @param url       where the API server is. When it is empty, Fabric8 reads your
+ *                  kubeconfig and talks to that cluster.
+ * @param namespace the namespace for all pods
  */
 @ConfigurationProperties(prefix = "orchestrator")
-public class OrchestratorProperties {
-
-    /** Kubernetes namespace to operate in. Defaults to "default". */
-    private String namespace = "default";
-
-    /** Path to kubeconfig file. If blank, Fabric8 uses in-cluster config. */
-    private String kubeconfigPath = "";
-
-    public String getNamespace() {
-        return namespace;
-    }
-
-    public void setNamespace(String namespace) {
-        this.namespace = namespace;
-    }
-
-    public String getKubeconfigPath() {
-        return kubeconfigPath;
-    }
-
-    public void setKubeconfigPath(String kubeconfigPath) {
-        this.kubeconfigPath = kubeconfigPath;
-    }
-}
+public record OrchestratorProperties(
+        @DefaultValue("http://localhost:8080") String url,
+        @DefaultValue("default") String namespace
+) {}

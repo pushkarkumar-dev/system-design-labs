@@ -1,126 +1,230 @@
-// Command server is the entry point for the container-orchestrator demo.
+// Command server runs the cluster and one of the four robots, and lets other
+// programs ask and order over HTTP. It understands the few requests of the real
+// Kubernetes API that a deployment needs, so a normal Kubernetes client for Java
+// can talk to it (see java-integration).
 //
-// It demonstrates the full v0→v2 stack:
-//   - v0: Scheduler + Reconciler — schedules pods onto nodes and reconciles state
-//   - v1: DeploymentController — rolling update from v1 to v2 image
-//   - v2: Store + Informer + WorkQueue — event-driven controller loop
+//	go run ./cmd/server -version 3
 //
-// Usage:
-//
-//	go run ./cmd/server/
-//
-// The server prints a structured walk-through and exits. There is no persistent
-// daemon — this is a teaching tool, not a production orchestrator.
+//	curl localhost:8080/api/v1/namespaces/default/pods
+//	curl -X DELETE localhost:8080/api/v1/namespaces/default/pods/shop-1
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
 	"fmt"
+	"log"
+	"net/http"
+	"strings"
 	"time"
 
 	o "github.com/pushkar1005/system-design-labs/labs/container-orchestrator/pkg/orchestrator"
 )
 
 func main() {
-	fmt.Println("=== Container Orchestrator Demo ===")
-	fmt.Println()
+	addr := flag.String("addr", "localhost:8080", "address to listen on")
+	version := flag.Int("version", 3, "which robot: 0, 1, 2 or 3")
+	every := flag.Duration("every", 5*time.Second, "time between two looks of v1 and v2")
+	flag.Parse()
 
-	// ── v0: Scheduler + Reconcile Loop ────────────────────────────────────────
-	fmt.Println("── v0: Scheduler + Reconcile Loop ──")
-
-	nodes := []*o.Node{
-		{Name: "node-1", Capacity: o.Resources{CPU: 4000, MemoryMB: 8192}, Allocatable: o.Resources{CPU: 4000, MemoryMB: 8192}},
-		{Name: "node-2", Capacity: o.Resources{CPU: 4000, MemoryMB: 8192}, Allocatable: o.Resources{CPU: 4000, MemoryMB: 8192}},
+	size := o.Resources{CPU: 4000, MemoryMB: 8192}
+	cluster := o.NewCluster(o.Node{Name: "node-1", Capacity: size}, o.Node{Name: "node-2", Capacity: size})
+	robot, err := o.NewRobot(*version, cluster, *every)
+	if err != nil {
+		log.Fatal(err)
 	}
-	scheduler := o.NewScheduler(nodes)
-	reconciler := o.NewReconciler(scheduler)
+	ctx := context.Background()
+	go cluster.Run(ctx)
+	go robot.Run(ctx)
+	go tell(ctx, cluster)
 
-	for i := 0; i < 3; i++ {
-		pod := &o.Pod{
-			Name:    fmt.Sprintf("web-%d", i),
-			Image:   "nginx:1.25",
-			Request: o.Resources{CPU: 500, MemoryMB: 256},
+	log.Printf("robot v%d keeps order, http://%s", *version, *addr)
+	log.Fatal(http.ListenAndServe(*addr, handler(cluster)))
+}
+
+// tell writes every change to the terminal.
+func tell(ctx context.Context, cluster *o.Cluster) {
+	changes, err := cluster.Watch(ctx)
+	if err != nil {
+		return
+	}
+	for change := range changes {
+		if change.Pod == "" {
+			log.Printf("%s: wanted now: %+v", change.Deployment, cluster.Wanted(change.Deployment))
+		} else {
+			log.Printf("%s: %s", change.Pod, change.Status)
 		}
-		reconciler.SetDesired(pod.Name, pod)
 	}
+}
 
-	if err := reconciler.Reconcile(); err != nil {
-		fmt.Printf("Reconcile error: %v\n", err)
-	}
-	fmt.Printf("After first reconcile: %d pods running\n", reconciler.ActualCount())
+const (
+	deployments = "/apis/apps/v1/namespaces/{namespace}/deployments"
+	pods        = "/api/v1/namespaces/{namespace}/pods"
+)
 
-	// Remove one pod from desired state.
-	reconciler.SetDesired("web-2", nil)
-	if err := reconciler.Reconcile(); err != nil {
-		fmt.Printf("Reconcile error: %v\n", err)
-	}
-	fmt.Printf("After removing web-2: %d pods running\n", reconciler.ActualCount())
-	fmt.Println()
-
-	// ── v1: Deployment Controller ─────────────────────────────────────────────
-	fmt.Println("── v1: Deployment Controller ──")
-
-	nodes2 := []*o.Node{
-		{Name: "n1", Capacity: o.Resources{CPU: 8000, MemoryMB: 16384}, Allocatable: o.Resources{CPU: 8000, MemoryMB: 16384}},
-	}
-	dc := o.NewDeploymentController(o.NewScheduler(nodes2))
-
-	d1 := &o.Deployment{
-		Name:           "api",
-		Image:          "api:v1",
-		Replicas:       3,
-		UpdateStrategy: o.RollingUpdate{MaxSurge: 1, MaxUnavailable: 1},
-		Request:        o.Resources{CPU: 200, MemoryMB: 128},
-	}
-	if err := dc.Apply(d1); err != nil {
-		fmt.Printf("Apply v1: %v\n", err)
-	}
-	rs1 := dc.ReplicaSet("api")
-	fmt.Printf("Deployment api v1: %d pods, image=%s\n", len(rs1.Pods), rs1.Image)
-
-	d2 := &o.Deployment{
-		Name:           "api",
-		Image:          "api:v2",
-		Replicas:       3,
-		UpdateStrategy: o.RollingUpdate{MaxSurge: 1, MaxUnavailable: 1},
-		Request:        o.Resources{CPU: 200, MemoryMB: 128},
-	}
-	if err := dc.Apply(d2); err != nil {
-		fmt.Printf("Apply v2: %v\n", err)
-	}
-	rs2 := dc.ReplicaSet("api")
-	fmt.Printf("Deployment api v2: %d pods, image=%s\n", len(rs2.Pods), rs2.Image)
-	fmt.Println()
-
-	// ── v2: Store + Informer + WorkQueue ─────────────────────────────────────
-	fmt.Println("── v2: Store + Informer + WorkQueue ──")
-
-	store := o.NewStore[*o.Deployment]()
-	wq := o.NewWorkQueue(100)
-	inf := o.NewInformer(store)
-
-	inf.AddEventHandler(o.EventHandler[*o.Deployment]{
-		OnAdd: func(dep *o.Deployment) {
-			wq.Enqueue("deployments/" + dep.Name)
-			fmt.Printf("  [informer] Added deployment %q -> enqueued\n", dep.Name)
-		},
-		OnUpdate: func(dep *o.Deployment) {
-			wq.Enqueue("deployments/" + dep.Name)
-			fmt.Printf("  [informer] Updated deployment %q -> enqueued (deduped)\n", dep.Name)
-		},
+func handler(cluster *o.Cluster) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+deployments, func(w http.ResponseWriter, r *http.Request) {
+		save(cluster, w, r, http.StatusCreated)
 	})
+	mux.HandleFunc("PUT "+deployments+"/{name}", func(w http.ResponseWriter, r *http.Request) {
+		save(cluster, w, r, http.StatusOK)
+	})
+	mux.HandleFunc("GET "+deployments+"/{name}", func(w http.ResponseWriter, r *http.Request) {
+		if d := cluster.Wanted(r.PathValue("name")); d.Image == "" {
+			fail(w, http.StatusNotFound, "NotFound", "no deployment "+d.Name)
+		} else {
+			answer(w, http.StatusOK, fromDeployment(d, cluster.Pods(d.Name), r.PathValue("namespace")))
+		}
+	})
+	mux.HandleFunc("DELETE "+deployments+"/{name}", func(w http.ResponseWriter, r *http.Request) {
+		cluster.Delete(r.PathValue("name"))
+		answer(w, http.StatusOK, object{"kind": "Status", "apiVersion": "v1", "status": "Success"})
+	})
+	mux.HandleFunc("GET "+pods, func(w http.ResponseWriter, r *http.Request) {
+		items := []object{}
+		for _, name := range cluster.Names() {
+			if label := r.FormValue("labelSelector"); label != "" && label != "app="+name {
+				continue
+			}
+			for _, pod := range cluster.Pods(name) {
+				items = append(items, fromPod(pod, r.PathValue("namespace")))
+			}
+		}
+		answer(w, http.StatusOK, object{"kind": "PodList", "apiVersion": "v1", "items": items})
+	})
+	mux.HandleFunc("DELETE "+pods+"/{name}", func(w http.ResponseWriter, r *http.Request) {
+		if !cluster.Stop(r.PathValue("name")) {
+			fail(w, http.StatusNotFound, "NotFound", "no pod "+r.PathValue("name"))
+			return
+		}
+		answer(w, http.StatusOK, object{"kind": "Status", "apiVersion": "v1", "status": "Success"})
+	})
+	return mux
+}
 
-	go inf.Run()
+// save writes down what is wanted. The pods come later: that is the robot's work.
+func save(cluster *o.Cluster, w http.ResponseWriter, r *http.Request, code int) {
+	var body deployment
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		fail(w, http.StatusBadRequest, "BadRequest", err.Error())
+		return
+	}
+	d, err := toDeployment(body)
+	if err != nil {
+		fail(w, http.StatusUnprocessableEntity, "Invalid", err.Error())
+		return
+	}
+	if r.Method == http.MethodPost && cluster.Wanted(d.Name).Image != "" {
+		fail(w, http.StatusConflict, "AlreadyExists", d.Name+" exists already")
+		return
+	}
+	if err := cluster.Apply(d); err != nil {
+		fail(w, http.StatusUnprocessableEntity, "Invalid", err.Error())
+		return
+	}
+	answer(w, code, fromDeployment(d, cluster.Pods(d.Name), r.PathValue("namespace")))
+}
 
-	_ = store.Add("frontend", &o.Deployment{Name: "frontend", Image: "fe:v1", Replicas: 2})
-	fe := &o.Deployment{Name: "frontend", Image: "fe:v2", Replicas: 2}
-	_ = store.Update("frontend", fe)
-	_ = store.Update("frontend", fe) // duplicate — should be deduped in queue
+// ── The shapes of the Kubernetes API, as far as this lab needs them ──────────
 
-	time.Sleep(50 * time.Millisecond)
-	inf.Stop()
+type object = map[string]any
 
-	fmt.Printf("  WorkQueue length: %d (should be 1 after dedup)\n", wq.Len())
+type deployment struct {
+	Metadata struct{ Name string }
+	Spec     struct {
+		Replicas *int
+		Strategy struct {
+			RollingUpdate struct{ MaxSurge, MaxUnavailable *int }
+		}
+		Template struct {
+			Spec struct {
+				Containers []struct{ Image string }
+			}
+		}
+	}
+}
 
-	fmt.Println()
-	fmt.Println("Demo complete.")
+func toDeployment(body deployment) (o.Deployment, error) {
+	if len(body.Spec.Template.Spec.Containers) != 1 {
+		return o.Deployment{}, errors.New("a pod has exactly one container in this lab")
+	}
+	or := func(n *int, standard int) int {
+		if n == nil {
+			return standard
+		}
+		return *n
+	}
+	return o.Deployment{
+		Name:           body.Metadata.Name,
+		Image:          body.Spec.Template.Spec.Containers[0].Image,
+		Replicas:       or(body.Spec.Replicas, 1),
+		MaxSurge:       or(body.Spec.Strategy.RollingUpdate.MaxSurge, 1),
+		MaxUnavailable: or(body.Spec.Strategy.RollingUpdate.MaxUnavailable, 0),
+		Request:        o.Resources{CPU: 500, MemoryMB: 256}, // this lab gives every pod the same
+	}, nil
+}
+
+func fromDeployment(d o.Deployment, pods []o.Pod, namespace string) object {
+	ready, updated := 0, 0
+	for _, pod := range pods {
+		if pod.Status == o.Ready {
+			ready++
+		}
+		if pod.Image == d.Image {
+			updated++
+		}
+	}
+	labels := object{"app": d.Name}
+	return object{
+		"kind": "Deployment", "apiVersion": "apps/v1",
+		"metadata": object{"name": d.Name, "namespace": namespace, "labels": labels},
+		"spec": object{
+			"replicas": d.Replicas,
+			"selector": object{"matchLabels": labels},
+			"strategy": object{"type": "RollingUpdate", "rollingUpdate": object{
+				"maxSurge": d.MaxSurge, "maxUnavailable": d.MaxUnavailable,
+			}},
+			"template": object{
+				"metadata": object{"labels": labels},
+				"spec":     object{"containers": []object{{"name": d.Name, "image": d.Image}}},
+			},
+		},
+		"status": object{"replicas": len(pods), "readyReplicas": ready, "updatedReplicas": updated},
+	}
+}
+
+func fromPod(pod o.Pod, namespace string) object {
+	phase, ready := "Running", "False"
+	switch pod.Status {
+	case o.Pending:
+		phase = "Pending"
+	case o.Failed:
+		phase = "Failed"
+	case o.Ready:
+		ready = "True"
+	}
+	return object{
+		"kind": "Pod", "apiVersion": "v1",
+		"metadata": object{"name": pod.Name, "namespace": namespace, "labels": object{"app": pod.Deployment}},
+		"spec":     object{"nodeName": pod.Node, "containers": []object{{"name": pod.Deployment, "image": pod.Image}}},
+		"status":   object{"phase": phase, "conditions": []object{{"type": "Ready", "status": ready}}},
+	}
+}
+
+func answer(w http.ResponseWriter, code int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	if err := json.NewEncoder(w).Encode(body); err != nil {
+		log.Print(err)
+	}
+}
+
+func fail(w http.ResponseWriter, code int, reason, message string) {
+	answer(w, code, object{
+		"kind": "Status", "apiVersion": "v1", "status": "Failure",
+		"code": code, "reason": reason, "message": strings.TrimSpace(fmt.Sprint(message)),
+	})
 }

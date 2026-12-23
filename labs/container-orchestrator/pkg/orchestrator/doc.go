@@ -1,33 +1,17 @@
-// Package orchestrator implements a minimal container orchestrator modelled
-// after Kubernetes' core control-plane components.
+// Package orchestrator is a small container orchestrator in four versions.
 //
-// Three progressive stages live across the files in this package:
+// Somebody says what is wanted: three pods with the image shop:1. A robot reads
+// that, looks at what really runs, and starts and stops pods until the two are
+// the same. The versions are four robots for the same cluster:
 //
-//	pod.go        — Pod, Node, Resources, Scheduler (v0)
-//	reconciler.go — Reconciler, ControlLoop (v0)
-//	deployment.go — Deployment, ReplicaSet, DeploymentController, RollingUpdate (v1)
-//	health.go     — HealthChecker (v1)
-//	store.go      — Store[T], WatchEvent (v2)
-//	informer.go   — Informer[T], SharedInformerFactory (v2)
-//	queue.go      — WorkQueue with deduplication (v2)
+//	v0.go  reacts to messages. A message that gets lost is never repaired.
+//	v1.go  compares what is wanted with what runs. An update is an outage.
+//	v2.go  updates in steps, inside two limits. It looks at everything, always.
+//	v3.go  is told where something changed, and compares only there.
 //
-// Stage overview:
+// cluster.go is the world they work in: nodes, pods, and the line on which
+// changes are told. The pods are not real programs. queue.go belongs to v3.
 //
-//	v0 — Node + Pod model with reconcile loop.
-//	     Scheduler uses first-fit: scan nodes until one has enough allocatable
-//	     resources (CPU in millicores, memory in MB). Reconciler diffs desired
-//	     vs actual state and creates/terminates pods to converge.
-//
-//	v1 — Deployment controller + rolling update + health checks.
-//	     A Deployment manages a ReplicaSet per image version. Rolling updates
-//	     respect MaxSurge (new pods up before old pods down) and MaxUnavailable.
-//	     HealthChecker calls GET /health on each pod; 3 consecutive failures
-//	     mark the pod Failed, triggering replacement.
-//
-//	v2 — Watch API + informers + WorkQueue.
-//	     Store[T] is a thread-safe map with a Watch() method that streams
-//	     WatchEvent[T] on a channel. Informer[T] calls EventHandler callbacks.
-//	     SharedInformerFactory caches Informer instances per resource type.
-//	     WorkQueue deduplicates keys so a burst of 100 identical events is
-//	     processed as one reconcile call.
+// All of it uses the normal clock of Go. The tests turn that clock by hand
+// (testing/synctest), so a minute in a test takes no time.
 package orchestrator
