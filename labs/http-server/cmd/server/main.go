@@ -1,63 +1,69 @@
-// Command server starts the HTTP/1.1 demo server.
+// The shopping list as a server.
 //
-// Usage:
+//	go run ./cmd/server -addr 127.0.0.1:8080 -version v3
+//	curl http://127.0.0.1:8080/add -d milk
+//	curl http://127.0.0.1:8080/list
 //
-//	go run ./cmd/server          # starts on :8080 with v2 (pipelining + graceful shutdown)
-//	go run ./cmd/server -version=0  # HTTP/1.0 server
-//	go run ./cmd/server -version=1  # HTTP/1.1 keep-alive server (no pipelining)
-//	go run ./cmd/server -addr=:9090 # custom port
-//
-// Routes:
-//
-//	GET  /            → "Hello from your hand-rolled HTTP server!"
-//	GET  /echo        → echoes all request headers back as plain text
-//	POST /uppercase   → returns the request body uppercased
-//	GET  /chunked     → demonstrates chunked transfer encoding
+// Stop it with Ctrl-C while somebody waits for /picture/1, and see what each
+// version does. It listens on this computer only.
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
-	"fmt"
 	"log"
+	"net"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
-	"dev.pushkar/http-server/pkg/httpserver"
+	"github.com/pushkar1005/system-design-labs/labs/http-server/pkg/http1"
+	"github.com/pushkar1005/system-design-labs/labs/http-server/pkg/list"
+	"github.com/pushkar1005/system-design-labs/labs/http-server/pkg/trouble"
+	"github.com/pushkar1005/system-design-labs/labs/http-server/pkg/v3"
 )
 
 func main() {
-	addr := flag.String("addr", ":8080", "TCP address to listen on")
-	version := flag.Int("version", 2, "Server version: 0 (HTTP/1.0), 1 (HTTP/1.1), 2 (HTTP/1.1 + pipelining + graceful shutdown)")
+	addr := flag.String("addr", "127.0.0.1:8080", "where to listen")
+	name := flag.String("version", "v3", "v0, v1, v2 or v3")
+	work := flag.Duration("work", 2*time.Second, "how long a picture takes")
+	places := flag.Int("places", 1000, "how many connections at once")
 	flag.Parse()
 
-	switch *version {
-	case 0:
-		log.Printf("Starting HTTP/1.0 server on %s (one request per connection)\n", *addr)
-		srv := httpserver.NewV0(*addr, httpserver.HelloHandler)
-		if err := srv.ListenAndServe(); err != nil {
-			fmt.Fprintf(os.Stderr, "server error: %v\n", err)
-			os.Exit(1)
+	shop := &list.List{Work: *work}
+	for _, version := range trouble.Versions {
+		if version.Name != *name {
+			continue
 		}
-
-	case 1:
-		log.Printf("Starting HTTP/1.1 server on %s (keep-alive, router)\n", *addr)
-		srv := httpserver.NewV1(*addr)
-		srv.Mux = httpserver.BuildDefaultMux()
-		if err := srv.ListenAndServe(); err != nil {
-			fmt.Fprintf(os.Stderr, "server error: %v\n", err)
-			os.Exit(1)
+		serve, stop := version.New(shop.Handle, v3.Default)
+		l, err := net.Listen("tcp", *addr)
+		if err != nil {
+			log.Fatal(err)
 		}
-
-	case 2:
-		log.Printf("Starting HTTP/1.1 server on %s (pipelining, deadlines, graceful shutdown)\n", *addr)
-		srv := httpserver.NewV2(*addr)
-		srv.Mux = httpserver.BuildDefaultMux()
-		if err := srv.ListenAndServe(); err != nil {
-			fmt.Fprintf(os.Stderr, "server error: %v\n", err)
-			os.Exit(1)
+		log.Printf("server %s listens on http://%s", *name, l.Addr())
+		if stop != nil {
+			go waitForTheEnd(l, stop)
 		}
-
-	default:
-		fmt.Fprintf(os.Stderr, "unknown version: %d (use 0, 1, or 2)\n", *version)
-		os.Exit(1)
+		err = http1.Listen(l, *places, serve)
+		if !errors.Is(err, net.ErrClosed) {
+			log.Fatal(err)
+		}
+		log.Print("everybody has an answer, the end")
+		return
 	}
+	log.Fatalf("there is no version %q", *name)
+}
+
+// waitForTheEnd stops the server on SIGTERM or Ctrl-C. Whoever is still working
+// after 30 seconds is cut off.
+func waitForTheEnd(l net.Listener, stop func()) {
+	ctx, _ := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	<-ctx.Done()
+	log.Print("no new requests from now on")
+	stop()
+	l.Close()
+	time.Sleep(30 * time.Second)
+	log.Fatal("somebody took too long")
 }

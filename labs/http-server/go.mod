@@ -1,3 +1,3 @@
-module dev.pushkar/http-server
+module github.com/pushkar1005/system-design-labs/labs/http-server
 
-go 1.23
+go 1.25
