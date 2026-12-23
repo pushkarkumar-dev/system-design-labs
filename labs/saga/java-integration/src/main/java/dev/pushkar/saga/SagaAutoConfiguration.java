@@ -6,14 +6,10 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 
 /**
- * Spring Boot auto-configuration for the saga orchestrator client.
+ * Gives the application an {@link OrderClient}.
  *
- * <p>Any Spring Boot application that includes this module and sets
- * {@code saga.base-url} in {@code application.yml} gets a ready-to-inject
- * {@link SagaClient} bean with zero extra setup.
- *
- * <p>{@code @ConditionalOnMissingBean} means the application can override
- * the client by declaring its own bean — standard Spring Boot customization.
+ * <p>Spring Boot finds this class through the file
+ * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}.
  */
 @AutoConfiguration
 @EnableConfigurationProperties(SagaProperties.class)
@@ -21,7 +17,7 @@ public class SagaAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public SagaClient sagaClient(SagaProperties props) {
-        return new SagaClient(props.baseUrl());
+    public OrderClient orderClient(SagaProperties props) {
+        return new OrderClient(props);
     }
 }

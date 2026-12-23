@@ -5,29 +5,19 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import java.time.Duration;
 
 /**
- * Typed configuration for the saga orchestrator integration.
+ * The settings under {@code saga.*}.
  *
- * <p>Bound from {@code application.yml} under the {@code saga} prefix.
- *
- * <pre>
- * saga:
- *   base-url: http://localhost:8090
- *   timeout: PT30S
- * </pre>
+ * @param baseUrl where the Go coordinator is
+ * @param timeout how long to wait for one answer. An undo can take the coordinator a while
+ * @param tries   how often to send an order that gets no answer
+ * @param pause   how long to wait before the next try
  */
 @ConfigurationProperties(prefix = "saga")
-public record SagaProperties(
-        /** Base URL of the Go saga orchestrator HTTP server. */
-        String baseUrl,
-
-        /**
-         * Default timeout for saga execution requests.
-         * ISO-8601 duration, e.g. {@code PT30S} for 30 seconds.
-         */
-        Duration timeout
-) {
+public record SagaProperties(String baseUrl, Duration timeout, Integer tries, Duration pause) {
     public SagaProperties {
-        if (baseUrl == null)  baseUrl = "http://localhost:8090";
-        if (timeout == null)  timeout = Duration.ofSeconds(30);
+        if (baseUrl == null || baseUrl.isBlank()) baseUrl = "http://localhost:8090";
+        if (timeout == null) timeout = Duration.ofSeconds(30);
+        if (tries == null) tries = 3;
+        if (pause == null) pause = Duration.ofSeconds(1);
     }
 }
