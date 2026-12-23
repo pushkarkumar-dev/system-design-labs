@@ -3,11 +3,13 @@
    Titles, languages and all counts come from the content. A lab that is missing here stops the build. */
 import { getCollection } from 'astro:content';
 import { categoryName, isLive, languageName } from '../lib/live/labs';
+import { hidden } from '../lib/live/hidden.mjs';
+import path from '../../docs/live-labs/PATH.md?raw';
 
 /* AI first. On a laptop the long lists stand at the left and the short ones at the right */
 export const CATEGORIES: { slug: string; label: string; about: string }[] = [
   { slug: 'ai-foundations', label: 'AI Foundations', about: 'What is inside a language model, and how it learns, remembers and answers.' },
-  { slug: 'local-genai', label: 'Local GenAI', about: 'Voice, pictures and tools, with models that run on your own computer.' },
+  { slug: 'local-genai', label: 'Local GenAI', about: 'What it takes to run models on your own computer.' },
   { slug: 'storage', label: 'Storage', about: 'How a database keeps its promises, and finds one row among millions.' },
   { slug: 'distributed', label: 'Distributed', about: 'Many computers and one answer, even when some of them fail.' },
   { slug: 'platform', label: 'Platform', about: 'What runs your code after you press deploy.' },
@@ -130,18 +132,27 @@ async function read(): Promise<Group[]> {
   for (const { data } of labs) if (!LABS[data.slug]) bad.push(`${data.slug} is not in it`);
   for (const [slug, f] of Object.entries(LABS)) {
     if (!labs.some((l) => l.data.slug === slug)) bad.push(`${slug} is not a lab any more`);
+    if (!isLive.has(slug) && !hidden.has(slug)) bad.push(`${slug} has no running machine, so it has to stand in src/lib/live/hidden.mjs`);
     if (f.one.length > 90) bad.push(`the sentence of ${slug} has ${f.one.length} characters, not 90`);
     for (const k of f.kinds.split(' ')) if (!KINDS.some(([kind]) => kind === k)) bad.push(`${slug}: there is no kind "${k}"`);
   }
   if (bad.length) throw new Error(`src/data/catalog.ts: ${bad.join('; ')}`);
   return CATEGORIES.map((c) => ({
     ...c, full: categoryName[c.slug],
-    items: labs.filter((l) => l.data.category === c.slug).sort((a, b) => order.indexOf(a.data.slug) - order.indexOf(b.data.slug)).map(({ data }) => ({
+    items: labs.filter((l) => l.data.category === c.slug && !hidden.has(l.data.slug)).sort((a, b) => order.indexOf(a.data.slug) - order.indexOf(b.data.slug)).map(({ data }) => ({
       ...LABS[data.slug], slug: data.slug, title: data.title, plain: data.title.replace(/^Build Your Own /, '').replace(/ from Scratch$/i, ''), category: c.slug, label: c.label,
       /* one lab is written in Go and in Java: it counts as Go, like the others of its category */
       language: data.language === 'mixed' ? 'go' : data.language, languageName: languageName[data.language], kinds: LABS[data.slug].kinds.split(' '), versions: data.stages.map((s) => s.title), live: isLive.has(data.slug),
     })),
   }));
+}
+
+/* the lab after this one. When it is hidden, the path goes on to the next one that can be seen */
+const PATH = Object.fromEntries([...path.matchAll(/^\| ([a-z0-9-]+) \| ([a-z0-9-]+) \|/gm)].map((m) => [m[1], m[2]]));
+export function nextOf(next: { slug: string; name: string; say: string }) {
+  let { slug } = next;
+  while (hidden.has(slug)) slug = PATH[slug];
+  return slug === next.slug ? next : { slug, name: LABS[slug].name, say: LABS[slug].one };
 }
 
 /* the filters, with how many labs each of them leaves */

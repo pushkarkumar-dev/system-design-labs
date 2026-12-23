@@ -150,6 +150,10 @@ end = { say: '<b>No broken promise.</b> But the queue grows.', go: 'Next: v2, sh
 
 `check.mjs` writes cases from the page's simulation into `labs/<slug>/tests/` (a small text or JSON file), and a test in the lab's language runs the real code on them. See `src/live/labs/wal/check.mjs` and `labs/wal/tests/page.rs`. When the simulation changes: `node tools/labs_check.mjs <slug> --write`, then the lab's tests.
 
+## A lab that is not ready
+
+Its name stands in `src/lib/live/hidden.mjs`. No list shows it, no text links to it, "Next lab" goes past it, and its address says that it is being rebuilt. The interview pages link to its code. When the lab is finished, take the name off the list. Nothing else has to be changed: the links in the texts are still there and come back.
+
 ## Check
 
 ```bash

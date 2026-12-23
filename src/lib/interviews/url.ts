@@ -11,6 +11,8 @@
 // A path whose last segment has a file extension (e.g. "sitemap-index.xml") is left
 // without the slash, because it names a file, not a page.
 
+import { codeUrl, hidden } from '../live/hidden.mjs';
+
 const BASE = (import.meta.env.BASE_URL ?? '/').replace(/\/+$/, '');
 
 export function url(path = ''): string {
@@ -33,7 +35,8 @@ export function url(path = ''): string {
 export const links = {
   hub: () => url('interviews'),
   page: (id: string) => url(`interviews/${id}`),
-  lab: (slug: string) => url(slug),
+  /** The lab's page, or its code on GitHub while the lab is being rebuilt. */
+  lab: (slug: string) => (hidden.has(slug) ? codeUrl(slug) : url(slug)),
   questions: () => url('interviews/questions'),
   /** The question's row in the bank (#q-<id>). */
   question: (id: string) => `${url('interviews/questions')}#q-${id}`,

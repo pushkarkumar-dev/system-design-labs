@@ -4,6 +4,7 @@ import mdx from '@astrojs/mdx';
 import sitemap from '@astrojs/sitemap';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
+import { hidden, rehypeHidden } from './src/lib/live/hidden.mjs';
 
 // Single-dollar inline math is off: prose like "$120K" or "$0.002 per call" must
 // stay text. Display math ($$…$$) still renders through KaTeX.
@@ -17,9 +18,9 @@ export default defineConfig({
   integrations: [
     mdx({
       remarkPlugins: [[remarkMath, mathOptions]],
-      rehypePlugins: [rehypeKatex],
+      rehypePlugins: [rehypeKatex, rehypeHidden],
     }),
-    sitemap(),
+    sitemap({ filter: (page) => !hidden.has(new URL(page).pathname.split('/')[2]) }),
   ],
 
   markdown: {
