@@ -211,7 +211,7 @@ func TestHeadersArriveAsTheyWere(t *testing.T) {
 				t.Error("a header for one connection has to stop here")
 			}
 			if v.status != 301 || v.header.Get("Location") != "/elsewhere" {
-				t.Errorf("the visitor has to follow the redirect himself: %+v", v)
+				t.Errorf("the visitor has to follow the redirect: %+v", v)
 			}
 		}
 	})

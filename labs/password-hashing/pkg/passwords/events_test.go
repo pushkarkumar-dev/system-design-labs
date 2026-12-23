@@ -35,13 +35,13 @@ func stolenTable(t *testing.T, h passwords.Hasher) map[string]string {
 }
 
 // The thief has the table and tries 20 popular passwords. How many users fall, and how many hashes
-// does he compute for it?
+// does that take?
 func TestWhatAThiefFindsInTheTable(t *testing.T) {
 	want := []struct{ found, hashes int }{
 		{6, 20},  // one hash for each guess, for all users together
 		{6, 128}, // every user alone, and every hash is slow
 		{6, 128}, // the same, and every hash needs its own block of memory
-		{0, 200}, // he can't tell a right guess from a wrong one
+		{0, 200}, // nothing tells a right guess from a wrong one
 	}
 	for i, h := range versions(t) {
 		rows := stolenTable(t, h)
@@ -52,7 +52,7 @@ func TestWhatAThiefFindsInTheTable(t *testing.T) {
 			found, hashes = passwords.CrackTogether(rows, passwords.Popular)
 		case 1, 2:
 			found, hashes = passwords.Crack(rows, passwords.Popular, h)
-		case 3: // the pepper is not in the table, so he tries without it
+		case 3: // the pepper is not in the table, so the thief tries without it
 			for name, row := range rows {
 				rows[name] = strings.TrimPrefix(row, "{pepper1}")
 			}

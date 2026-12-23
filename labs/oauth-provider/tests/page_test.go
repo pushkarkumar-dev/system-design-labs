@@ -255,7 +255,7 @@ func TestTheSameAnswerAtTheDoor(t *testing.T) {
 	}
 }
 
-// attack is one row of "Break it": does the thief get what he wants, and for how long?
+// attack is one row of "Break it": does the thief get in, and for how long?
 func attack(t *testing.T, v int, harm string, choice int) (bool, int) {
 	t.Helper()
 	s, clk := world()
@@ -280,7 +280,7 @@ func attack(t *testing.T, v int, harm string, choice int) (bool, int) {
 
 	ask := app.Start(photos, "photos:read")
 	if harm == "link" {
-		// The thief starts the login with a secret of his own, so PKCE is no help.
+		// The thief starts the login with their own secret, so PKCE is no help.
 		ask.Redirect = []string{"https://print.example.evil.example", "https://evil.example", "https://print.example/photos"}[choice]
 		app.Redirect = ask.Redirect
 	}

@@ -1,5 +1,5 @@
 /* The picture of this lab. On top is Alice's browser: an open street between the app and the login server, and the thief
-   stands below and looks at it. The pipes are closed. What travels is a card, and a card on the street leaves a copy in his
+   stands below and looks at it. The pipes are closed. What travels is a card, and a card on the street leaves a copy in the thief's
    pocket. Story and traffic both build their pictures here. The things themselves are drawn in cards.js. */
 import { createStage as board } from '../../board.js';
 import { INK, MONO, clamp, lerp, rgba } from '../../ink.js';
@@ -45,7 +45,7 @@ const picture = (s) => ({ narrow }) => {
   if (!door) { box('app', 'printer', 'Print app', s.app); box('login', 'app', 'Login server', s.login); if (!narrow || s.intro) box('alice', 'person', 'Alice', s.alice); box('quiz', 'quiz', 'Quiz app', s.quiz); if (!narrow || (see('pocket') && s.thief)) box('thief', 'thief', 'A thief', s.thief); }
   else { box('app', 'printer', 'Print app', s.app, D.who); box('quiz', 'quiz', 'Quiz app', s.quiz, D.who); box('thief', 'thief', 'A thief', s.thief, s.app || s.quiz ? D.thief : D.who); }
   const tall = narrow ? 1 : 1, album = s.album;
-  if (s.pocket && see('pocket') && !door) tray('pocket', s.pocket.name || 'In his pocket', { slots: s.pocket.slots || [2, 1], tone: s.pocket.hot ? 'fail' : undefined, focus: s.pocket.focus });
+  if (s.pocket && see('pocket') && !door) tray('pocket', s.pocket.name || 'In the pocket', { slots: s.pocket.slots || [2, 1], tone: s.pocket.hot ? 'fail' : undefined, focus: s.pocket.focus });
   if (s.keep && see('keep') && !door) tray('keep', s.keep === true ? 'Only the app knows' : s.keep, { slots: [1, 1], tone: 0 }); if (s.prints && see('prints') && !door) tray('prints', 'Printed', { slots: [1, 1] });
   if (s.notes && see('notes') && !door) tray('notes', "The login server's notes", { short: 'Its notes', slots: [1, 1] }); if (s.desk && !door) tray(s.desk.lines ? 'lines' : 'desk', s.desk.name, { slots: [1, 1], tone: s.desk.fit === false ? 'fail' : undefined });
   /* the album: closed it is dark glass, open one sees the photos */
@@ -93,7 +93,7 @@ export function createStage(canvas, o) {
     for (const id of s.pipes || []) if (P.pipes[id] && !(narrow && s.span)) { const pts = P.pipes[id].map(px); pipe(g, pad, pts, { at: near(pts), name: id === 'login' ? (narrow ? undefined : 'its own line, closed') : undefined }); }
     if (s.window) {
       const [wx, wy, ww, wh] = P.window, w = s.window, text = JSON.stringify(w.bar || null); if (text !== bar) { bar = text; barAt = still ? -9 : pad.time; } const up = pad.calm || !w.bar ? 1 : clamp((pad.time - barAt - (w.wait || 0)) / .5, 0, 1);
-      /* his eye: a cone of light from the thief to the street */
+      /* the eye: a cone of light from the thief to the street */
       const e = pad.get('m', 'thief'); if (e && s.thief && !s.thief.asleep) { const ex = api.X(e.now.x), ey = api.Y(e.now.y) - (narrow ? 34 : 52) * k, a = .1 + .3 * glow, c = g.createLinearGradient(0, ey, 0, api.Y(wy + wh)); c.addColorStop(0, `rgba(255,140,118,${a * 1.6})`); c.addColorStop(1, `rgba(255,140,118,${a * .35})`); pad.path([ex - 3 * k, ey], [api.X(wx + ww * .12), api.Y(wy + wh * .7)], [api.X(wx + ww * .88), api.Y(wy + wh * .7)], [ex + 3 * k, ey]); g.fillStyle = c; g.fill(); }
       browser(g, pad, api.X(wx), api.Y(wy), api.U(ww), api.V(wh), { bar: w.bar, up, name: w.name || "Alice's browser", seen: s.thief && !s.thief.asleep ? glow : 0 }); if (w.form) form(api, P, w);
     }

@@ -8,7 +8,7 @@ import (
 // Plain is v0: it keeps a copy and shows it for as long as the origin allows.
 //
 // Problem: the moment when the copy is too old. Everybody who comes before the
-// new one is here goes to the origin himself, and when the origin is down,
+// new one is here goes to the origin alone, and when the origin is down,
 // everybody gets an error.
 type Plain struct {
 	origin http.RoundTripper

@@ -179,7 +179,7 @@ func (l *loginServer) userinfo(w http.ResponseWriter, r *http.Request) {
 }
 
 // sessions remembers who is logged in. The cookie is only a random number. With the user's name
-// in it, everybody could write "bob" into his own cookie and be Bob.
+// in it, everybody could write "bob" into their own cookie and be Bob.
 type sessions struct {
 	mu    sync.Mutex
 	users map[string]string

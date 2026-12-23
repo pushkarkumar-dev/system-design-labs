@@ -56,7 +56,7 @@ func (v version) thief(ask oauth.Ask, address string) (string, error) {
 		Code:     must(url.Parse(address)).Query().Get("code"),
 		Client:   ask.Client,
 		Redirect: ask.Redirect,
-		Verifier: ask.Challenge, // the nearest thing to the secret that he has
+		Verifier: ask.Challenge, // the nearest thing to the secret that the thief has
 	})
 	return tokens.Access, err
 }
@@ -121,7 +121,7 @@ func TestWhatEachVersionLetsIn(t *testing.T) {
 			return result{app: v.look(token, err, "photos:delete")}
 		}, [4]result{{app: "in"}, {app: "in"}, {app: "in"}, {app: oauth.ErrNotAllowed.Error()}}},
 
-		{"a login link of the thief, with his own return address", func(s *oauth.Server, c *clock, v version) result {
+		{"a login link of the thief, with their own return address", func(s *oauth.Server, c *clock, v version) result {
 			thief := &oauth.App{ID: "print-app", Redirect: "https://print.example.evil.example"}
 			address, err := v.authorize("alice", thief.Start(photos, "photos:read"))
 			if errors.Is(err, oauth.ErrRedirect) {

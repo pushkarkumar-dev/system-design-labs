@@ -213,7 +213,7 @@ func TestPKCEVerifierMismatchRejected(t *testing.T) {
 	code := codeIn(t, must(v2.Authorize("alice", askWith(challenge, "S256"))))
 	swap := oauth.Swap{Code: code, Client: "print-app", Redirect: "https://print.example"}
 
-	// The thief knows the challenge, because it passed the browser. He can leave the verifier
+	// The thief knows the challenge, because it passed the browser. They can leave the verifier
 	// out, guess, or try the challenge itself.
 	for _, tried := range []string{"", "a guess", challenge, verifier + "x"} {
 		swap.Verifier = tried
@@ -380,7 +380,7 @@ func TestStateParameterPreserved(t *testing.T) {
 
 // --- the app ---
 
-// Mallory logs in as himself, stops before the last step, and gets Alice to open the address.
+// Mallory logs in as Mallory, stops before the last step, and gets Alice to open the address.
 func TestAppRefusesAnAnswerItDidNotAskFor(t *testing.T) {
 	s, _ := world()
 	v1 := oauth.V1{Server: s}

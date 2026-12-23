@@ -35,8 +35,8 @@ func (a *App) Start(resource, scope string) Ask {
 }
 
 // Back takes the address that the browser came back with. The state has to be the one from
-// Start: otherwise a thief could slip his own code into Alice's browser, and she would work in
-// his account without knowing it.
+// Start: otherwise a thief could slip their own code into Alice's browser, and she would work in
+// the thief's account without knowing it.
 func (a *App) Back(address string) (Swap, error) {
 	u, err := url.Parse(address)
 	if err != nil {

@@ -200,7 +200,7 @@ func TestThePageSaysWhatTheCodeDoes(t *testing.T) {
 				found, n = passwords.CrackTogether(rows, passwords.Popular)
 			} else {
 				h := hasher(t, v, false)
-				if v == 3 && f[2] == "table" { // he has no pepper, only the slow hash
+				if v == 3 && f[2] == "table" { // the thief has no pepper, only the slow hash
 					h = small
 					for name, row := range rows {
 						rows[name] = row[strings.Index(row, "}")+1:]

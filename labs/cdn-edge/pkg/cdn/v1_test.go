@@ -105,9 +105,9 @@ func TestAPurgeAlsoCountsForPagesOnTheirWay(t *testing.T) {
 			t.Errorf("after the purge: %+v", v)
 		}
 		if v := <-second; v.body != "new" {
-			t.Errorf("he waited while the page was purged: %+v", v)
+			t.Errorf("the second visitor waited while the page was purged: %+v", v)
 		}
-		<-first // his question was older than the purge
+		<-first // this question was older than the purge
 	})
 }
 

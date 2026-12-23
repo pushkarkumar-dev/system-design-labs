@@ -21,8 +21,8 @@ import java.util.Date;
  * v1 with Nimbus, and the attack of 2015. Run: {@code mvn compile exec:java
  * -Dexec.mainClass=dev.pushkar.jwt.AlgorithmConfusionDemo}
  *
- * <p>The thief is a normal user with a token of his own. He writes "admin" into it, writes HS256 into
- * the header and signs with the bytes of the public key. He needs nothing that is secret.
+ * <p>The thief is a normal user with an honest token, who writes "admin" into it, writes HS256 into
+ * the header and signs with the bytes of the public key. Nothing of that is secret.
  */
 public class AlgorithmConfusionDemo {
 

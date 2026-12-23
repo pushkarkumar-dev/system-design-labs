@@ -19,7 +19,7 @@ type Copy struct {
 	Body   []byte
 
 	Keep bool // it may be kept, and shown to others
-	Pass bool // it is not for the cache: every visitor asks the origin for himself
+	Pass bool // it is not for the cache: every visitor asks the origin again
 
 	Born    time.Time // when the origin was asked for it
 	Fresh   time.Time // until then nobody has to ask again

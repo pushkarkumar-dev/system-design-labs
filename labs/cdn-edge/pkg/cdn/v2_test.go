@@ -28,7 +28,7 @@ func TestTheTimeInTheRegionCounts(t *testing.T) {
 }
 
 // While a purge is on its way from machine to machine, somebody visits each city
-// as soon as it is empty. He must not bring the old edition back.
+// as soon as it is empty. That must not bring the old edition back.
 func TestThePurgeStartsAtTheRegion(t *testing.T) {
 	bubble(t, func(t *testing.T) {
 		site := newWebsite()

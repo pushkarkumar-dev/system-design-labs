@@ -85,7 +85,7 @@ func TestV1TheFirstRuleThatFitsDecides(t *testing.T) {
 		{User{ID: "ana", Email: "ana@example.com"}, true, "the domain fits"},
 		{User{ID: "alice"}, true, "seat 49"},
 		{User{ID: "bob"}, true, "seat 27"},
-		{User{ID: "user-0"}, Seat("user-0", "new-checkout") < 50, "his seat decides"},
+		{User{ID: "user-0"}, Seat("user-0", "new-checkout") < 50, "the seat decides"},
 		{User{Email: "ana@EXAMPLE.com"}, true, "mail domains know no capitals"},
 		{User{Email: "ana@not-example.com"}, false, "another domain with the same end"},
 		{User{Email: "example.com"}, false, "no mail address"},

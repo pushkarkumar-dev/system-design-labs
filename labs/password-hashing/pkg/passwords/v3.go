@@ -13,7 +13,7 @@ import (
 // into every password before the slow hash. With the table alone, a thief can't even find out
 // whether "123456" is right.
 //
-// He mustn't find it next to the table: a pepper in the same backup protects nobody.
+// It must not lie next to the table: a pepper in the same backup protects nobody.
 type Peppered struct {
 	inner   Hasher
 	peppers map[int][]byte // every row says which one it needs

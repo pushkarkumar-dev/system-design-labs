@@ -1,6 +1,6 @@
 /* Logins all the time, for "Break it" and the missions. Eight people print their photos, and the thief copies what passes on
-   the street. Every token, code and hash is made and checked by provider.js. What lies in his pocket can be pressed: then he
-   uses it. The logins are slowed down, so that one can see them. One second of the visitor is one minute in the life of a token. */
+   the street. Every token, code and hash is made and checked by provider.js. What lies in the thief's pocket can be pressed: then
+   it is used. The logins are slowed down, so that one can see them. One second of the visitor is one minute in the life of a token. */
 import { PHOTOS, QUIZ, createApp, createProvider, hash, look, maker } from './provider.js';
 import { scene } from './scene.js';
 import { BAR, TEN, bytesOf, codeCard, face, hashCard, patternOf, rows, secretCard, states, tokenCard } from './story.js';
@@ -28,7 +28,7 @@ export function createLive({ version = 3, life = 60, back = '', how = {}, random
     if (kind === 'swap') { const r = login.exchange(j.swap, now); if (r.token) j.token = r.token; else { j.lost = true; said = { text: ['Used before', 'bad'], until: tick + 2 }; } for (const n of notes) if (n.code === j.swap.code) n.used = true; for (const c of pocket) if (c.code === j.swap.code) c.spent = true; }
     if (kind === 'show') { if (look(version, j.token, 'photos:read', now).ok) { printed++; last = j.p.photo; if (j.p.open !== 'thief') open(j.p, 'app', tick + 1.8); events.push(['step', .18]); } }
   }
-  /* the thief takes something out of his pocket: a token goes to the photo API, a code to the login server */
+  /* the thief takes something out of the pocket: a token goes to the photo API, a code to the login server */
   function use(c) { c.use = tick; events.push(['step', .3]); }
   function used(c) {
     c.use = undefined; const p = c.who; let token = c.token, why = '', harm = 'later';
@@ -47,13 +47,13 @@ export function createLive({ version = 3, life = 60, back = '', how = {}, random
   function finish(r, m = mode) { mode = m; mode.done = true; mode.t = 0; mode.result = r; if (mode.guess !== null && mode.guess !== undefined) { mode.right = mode.guess === mode.truth(r); events.push([mode.right ? 'yes' : 'no']); } events.push(['result', r]); }
   live.close = () => { mode = null; next = tick + .3; };
   const done = (m, ok, more = {}) => ({ harm: m.harm, ok, who: m.p.name, minutes: ok && m.token ? left(m.token) : 0, broken: ok ? 1 : 0, ...more });
-  const yes = { question: 'Does he get into the album?', answers: [['Yes', true], ['No', false]], truth: (r) => r.ok };
+  const yes = { question: 'Does the thief get into the album?', answers: [['Yes', true], ['No', false]], truth: (r) => r.ok };
 
   live.race = () => {
     allow(); const p = victim(), j = start(p), a = login.authorize(p.user, j.ask, now), m = { kind: 'film', harm: 'race', p, j, a, first: version > 1 ? 3.1 : 1.8 }; if (version === 0) { m.token = a.token; const r = look(0, a.token, 'photos:read', now); return show({ ...m, ...yes, second: 1.7, r: done(m, r.ok) }); }
     const swap = j.app.back(a).swap; if (version === 1) { const his = login.exchange({ ...swap, verifier: '' }, now), mine = login.exchange(swap, now); m.token = his.token; m.late = mine.why; const r = look(1, his.token, 'photos:read', now); return show({ ...m, question: 'Both have the code now. Who gets the token?', answers: [['The app', 'app'], ['The thief', 'thief'], ['Nobody', 'nobody']], truth: (x) => (x.ok ? 'thief' : 'app'), second: 3.5, r: done(m, r.ok) }); }
-    /* with PKCE he has to show something, and the visitor chooses what */
-    const wants = (shown, verifier) => () => { const got = login.exchange({ ...swap, verifier }, now); mode.token = got.token; mode.shown = shown; mode.verifier = verifier; mode.r = done(mode, !!got.token && look(version, got.token, 'photos:read', now).ok, { why: got.why, shown }); half(); }; show({ ...m, second: 2.7, choices: [['Only the code', wants('code', '')], ['The hash he has copied', wants('hash', j.ask.challenge)], ['A made-up secret', wants('guess', secret())]] });
+    /* with PKCE the thief has to show something, and the visitor chooses what */
+    const wants = (shown, verifier) => () => { const got = login.exchange({ ...swap, verifier }, now); mode.token = got.token; mode.shown = shown; mode.verifier = verifier; mode.r = done(mode, !!got.token && look(version, got.token, 'photos:read', now).ok, { why: got.why, shown }); half(); }; show({ ...m, second: 2.7, choices: [['Only the code', wants('code', '')], ['The copied hash', wants('hash', j.ask.challenge)], ['A made-up secret', wants('guess', secret())]] });
   };
   live.later = () => {
     allow(); const p = victim(), j = start(p), then = now - OLD * MIN, a = login.authorize(p.user, j.ask, then), m = { kind: 'film', harm: 'later', p, j, a, first: 1.9, second: 1.9 }; let why = '';
@@ -111,7 +111,7 @@ export function createLive({ version = 3, life = 60, back = '', how = {}, random
       const h = m.j.ask.challenge, H = hashCard(h), S = secretCard(m.j.app.verifier); s.keep = true; delete s.prints; rest('own', S, 'keep:0/2'); rest('ownh', H, 'keep:1/2'); if (one && t < 1.35) s.window.bar = BAR.hash(h); if (one) { move('h', H, TO, 0, 1.2, false); move('ph', H, ['window', 'pocket:0/2'], .6, 1.1); move('code', what, FRO, 1.35, 2.9); move('pc', what, ['window', 'pocket:1/2'], 2.1, 2.7); return scene(s); }
       rest('code', what, 'app'); if (m.shown !== 'hash') rest('ph', H, 'pocket:0/2'); const shown = m.shown === 'hash' ? H : m.shown === 'guess' ? secretCard(m.verifier, { sub: 'made up', hot: true }) : null, from = m.shown === 'hash' ? 'pocket:0/2' : 'thief'; move('pc', { ...what, dead: !m.r.ok ? undefined : t > .8 }, ['pocket:1/2', 'far', 'login2'], 0, .8, !m.r.ok || t < 1); if (shown) move('shown', shown, [m.shown === 'hash' ? from : 'pocket:0/2', 'far', 'login1'], .1, .9);
       if (m.r.ok) { s.login.tag = t > .8 ? ['No secret, no check', 'bad'] : undefined; move('t', token, ['login', 'far', 'beside'], 1.1, 2.0); opens(2.1); return scene(s); }
-      if (t > .8) { s.desk = { k: 'pkce', name: 'The login server compares', left: { name: 'the hash from before', bytes: patternOf(h) }, right: { name: m.shown === 'code' ? 'the hash of nothing' : 'the hash of what he shows', bytes: bytesOf(m.verifier) }, fit: t > 1.4 ? false : undefined }; } if (t > 1.4) s.login.tag = ['Wrong secret', 'bad']; return scene(s);
+      if (t > .8) { s.desk = { k: 'pkce', name: 'The login server compares', left: { name: 'the hash from before', bytes: patternOf(h) }, right: { name: m.shown === 'code' ? 'the hash of nothing' : 'the hash of what is shown', bytes: bytesOf(m.verifier) }, fit: t > 1.4 ? false : undefined }; } if (t > 1.4) s.login.tag = ['Wrong secret', 'bad']; return scene(s);
     }
     if (one) { if (race) move('main', what, ['login', 'right', 'window'], 0, .9); move('copy', stolen, ['window', 'pocket:0/1'], race ? 1.0 : .8, race ? 1.6 : 1.4); return scene(s); }
     if (race) move('main', { ...what, dead: version === 1 && t > 2.2 }, version ? (t < .9 ? ['window', 'left', 'app'] : t < 2.2 ? IN : OUT) : ['window', 'left', 'app'], t < .9 || !version ? 0 : t < 2.2 ? 1.0 : 2.3, t < .9 || !version ? .8 : t < 2.2 ? 2.1 : 3.3);
@@ -133,17 +133,17 @@ export function createLive({ version = 3, life = 60, back = '', how = {}, random
       const text = STORY[m.harm](m, version); if (m.half) return is(text[1]); if (m.choices && m.t > Math.min(m.first, 1.4)) return { text: text[0], ask: guessing, acts: m.choices }; if (m.choices || !guessing || m.guess !== null) { m.waits = false; return is(text[0]); }
       m.waits = true; if (m.t < m.first) return is(text[0]); return { text: `${text[0]} **${m.question}**`, ask: true, acts: m.answers.map(([w, v]) => [w, () => { m.guess = v; m.waits = false; }]) };
     }
-    const n = inside(); if (n > 5 && version === 0) return { text: `**The thief can open ${n} of 8 albums,** and all he does is look. Press a token in his pocket.`, bad: true, acts: [] };
-    return is(['Every login leaves a token in the address, and the thief copies it. **Press one in his pocket.**', 'Only codes pass on the street, and each one works once. **Press a new one in his pocket,** and be faster than the app.', 'A hash and a code pass on the street, the secret never does. **Press what he has copied.**', 'The street is safe, and the photo API reads every token. **Press what he has copied,** or try the attacks.'][version]);
+    const n = inside(); if (n > 5 && version === 0) return { text: `**The thief can open ${n} of 8 albums,** and only has to look. Press a token in the pocket.`, bad: true, acts: [] };
+    return is(['Every login leaves a token in the address, and the thief copies it. **Press one in the pocket.**', 'Only codes pass on the street, and each one works once. **Press a new one in the pocket,** and be faster than the app.', 'A hash and a code pass on the street, the secret never does. **Press a copy in the pocket.**', 'The street is safe, and the photo API reads every token. **Press a copy in the pocket,** or try the attacks.'][version]);
   };
   return live;
 }
 const STORY = {
-  race: (m, v) => (v === 0 ? [`${m.p.name} logs in, and the token passes on the street. The thief has a copy.`, 'He shows his copy to the photo API.'] : v === 1 ? [`${m.p.name} logs in. The code passes on the street, and the thief copies it.`, 'He sends the code at once, and the app sends it a moment later.'] : [`He has the code and the hash of ${m.p.name}'s login. The login server asks for the secret. **What does he show?**`, m.shown === 'code' ? 'He sends the code, and no secret.' : 'The login server makes a hash of it, and compares.']),
-  later: (m, v) => [`The address of ${m.p.name}'s last login stands in the history. It is ${OLD} minutes old.`, v ? 'He sends the old code to the login server.' : 'He shows the old token to the photo API.'],
+  race: (m, v) => (v === 0 ? [`${m.p.name} logs in, and the token passes on the street. The thief has a copy.`, 'The thief shows the copy to the photo API.'] : v === 1 ? [`${m.p.name} logs in. The code passes on the street, and the thief copies it.`, 'The thief sends the code at once, and the app a moment later.'] : [`The thief has the code and the hash of ${m.p.name}'s login. The login server asks for the secret. **What can the thief show?**`, m.shown === 'code' ? 'The thief sends the code, and no secret.' : 'The login server makes a hash of it, and compares.']),
+  later: (m, v) => [`The address of ${m.p.name}'s last login stands in the history. It is ${OLD} minutes old.`, v ? 'The thief sends the old code to the login server.' : 'The thief shows the old token to the photo API.'],
   quiz: (m) => [`${m.p.name} plays a quiz, and the quiz has a token. Now it knocks at the photo API.`, 'The photo API looks at the token.'],
   delete: () => ['The print app may read the photos. Now it wants to delete one.', 'The photo API looks at the token.'],
-  link: (m) => [`The thief sends ${m.p.name} a login link. The answer shall go to him. **Which address does he write into it?**`, 'The login server compares the address with the one it knows.'],
+  link: (m) => [`The thief sends ${m.p.name} a login link, and wants the answer. **Which address goes into the link?**`, 'The login server compares the address with the one it knows.'],
 };
 
 /* one field of the table of results: [what stands there, is it bad, the same in words] */
@@ -152,9 +152,9 @@ export const cell = (r) => (r.harm === 'delete' ? [r.ok ? 'gone' : 'out', r.ok, 
 /* what came out, in words: { text, bad, go: a better version } */
 export function verdict(r, version) {
   const on = (text, go) => ({ text, bad: true, go }), off = (text) => ({ text }), min = many(r.minutes, 'minute');
-  if (r.harm === 'race') return r.ok ? (version === 0 ? on(`**In, for ${min}.** A copy of the token is as good as the real one, and it passed on the street.`, 1) : version === 1 ? on(`**In, for ${min}.** A code works once, and he was the first. The app hears: used before.`, 2) : on(`**In, for ${min}.** He sent no secret at all, and nobody minded.`, null)) : off({ code: '**Sent away.** He has the code, but not the secret. The app will get its token.', hash: '**Sent away.** The server makes a hash of what he shows, and the hash of a hash is another pattern.', guess: '**Sent away.** The hash of his secret is another pattern. Nobody guesses 32 random bytes.' }[r.shown]);
-  if (r.harm === 'later') return r.ok ? on(version === 0 ? `**In, for ${r.minutes} more minutes.** The token was still in the address, and it works until it ends.` : `**In, for ${r.minutes} more minutes.** This code should not work any more.`, version === 0 ? 1 : null) : off(r.why === 'expired' ? '**Sent away.** This token has ended. A short life helps, a little.' : r.why === 'verifier' ? '**Sent away.** He has an old code, and he does not know the secret behind it.' : r.why === 'used' ? '**Sent away.** The app has used this code before, and a code works only once.' : '**Sent away.** This code is too old. It ends after ten minutes.');
+  if (r.harm === 'race') return r.ok ? (version === 0 ? on(`**In, for ${min}.** A copy of the token is as good as the real one, and it passed on the street.`, 1) : version === 1 ? on(`**In, for ${min}.** A code works once, and the thief was first. The app hears: used before.`, 2) : on(`**In, for ${min}.** The thief sent no secret at all, and nobody minded.`, null)) : off({ code: '**Sent away.** The thief has the code, but not the secret. The app will get its token.', hash: '**Sent away.** The server makes a hash of what it is shown, and the hash of a hash is another pattern.', guess: '**Sent away.** The hash of a made-up secret is another pattern. Nobody guesses 32 random bytes.' }[r.shown]);
+  if (r.harm === 'later') return r.ok ? on(version === 0 ? `**In, for ${r.minutes} more minutes.** The token was still in the address, and it works until it ends.` : `**In, for ${r.minutes} more minutes.** This code should not work any more.`, version === 0 ? 1 : null) : off(r.why === 'expired' ? '**Sent away.** This token has ended. A short life helps, a little.' : r.why === 'verifier' ? '**Sent away.** The code is old, and the thief does not know the secret behind it.' : r.why === 'used' ? '**Sent away.** The app has used this code before, and a code works only once.' : '**Sent away.** This code is too old. It ends after ten minutes.');
   if (r.harm === 'quiz') return r.ok ? on(`**${r.who}'s album is open for the quiz.** The seal is real, and nobody has read for whom the token is.`, 3) : off('**Sent away.** On the token stands quiz.example, and the photo API reads that now.');
   if (r.harm === 'delete') return r.ok ? on('**The photo is gone.** On the token stands photos:read, but nobody has looked at that line.', 3) : off('**Sent away.** The token may read. To delete, it would need photos:delete.');
-  return r.ok ? on(`**The code went to the thief, and he is in for ${min}.** The secret does not help here, because the link was his own.`, null) : off(r.sent ? '**The answer goes to the print app itself.** This page belongs to it, so the thief gets nothing.' : `**No answer goes there.** The login server knows one address of this app, and ${r.address === LINKS[0] ? 'a good beginning is not enough' : 'compares every letter'}.`);
+  return r.ok ? on(`**The code went to the thief, who is in for ${min}.** The secret does not help here, because the thief made the link.`, null) : off(r.sent ? '**The answer goes to the print app itself.** This page belongs to it, so the thief gets nothing.' : `**No answer goes there.** The login server knows one address of this app, and ${r.address === LINKS[0] ? 'a good beginning is not enough' : 'compares every letter'}.`);
 }

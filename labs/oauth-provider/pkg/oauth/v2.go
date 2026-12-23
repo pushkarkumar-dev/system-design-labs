@@ -2,7 +2,7 @@ package oauth
 
 // V2 ties the code to the app that started the login (PKCE, RFC 7636). The app makes up a new
 // secret for every login and sends only its hash through the browser. To swap the code, it has
-// to show the secret itself. The thief has the code and the hash, and neither helps him.
+// to show the secret itself. The thief has the code and the hash, and neither helps.
 //
 // Its problem is on the other side: the photo API still lets in every token that our login
 // server ever signed, also one that Alice's quiz app got for the quiz.

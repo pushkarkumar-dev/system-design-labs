@@ -68,7 +68,7 @@ func (s *website) set(edition string, down bool) {
 	s.edition, s.down = edition, down
 }
 
-// visitor is what somebody got, and how long he had to wait for it.
+// visitor is what somebody got, and how long it took.
 type visitor struct {
 	status      int
 	cache, body string

@@ -120,7 +120,7 @@ func TestTheWholeLoginOverHTTP(t *testing.T) {
 	}
 }
 
-// With the user's name in the cookie, everybody could write himself a login.
+// With the user's name in the cookie, everybody could write their own login.
 func TestNobodyCanWriteHisOwnSession(t *testing.T) {
 	c, server := browser(t)
 	for _, cookie := range []string{"session=bob", "session=user-2", "session_user_id=user-2", "session="} {

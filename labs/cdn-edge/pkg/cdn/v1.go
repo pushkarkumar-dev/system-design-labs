@@ -65,7 +65,7 @@ func (v *Coalescing) Get(r *http.Request) (*Copy, string, error) {
 
 // takeOff sends the question. It flies alone, and not as a part of the visit
 // that started it: that visitor may be gone in a moment, and Go cancels
-// everything that belongs to him. The caller has the lock.
+// everything that belongs to them. The caller has the lock.
 func (v *Coalescing) takeOff(name string, r *http.Request) *flight {
 	f := &flight{url: r.URL.RequestURI(), landed: make(chan struct{})}
 	v.flights[name] = f
@@ -97,7 +97,7 @@ func (v *Coalescing) land(name string, f *flight, r *http.Request) {
 // share gives the answer of a flight to a visitor who waited for it.
 func (v *Coalescing) share(f *flight, first bool, r *http.Request) (*Copy, string, error) {
 	if first && f.page != nil {
-		return f.page, "MISS", nil // it is his own answer, whatever it is
+		return f.page, "MISS", nil // the answer to this very question, whatever it is
 	}
 	if f.err != nil {
 		return nil, "", f.err

@@ -23,7 +23,7 @@ export const lab = {
     { id: 'life', name: 'a token ends after', from: 5, to: 240, start: 60, log: true, show: (v) => `${v} min` },
     { id: 'back', name: 'Where should the answer go?', type: 'text', start: '', pane: true, hint: 'Type a return address, and the login server compares it with the one it knows. Try to come close.' },
   ],
-  meters: ['photos printed', 'in his pocket', 'albums he can open'],
+  meters: ['photos printed', 'in the pocket', 'albums in reach'],
   harm: [
     { id: 'race', name: 'Copy it and be faster', sub: 'The thief grabs what passes on the street.' },
     { id: 'later', name: 'Use the old address', sub: 'It still stands in the history of the browser.' },
@@ -32,7 +32,7 @@ export const lab = {
     { id: 'link', name: 'Send a wrong link', sub: 'The answer should go to the thief.' },
   ],
   found: (r) => (r.harm === 'delete' ? 'A photo is gone' : 'The album is open'),
-  harmHead: 'What he gets',
+  harmHead: 'What the thief gets',
   harmHint: 'Does the thief get into an album, and for how long? Try every version, and fill the table.',
 
   missions: [
@@ -48,7 +48,7 @@ export const lab = {
       story: 'Somebody made v2 friendlier to old apps. A wrong secret is still refused, each time.',
       cut: ['v2-swap', 'if !same(hash(swap.Verifier), challenge) {'], near: 2, solve: ['race'],
       hint: 'A wrong secret is refused. What does the server do when there is no secret at all?',
-      lesson: 'A check that is skipped when something is missing is no check. The thief decides what he sends, and also what he leaves out.',
+      lesson: 'A check that is skipped when something is missing is no check. The thief decides what to send, and also what to leave out.',
     },
   ],
   missionHarm: ['race', 'later', 'link'],

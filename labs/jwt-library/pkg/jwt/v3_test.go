@@ -103,7 +103,7 @@ func TestKeyOfAnotherName(t *testing.T) {
 	// Signed with a, but the header says b.
 	_, err := v.Verify(must(jwt.NewRS256Signer(keyA(), "b").Sign(ana())))
 	wantError(t, err, jwt.ErrSignature)
-	// Signed with a key that the thief made himself.
+	// Signed with a key that the thief made.
 	_, err = v.Verify(must(jwt.NewRS256Signer(keyB(), "mine").Sign(ana())))
 	wantError(t, err, jwt.ErrUnknownKey)
 }
