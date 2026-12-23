@@ -1,175 +1,139 @@
-// Package main implements an HTTP server that exposes the password hashing service.
+// A small login server that keeps its users in a file, like v3.
 //
-// Endpoints:
+//	POST /signup  {"name": "ana", "password": "..."}
+//	POST /login   {"name": "ana", "password": "..."}
+//	GET  /health
 //
-//	POST /hash   {password} → {hash, version}
-//	POST /verify {password, hash, version} → {ok, needsRehash}
-//	GET  /health → {status, algorithm, pepperVersion}
+// It needs a pepper and does not start without one:
 //
-// Configuration via environment variables:
+//	PEPPER_1=$(openssl rand -hex 32) go run ./cmd/server
 //
-//	PEPPER_V1=<hex>   current pepper secret (default: demo value — CHANGE IN PRODUCTION)
-//	PEPPER_V2=<hex>   previous pepper secret for rotation (optional)
-//	PORT=<port>       listen port (default: 8080)
-//
-// Security note: this server does NOT implement rate limiting. In production,
-// the /verify endpoint must be protected by exponential backoff, account lockout,
-// or an upstream rate limiter. See "What the toy misses" in the lab MDX.
+// To change the pepper, start it with PEPPER_1 and PEPPER_2. New rows get the highest number, and
+// old rows move there with the next login. TABLE is the file (users.json), PORT the port (8080).
+// It listens on this computer only.
 package main
 
 import (
+	"cmp"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"strconv"
+	"strings"
 
 	"dev.pushkar/password-hashing/pkg/passwords"
 )
 
-// hashRequest is the request body for POST /hash.
-type hashRequest struct {
+// Eight hashes at the same time need half a GB of memory.
+const places = 8
+
+func main() {
+	peppers, err := peppersFrom(os.Environ())
+	if err != nil {
+		log.Fatal(err)
+	}
+	hasher, err := passwords.NewPeppered(passwords.Recommended, peppers)
+	if err != nil {
+		log.Fatalf("%v: set PEPPER_1, for example to the output of: openssl rand -hex 32", err)
+	}
+	file := cmp.Or(os.Getenv("TABLE"), "users.json")
+	line := passwords.NewLine(hasher, places)
+	table, err := passwords.OpenTable(file, line)
+	if err != nil {
+		log.Fatalf("%s: %v", file, err)
+	}
+	lockedOut := 0
+	for _, row := range table.Rows() {
+		if !hasher.Knows(row) {
+			lockedOut++
+		}
+	}
+	log.Printf("%s: %d users, %d with an old row", file, len(table.Rows()), table.Old())
+	if lockedOut > 0 {
+		log.Printf("%d of them can't log in: their pepper is missing", lockedOut)
+	}
+
+	addr := "127.0.0.1:" + cmp.Or(os.Getenv("PORT"), "8080")
+	log.Printf("login server on http://%s", addr)
+	log.Fatal(http.ListenAndServe(addr, routes(table)))
+}
+
+// peppersFrom reads PEPPER_1=..., PEPPER_2=... and so on. They are written in hex.
+func peppersFrom(settings []string) (map[int][]byte, error) {
+	peppers := map[int][]byte{}
+	for _, setting := range settings {
+		name, value, _ := strings.Cut(setting, "=")
+		number, isPepper := strings.CutPrefix(name, "PEPPER_")
+		if !isPepper || value == "" {
+			continue
+		}
+		n, err := strconv.Atoi(number)
+		if err != nil {
+			return nil, fmt.Errorf("%s: the name has to end in a number", name)
+		}
+		pepper, err := hex.DecodeString(value)
+		if err != nil {
+			return nil, fmt.Errorf("%s is not hex", name) // never print the value
+		}
+		peppers[n] = pepper
+	}
+	return peppers, nil
+}
+
+type visitor struct {
+	Name     string `json:"name"`
 	Password string `json:"password"`
 }
 
-// hashResponse is the response body for POST /hash.
-type hashResponse struct {
-	Hash    string `json:"hash"`
-	Version int    `json:"version"`
-}
-
-// verifyRequest is the request body for POST /verify.
-type verifyRequest struct {
-	Password      string `json:"password"`
-	Hash          string `json:"hash"`
-	PepperVersion int    `json:"pepperVersion"`
-}
-
-// verifyResponse is the response body for POST /verify.
-type verifyResponse struct {
-	OK          bool   `json:"ok"`
-	NeedsRehash bool   `json:"needsRehash"`
-	Message     string `json:"message,omitempty"`
-}
-
-// healthResponse is the response body for GET /health.
-type healthResponse struct {
-	Status        string `json:"status"`
-	Algorithm     string `json:"algorithm"`
-	PepperVersion int    `json:"pepperVersion"`
-	Memory        string `json:"argon2Memory"`
-}
-
-func main() {
-	store := buildKeyStore()
-
+func routes(table *passwords.Table) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /hash", handleHash(store))
-	mux.HandleFunc("POST /verify", handleVerify(store))
-	mux.HandleFunc("GET /health", handleHealth(store))
-
-	port := getEnv("PORT", "8080")
-	log.Printf("password-hashing server listening on :%s", port)
-	log.Printf("algorithm: Argon2id (m=64MB, t=3, p=4)")
-	log.Printf("pepper version: %d", store.CurrentKey.Version)
-
-	if err := http.ListenAndServe(":"+port, mux); err != nil {
-		log.Fatalf("server error: %v", err)
-	}
-}
-
-// buildKeyStore constructs the PepperKeyStore from environment variables.
-//
-// PEPPER_V1 is the current pepper. PEPPER_V2 (optional) is a previous pepper
-// for rotation — if set, it becomes the previous key and V1 becomes the current.
-func buildKeyStore() *passwords.PepperKeyStore {
-	// Default pepper is a demo value — never use this in production.
-	// Generate with: head -c 32 /dev/urandom | hexdump -v -e '/1 "%02x"'
-	pepperV1 := getEnv("PEPPER_V1", "6465666175746c745f70657070657231") // "defaultpepper1" in hex
-
-	params := passwords.DefaultArgon2Params()
-	store := passwords.NewPepperKeyStore(pepperV1, params)
-
-	// If PEPPER_V2 is set, rotate: V2 becomes current, V1 becomes previous.
-	if pepperV2 := os.Getenv("PEPPER_V2"); pepperV2 != "" {
-		store.AddCurrentKey(2, pepperV2)
-	}
-
-	return store
-}
-
-func handleHash(store *passwords.PepperKeyStore) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var req hashRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
+	mux.HandleFunc("POST /signup", func(w http.ResponseWriter, r *http.Request) {
+		v, ok := read(w, r)
+		if !ok {
 			return
 		}
-		if req.Password == "" {
-			http.Error(w, "password is required", http.StatusBadRequest)
+		switch err := table.SignUp(v.Name, v.Password); {
+		case errors.Is(err, passwords.ErrTaken):
+			answer(w, http.StatusConflict, err.Error())
+		case err != nil:
+			log.Print(err)
+			answer(w, http.StatusInternalServerError, "could not sign up")
+		default:
+			answer(w, http.StatusCreated, "welcome, "+v.Name)
+		}
+	})
+	mux.HandleFunc("POST /login", func(w http.ResponseWriter, r *http.Request) {
+		v, ok := read(w, r)
+		if !ok {
 			return
 		}
-
-		result, err := store.Hash(req.Password)
-		if err != nil {
-			log.Printf("hash error: %v", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
+		if !table.LogIn(v.Name, v.Password) {
+			answer(w, http.StatusUnauthorized, "wrong name or password") // don't say which
 			return
 		}
-
-		writeJSON(w, http.StatusOK, hashResponse{
-			Hash:    result.Hash,
-			Version: result.PepperVersion,
-		})
-	}
+		answer(w, http.StatusOK, "hello, "+v.Name)
+	})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		answer(w, http.StatusOK, "ok")
+	})
+	return mux
 }
 
-func handleVerify(store *passwords.PepperKeyStore) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var req verifyRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
-			return
-		}
-		if req.Password == "" || req.Hash == "" {
-			http.Error(w, "password and hash are required", http.StatusBadRequest)
-			return
-		}
-
-		vr := store.Verify(req.Password, req.Hash, req.PepperVersion)
-
-		resp := verifyResponse{
-			OK:          vr.OK,
-			NeedsRehash: vr.NeedsRehash,
-		}
-		if vr.NeedsRehash && vr.OK {
-			resp.Message = "password verified — caller should re-hash with current params"
-		}
-
-		writeJSON(w, http.StatusOK, resp)
+func read(w http.ResponseWriter, r *http.Request) (v visitor, ok bool) {
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&v)
+	if err != nil || v.Name == "" || v.Password == "" {
+		answer(w, http.StatusBadRequest, `send {"name": "...", "password": "..."}`)
+		return v, false
 	}
+	return v, true
 }
 
-func handleHealth(store *passwords.PepperKeyStore) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, healthResponse{
-			Status:        "ok",
-			Algorithm:     "argon2id",
-			PepperVersion: store.CurrentKey.Version,
-			Memory:        fmt.Sprintf("%d KiB (%d MB)", store.Params.Memory, store.Params.Memory/1024),
-		})
-	}
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
+func answer(w http.ResponseWriter, status int, text string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func getEnv(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
+	json.NewEncoder(w).Encode(map[string]string{"message": text})
 }
