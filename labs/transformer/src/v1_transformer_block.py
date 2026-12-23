@@ -1,142 +1,111 @@
-# v1_transformer_block.py — Full transformer block: attention + FFN + residuals + layer norm.
-#
-# A transformer block is two sub-layers, each wrapped in the same pattern:
-#   output = LayerNorm(x + SubLayer(x))
-#
-# This is called a residual connection or skip connection. The addition is the
-# "gradient highway" — gradients flow through the addition unimpeded because
-# d(x + f(x))/dx = 1 + f'(x). Without residuals, deep transformers don't train.
-#
-# Pre-norm vs post-norm:
-#   - Original "Attention Is All You Need" (2017): post-norm — x + Sublayer(x), then LayerNorm
-#   - GPT-2 onwards: pre-norm — x + Sublayer(LayerNorm(x)), LayerNorm first
-#   Pre-norm is more stable to train because the normalization happens before
-#   the weights multiply the signal, preventing the gradient from exploding
-#   in early layers. We use pre-norm here (modern standard).
-#
-# The feed-forward network is two linear layers with a nonlinearity in between.
-# Typically d_ff = 4 * d_model. The bottleneck shape (expand then contract) is
-# where most transformer compute goes — it's ~66% of total FLOPs per block.
+"""v1: one transformer block, and a place for every word.
 
-import math
+  places     a learned vector for "word 0", "word 1" … is added to every word
+  heads      several looks at once, each with its own questions
+  residual   a block adds to x and never replaces it
+  norm       brings the numbers back to one size before each step
+  MLP        two layers for each word alone, after the look back
+
+Now it can say who was first: the friend in place 2.
+
+What v1 cannot do: look something up. "tea for ana. milk for ben. who gets milk?"
+The last word can find the friends. But all words look at the same time, so the
+word "ben" has not looked at his order yet, and nobody can tell him from ana.
+It takes a second look, at words that have looked already. v2 stacks blocks.
+"""
+
 import torch
 import torch.nn as nn
-from torch import Tensor
+import torch.nn.functional as F
 
-from v0_attention import MultiHeadAttention
+from v0_attention import attention, future
 
 
-class PositionwiseFeedForward(nn.Module):
-    """
-    Two-layer position-wise feed-forward network.
+class MultiHeadAttention(nn.Module):
+    """Several heads share the width: 4 heads and a width of 32 make d_k = 8."""
 
-    Applied identically to each position (hence "position-wise") — it's a
-    per-token MLP. The expansion ratio of 4× is standard from the original
-    paper and has survived largely unchanged in most modern architectures.
-
-    d_model → d_ff (4×) → GELU → dropout → d_model
-    """
-
-    def __init__(self, d_model: int, d_ff: int | None = None, dropout: float = 0.1) -> None:
+    def __init__(self, width, heads, dropout=0.0):
         super().__init__()
-        d_ff = d_ff or 4 * d_model
+        if width % heads:
+            raise ValueError(f"a width of {width} cannot be shared by {heads} heads")
+        self.heads = heads
+        self.dropout = dropout
+        self.qkv = nn.Linear(width, 3 * width)
+        self.out = nn.Linear(width, width)
 
-        self.net = nn.Sequential(
-            nn.Linear(d_model, d_ff),
-            nn.GELU(),       # GELU outperforms ReLU on language tasks; used by GPT-2+
-            nn.Dropout(dropout),
-            nn.Linear(d_ff, d_model),
-            nn.Dropout(dropout),
-        )
+    def split(self, x):
+        """(texts, words, width) -> q, k and v, each (texts, heads, words, d_k)"""
+        texts, words, _ = x.shape
+        parts = self.qkv(x).view(texts, words, 3, self.heads, -1)
+        q, k, v = parts.permute(2, 0, 3, 1, 4)
+        return q, k, v
 
-    def forward(self, x: Tensor) -> Tensor:
-        return self.net(x)
+    def join(self, seen):
+        """What the heads saw, side by side again, and mixed by one more table."""
+        side_by_side = seen.transpose(1, 2).flatten(2)
+        return self.out(side_by_side)
+
+    def forward(self, x, mask):
+        q, k, v = self.split(x)
+        dropout = self.dropout if self.training else 0.0
+        seen, weights = attention(q, k, v, mask, dropout)
+        return self.join(seen), weights
 
 
-class TransformerBlock(nn.Module):
-    """
-    One transformer block: pre-norm multi-head self-attention + pre-norm feed-forward.
+class MLP(nn.Module):
+    """Every word for itself: four times wider, a bend, and back."""
 
-    Pre-norm layout:
-        x = x + Attention(LayerNorm(x))   # residual 1
-        x = x + FFN(LayerNorm(x))         # residual 2
-
-    The residual connections ensure that even if the sub-layers learn nothing
-    (weights near zero), the gradient still flows from output to input through
-    the identity path. This is why transformers can be scaled to hundreds of
-    layers without special initialization tricks.
-    """
-
-    def __init__(
-        self,
-        d_model: int,
-        n_heads: int,
-        d_ff: int | None = None,
-        dropout: float = 0.1,
-    ) -> None:
+    def __init__(self, width):
         super().__init__()
-        self.ln1 = nn.LayerNorm(d_model)
-        self.attn = MultiHeadAttention(d_model, n_heads, dropout)
-        self.ln2 = nn.LayerNorm(d_model)
-        self.ffn = PositionwiseFeedForward(d_model, d_ff, dropout)
+        self.grow = nn.Linear(width, 4 * width)
+        self.shrink = nn.Linear(4 * width, width)
 
-    def forward(self, x: Tensor, mask: Tensor | None = None) -> Tensor:
-        # Pre-norm attention sub-layer with residual
-        attn_out, _ = self.attn(self.ln1(x), mask)
-        x = x + attn_out
-
-        # Pre-norm feed-forward sub-layer with residual
-        x = x + self.ffn(self.ln2(x))
-
-        return x
+    def forward(self, x):
+        # GPT-2 uses the tanh form of GELU. The test with its weights needs it.
+        return self.shrink(F.gelu(self.grow(x), approximate="tanh"))
 
 
-class PositionalEncoding(nn.Module):
-    """
-    Sinusoidal positional encoding from "Attention Is All You Need" (Vaswani et al., 2017).
+class Block(nn.Module):
+    """Look back, then think. Both only add to x, so x itself passes untouched."""
 
-    Since attention is permutation-invariant (it treats all positions equally),
-    we must inject position information explicitly. Sinusoidal PE assigns a
-    unique vector to each position using sine and cosine at geometrically
-    spaced frequencies:
-
-        PE[pos, 2i]   = sin(pos / 10000^(2i / d_model))
-        PE[pos, 2i+1] = cos(pos / 10000^(2i / d_model))
-
-    Properties:
-    - The model can extrapolate to sequence lengths not seen during training
-      because the pattern is a formula, not a lookup table.
-    - The difference PE[pos+k] - PE[pos] can be expressed as a linear function
-      of PE[pos], so the model can learn relative positions.
-    - Values are bounded in [-1, 1] regardless of d_model or sequence length.
-
-    Modern LLMs (LLaMA, GPT-NeoX) prefer Rotary Position Embeddings (RoPE),
-    which are applied inside the attention computation rather than added to the
-    input. RoPE handles longer contexts better. See "What the Toy Misses".
-    """
-
-    def __init__(self, d_model: int, max_len: int = 2048, dropout: float = 0.1) -> None:
+    def __init__(self, width, heads, dropout=0.0):
         super().__init__()
-        self.dropout = nn.Dropout(dropout)
+        self.norm1 = nn.LayerNorm(width)
+        self.attn = MultiHeadAttention(width, heads, dropout)
+        self.norm2 = nn.LayerNorm(width)
+        self.mlp = MLP(width)
+        self.drop = nn.Dropout(dropout)
 
-        # Build the PE table once and register as a buffer (not a parameter —
-        # we don't want to update it during training).
-        pe = torch.zeros(max_len, d_model)
-        position = torch.arange(max_len).unsqueeze(1).float()
+    def forward(self, x, mask):
+        seen, weights = self.attn(self.norm1(x), mask)
+        x = x + self.drop(seen)
+        thought = self.mlp(self.norm2(x))
+        x = x + self.drop(thought)
+        return x, weights
 
-        # div_term: 1 / 10000^(2i / d_model), computed in log space for numerical stability
-        div_term = torch.exp(
-            torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model)
-        )
 
-        pe[:, 0::2] = torch.sin(position * div_term)  # even dimensions
-        pe[:, 1::2] = torch.cos(position * div_term)  # odd dimensions
+def check_length(words, window):
+    if words > window:
+        raise ValueError(f"{words} words do not fit into a window of {window}")
 
-        # Shape: (1, max_len, d_model) — the leading 1 broadcasts over batch dim
-        self.register_buffer("pe", pe.unsqueeze(0))
 
-    def forward(self, x: Tensor) -> Tensor:
-        """Add positional encoding to token embeddings. x: (B, T, d_model)"""
-        # pe[:, :T] selects only the positions we need (T ≤ max_len)
-        x = x + self.pe[:, : x.size(1)]
-        return self.dropout(x)
+class OneBlock(nn.Module):
+    """A model with a single block."""
+
+    def __init__(self, vocab_size, window, width, heads):
+        super().__init__()
+        self.window = window
+        self.token_emb = nn.Embedding(vocab_size, width)
+        self.pos_emb = nn.Embedding(window, width)
+        self.block = Block(width, heads)
+        self.norm = nn.LayerNorm(width)
+        self.lm_head = nn.Linear(width, vocab_size, bias=False)
+
+    def forward(self, ids):
+        T = ids.size(1)
+        check_length(T, self.window)
+        places = torch.arange(T, device=ids.device)
+        x = self.token_emb(ids) + self.pos_emb(places)
+        mask = future(T, ids.device)
+        x, weights = self.block(x, mask)
+        return self.lm_head(self.norm(x)), [weights]

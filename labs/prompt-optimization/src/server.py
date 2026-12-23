@@ -1,179 +1,86 @@
-"""
-FastAPI server for the Prompt Optimization Framework.
+"""POST /optimize, POST /answer, GET /health.
 
-Endpoints:
-  POST /compile   — compile a FewShotModule from a trainset
-  POST /forward   — run a compiled (or zero-shot) module
-  GET  /history   — return the optimization history from the last /compile call
-  GET  /health    — health check
+Start it in labs/prompt-optimization:  uvicorn src.server:app --port 8000
+
+The server keeps nothing between two requests. /optimize returns the prompt, and
+whoever wants an answer sends it along with the ticket.
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from src.v0_signature import Module, Signature
-from src.v1_bootstrap import Example, FewShotModule, exact_match_metric
-from src.v2_teleprompter import BootstrapFewShotWithRandomSearch, PromptHistory
-from src.evaluate import EvaluationResult, evaluate
+from .optimizer import optimize
+from .tickets import Example, shop
+from .toy_llm import toy_llm
+from .v0_instruction import INSTRUCTION, Prompt, answer
+from .v3_honest_search import OutOfCalls
 
-app = FastAPI(
-    title="Prompt Optimization Framework",
-    description="DSPy-inspired prompt optimization: signatures, bootstrapping, teleprompters",
-    version="0.1.0",
-)
-
-# ---------------------------------------------------------------------------
-# In-memory state
-# ---------------------------------------------------------------------------
-
-_compiled_module: Optional[FewShotModule] = None
-_history: list[PromptHistory] = []
+app = FastAPI(title="Prompt optimizer")
 
 
-# ---------------------------------------------------------------------------
-# Request / response models
-# ---------------------------------------------------------------------------
+class Demo(BaseModel):
+    ticket: str
+    team: str
 
 
-class SignatureModel(BaseModel):
-    inputs: list[str]
-    outputs: list[str]
-    instructions: str = ""
+class PromptModel(BaseModel):
+    instruction: str = INSTRUCTION
+    demos: list[Demo] = Field([], max_length=20)
 
 
-class ExampleModel(BaseModel):
-    inputs: dict[str, str]
-    outputs: dict[str, str]
+class OptimizeRequest(BaseModel):
+    version: Literal["v0", "v1", "v2", "v3"] = "v3"
+    trials: int = Field(10, ge=1, le=200)
+    calls: int = Field(5000, ge=1, le=10_000)
+    seed: int = 0
 
 
-class CompileRequest(BaseModel):
-    signature: SignatureModel
-    trainset: list[ExampleModel]
-    valset: list[ExampleModel]
-    num_trials: int = 10
-    max_bootstrapped_demos: int = 5
-    max_llm_calls: int = 500
+class OptimizeAnswer(BaseModel):
+    prompt: PromptModel
+    says: float
+    truth: float
+    trials: int
+    calls: int
 
 
-class CompileResponse(BaseModel):
-    status: str
-    demos_selected: int
-    trials_run: int
-    best_val_accuracy: float
+class AnswerRequest(BaseModel):
+    prompt: PromptModel = PromptModel()
+    ticket: str = Field(min_length=1, max_length=2000)
 
 
-class ForwardRequest(BaseModel):
-    signature: SignatureModel
-    inputs: dict[str, str]
-    use_compiled: bool = True
+class Answer(BaseModel):
+    team: str
 
 
-class ForwardResponse(BaseModel):
-    outputs: dict[str, str]
-    prompt_length: int
+@app.post("/optimize")
+def optimize_prompt(request: OptimizeRequest) -> OptimizeAnswer:
+    """Finds a prompt for the tickets of the invented shop."""
+    data = shop(request.seed)
+    try:
+        result = optimize(request.version, toy_llm, data, request.seed, request.trials, request.calls)
+    except (OutOfCalls, ValueError) as problem:
+        raise HTTPException(status_code=422, detail=str(problem)) from problem
+    demos = [Demo(ticket=demo.ticket, team=demo.team) for demo in result.prompt.demos]
+    return OptimizeAnswer(
+        prompt=PromptModel(instruction=result.prompt.instruction, demos=demos),
+        says=result.says,
+        truth=result.truth,
+        trials=result.trials,
+        calls=result.calls,
+    )
 
 
-class HistoryEntry(BaseModel):
-    iteration: int
-    instruction: str
-    val_accuracy: float
-    llm_calls: int
-    demo_count: int
-
-
-# ---------------------------------------------------------------------------
-# Mock LLM (returns length of prompt — no API key required)
-# ---------------------------------------------------------------------------
-
-
-def _mock_llm(prompt: str) -> str:
-    return str(len(prompt))
-
-
-# ---------------------------------------------------------------------------
-# Routes
-# ---------------------------------------------------------------------------
+@app.post("/answer")
+def answer_ticket(request: AnswerRequest) -> Answer:
+    """One ticket, one call of the model."""
+    demos = tuple(Example(demo.ticket, demo.team) for demo in request.prompt.demos)
+    return Answer(team=answer(toy_llm, Prompt(request.prompt.instruction, demos), request.ticket))
 
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "compiled": str(_compiled_module is not None)}
-
-
-@app.post("/compile", response_model=CompileResponse)
-def compile_module(req: CompileRequest) -> CompileResponse:
-    global _compiled_module, _history
-
-    sig = Signature(
-        inputs=req.signature.inputs,
-        outputs=req.signature.outputs,
-        instructions=req.signature.instructions,
-    )
-    trainset = [Example(e.inputs, e.outputs) for e in req.trainset]
-    valset = [Example(e.inputs, e.outputs) for e in req.valset]
-
-    base_module = Module(sig, llm_fn=_mock_llm)
-
-    optimizer = BootstrapFewShotWithRandomSearch(
-        max_bootstrapped_demos=req.max_bootstrapped_demos,
-        num_trials=req.num_trials,
-        max_llm_calls=req.max_llm_calls,
-    )
-
-    compiled, history = optimizer.compile(
-        module=base_module,
-        trainset=trainset,
-        valset=valset,
-        metric=exact_match_metric,
-    )
-
-    _compiled_module = compiled
-    _history = history
-
-    best_acc = max((h.val_accuracy for h in history), default=0.0)
-
-    return CompileResponse(
-        status="compiled",
-        demos_selected=len(compiled._demos),
-        trials_run=len(history),
-        best_val_accuracy=best_acc,
-    )
-
-
-@app.post("/forward", response_model=ForwardResponse)
-def forward(req: ForwardRequest) -> ForwardResponse:
-    global _compiled_module
-
-    sig = Signature(
-        inputs=req.signature.inputs,
-        outputs=req.signature.outputs,
-        instructions=req.signature.instructions,
-    )
-
-    if req.use_compiled and _compiled_module is not None:
-        module = _compiled_module
-    else:
-        module = Module(sig, llm_fn=_mock_llm)
-
-    prompt = module.build_prompt(req.inputs)
-    outputs = module.forward(**req.inputs)
-
-    return ForwardResponse(outputs=outputs, prompt_length=len(prompt))
-
-
-@app.get("/history", response_model=list[HistoryEntry])
-def get_history() -> list[HistoryEntry]:
-    return [
-        HistoryEntry(
-            iteration=h.iteration,
-            instruction=h.instruction,
-            val_accuracy=h.val_accuracy,
-            llm_calls=h.llm_calls,
-            demo_count=len(h.demos),
-        )
-        for h in _history
-    ]
+    return {"status": "ok"}

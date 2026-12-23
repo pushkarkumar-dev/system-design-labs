@@ -5,58 +5,54 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
 
-import java.util.Map;
+import java.time.Duration;
+import java.util.List;
 
 /**
- * Spring Boot demo application for the SD LoRA Fine-Tuner integration.
+ * Teaches the model a dog, and compares the pictures from before and after.
  *
- * <p>Starts a training job on the Python server, polls until complete,
- * and prints the final statistics — demonstrating how Java services
- * consume GPU-backed ML training APIs.
+ * Start the server first, in labs/sd-finetuner:
+ *   python -m src.server --port 8000
+ *
+ * Then run this, in labs/sd-finetuner/java-integration:
+ *   mvn spring-boot:run
  */
 @SpringBootApplication
 public class FinetunerDemoApplication {
+
+    /** In the lab's world a picture is a dot on a map. These five show your dog. */
+    static final List<double[]> YOUR_DOG = List.of(
+            new double[]{-1.12, 0.03}, new double[]{-1.05, -0.04}, new double[]{-1.10, 0.06},
+            new double[]{-1.16, -0.02}, new double[]{-1.08, 0.01});
 
     public static void main(String[] args) {
         SpringApplication.run(FinetunerDemoApplication.class, args);
     }
 
     @Bean
-    CommandLineRunner demo(FinetunerClient client) {
+    CommandLineRunner demo(FinetunerClient finetuner) {
         return args -> {
-            System.out.println("=== SD LoRA Fine-Tuner — Spring Integration Demo ===");
-            System.out.println();
-            System.out.println("Starting LoRA training job (100 steps, rank=4)...");
-            System.out.println("The Python server trains only the A and B matrices;");
-            System.out.println("the frozen UNet base weights never receive gradient updates.");
-            System.out.println();
+            System.out.println("before the training");
+            compare(finetuner, null);
 
-            try {
-                Map<String, Object> result = client.startAndWait(
-                        "",    // empty = use synthetic images
-                        100,   // steps
-                        4,     // rank
-                        1e-4   // lr
-                );
+            var id = finetuner.train(YOUR_DOG);
+            var job = finetuner.waitFor(id, Duration.ofMinutes(5));
+            System.out.printf("%d steps, loss %.2f, %,d numbers learned beside %,d frozen ones%n",
+                    job.step(), job.loss(), job.trainedNumbers(), job.allNumbers() - job.trainedNumbers());
+            finetuner.adapters().stream().filter(file -> file.jobId().equals(id))
+                    .forEach(file -> System.out.printf("the file for your dog has %,d bytes%n", file.sizeBytes()));
 
-                System.out.println();
-                System.out.println("=== Training complete ===");
-                System.out.printf("  Status:          %s%n", result.get("status"));
-                System.out.printf("  Final loss:      %s%n", result.get("loss"));
-                System.out.printf("  Trainable (%%):   %s%n", result.get("trainable_pct"));
-                System.out.printf("  Elapsed (s):     %s%n", result.get("elapsed_seconds"));
-                System.out.println();
-                System.out.println("LoRA adapter math:");
-                System.out.println("  adapter file = rank * dim * 2 matrices * n_layers * 4 bytes");
-                System.out.println("  rank=4, dim=64, 8 layers: 4 * 64 * 2 * 8 * 4 = 16 KB (stub)");
-                System.out.println("  rank=4, dim=768, 16 layers (real SD): ~0.8 MB");
-                System.out.println("  Full SD 1.5 checkpoint: 4.3 GB — 5,375x larger");
-
-            } catch (Exception e) {
-                System.err.println("Could not connect to Python server at finetuner.base-url.");
-                System.err.println("Start the server first: uvicorn src.server:app --port 8000");
-                System.err.println("Error: " + e.getMessage());
-            }
+            System.out.println("after the training");
+            compare(finetuner, id);
         };
+    }
+
+    private static void compare(FinetunerClient finetuner, String adapter) {
+        for (var caption : List.of("a sks dog", "a dog")) {
+            long yours = finetuner.draw(adapter, caption, 100).stream()
+                    .filter(dot -> Math.hypot(dot[0] + 1.1, dot[1]) < 0.25)
+                    .count();
+            System.out.printf("  \"%s\": %d of 100 pictures show your dog%n", caption, yours);
+        }
     }
 }

@@ -1,102 +1,71 @@
 package com.labs.sdfinetuner;
 
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.stereotype.Component;
+import com.fasterxml.jackson.databind.PropertyNamingStrategies.SnakeCaseStrategy;
+import com.fasterxml.jackson.databind.annotation.JsonNaming;
+import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.web.client.RestClient;
 
+import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 
 /**
- * HTTP client for the Python SD LoRA fine-tuning server.
+ * Client for the lab's server (src/server.py).
  *
- * <p>Wraps three endpoints:
- * <ul>
- *   <li>POST /train — start a training job, return job_id</li>
- *   <li>GET /status/{jobId} — poll status + progress + loss</li>
- *   <li>GET /adapters — list saved LoRA adapter files</li>
- * </ul>
- *
- * <p>Usage: inject via Spring DI, call {@link #startAndWait} for a
- * synchronous train-poll-result cycle.
+ * <p>Training takes longer than a request should. So the server answers at once
+ * with the id of a job, and the client asks from time to time how far it is.
  */
-@Component
 public class FinetunerClient {
 
     private final RestClient http;
 
-    public FinetunerClient(@Value("${finetuner.base-url:http://localhost:8000}") String baseUrl) {
-        this.http = RestClient.builder()
-                .baseUrl(baseUrl)
-                .defaultHeader("Content-Type", "application/json")
-                .build();
+    public FinetunerClient(RestClient http) {
+        this.http = http;
     }
 
-    /**
-     * Start a training job.
-     *
-     * @param datasetDir path to instance images (empty string uses synthetic data)
-     * @param steps      number of gradient update steps
-     * @param rank       LoRA rank
-     * @param lr         learning rate
-     * @return job_id string for polling
-     */
-    @SuppressWarnings("unchecked")
-    public String startTraining(String datasetDir, int steps, int rank, double lr) {
-        var body = Map.of(
-                "dataset_dir", datasetDir,
-                "steps", steps,
-                "rank", rank,
-                "lr", lr
-        );
-        var response = http.post().uri("/train")
-                .body(body)
-                .retrieve()
-                .body(Map.class);
-        return (String) response.get("job_id");
+    /** Hands in the pictures of your dog. Returns the id of the job. */
+    public String train(List<double[]> pictures) {
+        return http.post().uri("/train")
+                .body(Map.of("pictures", pictures))
+                .retrieve().body(Job.class).jobId();
     }
 
-    /**
-     * Poll job status until complete or error.
-     *
-     * <p>Blocks the calling thread, sleeping 500ms between polls.
-     * In production, use WebClient with reactive polling.
-     *
-     * @param jobId the job ID returned by {@link #startTraining}
-     * @return final status map with keys: status, loss, trainable_pct, elapsed_seconds
-     * @throws InterruptedException if the thread is interrupted while sleeping
-     */
-    @SuppressWarnings("unchecked")
-    public Map<String, Object> pollUntilComplete(String jobId) throws InterruptedException {
+    public Job status(String jobId) {
+        return http.get().uri("/status/{id}", jobId).retrieve().body(Job.class);
+    }
+
+    /** Asks until the job is over. A job that never ends must not keep this thread for ever. */
+    public Job waitFor(String jobId, Duration atMost) throws InterruptedException {
+        long end = System.nanoTime() + atMost.toNanos();
         while (true) {
-            var status = http.get().uri("/status/" + jobId)
-                    .retrieve()
-                    .body(Map.class);
-
-            String state = (String) status.get("status");
-            if ("complete".equals(state) || "error".equals(state)) {
-                return status;
-            }
-
-            // Print progress on each poll
-            Object progress = status.get("progress");
-            Object total = status.get("total_steps");
-            Object loss = status.get("loss");
-            System.out.printf("  [%s] step %s/%s | loss=%s%n", state, progress, total, loss);
-
-            Thread.sleep(500);
+            var job = status(jobId);
+            if (job.status().equals("failed")) throw new IllegalStateException(job.error());
+            if (job.status().equals("done")) return job;
+            if (System.nanoTime() > end) throw new IllegalStateException(jobId + " is still " + job.status());
+            Thread.sleep(200);
         }
     }
 
-    /**
-     * Convenience method: start training and block until complete.
-     *
-     * @return final stats map from the server
-     */
-    public Map<String, Object> startAndWait(
-            String datasetDir, int steps, int rank, double lr
-    ) throws InterruptedException {
-        String jobId = startTraining(datasetDir, steps, rank, lr);
-        System.out.println("Started training job: " + jobId);
-        return pollUntilComplete(jobId);
+    /** Asks for pictures. {@code adapter} is the id of a job, or null for the model as it was. */
+    public List<double[]> draw(String adapter, String caption, int count) {
+        return http.post().uri("/draw")
+                .body(new DrawRequest(adapter, caption, count))
+                .retrieve().body(Drawn.class).pictures();
     }
+
+    public List<Adapter> adapters() {
+        return http.get().uri("/adapters").retrieve().body(new ParameterizedTypeReference<>() {});
+    }
+
+    // Python writes job_id, Java writes jobId. Without this line every such field is null.
+    @JsonNaming(SnakeCaseStrategy.class)
+    public record Job(String jobId, String status, int step, int steps, Double loss,
+                      int trainedNumbers, int allNumbers, String error) {}
+
+    @JsonNaming(SnakeCaseStrategy.class)
+    public record Adapter(String jobId, long sizeBytes) {}
+
+    record DrawRequest(String adapter, String caption, int count) {}
+
+    record Drawn(List<double[]> pictures) {}
 }

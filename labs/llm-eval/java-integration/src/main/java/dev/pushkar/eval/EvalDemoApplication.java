@@ -5,27 +5,17 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
 
+import java.util.List;
+import java.util.stream.IntStream;
+
 /**
- * LLM Evaluation Harness — Spring Boot demo application.
+ * Asks the evaluation server three things and prints the answers.
  *
- * <p>Demonstrates calling our Python FastAPI eval server from Java:
- * <ol>
- *   <li>List available tasks via GET /tasks</li>
- *   <li>Evaluate a mock "always-A" model on HellaSwag-lite via POST /eval</li>
- *   <li>Display accuracy with 95% bootstrap confidence interval</li>
- *   <li>Show the statistical significance calculation for CI interpretation</li>
- * </ol>
+ * Start the Python server first, in labs/llm-eval:
+ *   uvicorn src.server:app --port 8000
  *
- * <p>To run:
- * <pre>
- * # Terminal 1: start the Python eval server
- * cd labs/llm-eval
- * uvicorn src.server:app --port 8000
- *
- * # Terminal 2: start the Spring Boot demo
- * cd labs/llm-eval/java-integration
- * mvn spring-boot:run
- * </pre>
+ * Then run this, in labs/llm-eval/java-integration:
+ *   mvn spring-boot:run
  */
 @SpringBootApplication
 public class EvalDemoApplication {
@@ -35,77 +25,30 @@ public class EvalDemoApplication {
     }
 
     @Bean
-    public CommandLineRunner demo(EvalClient evalClient) {
+    CommandLineRunner demo(EvalClient client) {
         return args -> {
-            System.out.println("=== LLM Evaluation Harness — Spring Integration Demo ===\n");
-
-            // ------------------------------------------------------------------
-            // Step 1: Health check
-            // ------------------------------------------------------------------
-            if (!evalClient.isHealthy()) {
-                System.out.println("[SKIP] Python server not running. Start with:");
-                System.out.println("  cd labs/llm-eval && uvicorn src.server:app --port 8000");
+            if (!client.isHealthy()) {
+                System.out.println("No server. Start it with: uvicorn src.server:app --port 8000");
                 return;
             }
 
-            // ------------------------------------------------------------------
-            // Step 2: List available tasks
-            // ------------------------------------------------------------------
-            System.out.println("--- Available Tasks ---");
-            var tasks = evalClient.listTasks();
-            for (var task : tasks) {
-                System.out.printf("  %-20s  metric=%-16s  examples=%d%n",
-                        task.name(), task.metric(), task.numExamples());
+            System.out.println("Two toy models, a is right 75 times out of 100, b 70 times:");
+            for (var version : List.of("v0", "v1", "v2", "v3")) {
+                var report = client.evaluate(version);
+                System.out.printf("  %s  a %.1f%%  b %.1f%%  %s%n",
+                        version, 100 * report.a().share(), 100 * report.b().share(), report.verdict());
             }
-            System.out.println();
 
-            // ------------------------------------------------------------------
-            // Step 3: Evaluate mock-always-A on HellaSwag-lite
-            // ------------------------------------------------------------------
-            System.out.println("--- Evaluating mock-always-A on hellaswag-lite (5-shot) ---");
-            var hellaResult = evalClient.evaluate("hellaswag-lite", 5, "mock-always-A");
+            var bars = client.interval(0, 10);
+            System.out.printf("0 right of 10 means: between %.0f%% and %.1f%%%n", 100 * bars.low(), 100 * bars.high());
 
-            System.out.printf("  Task:         %s%n", hellaResult.task());
-            System.out.printf("  Model:        %s%n", hellaResult.model());
-            System.out.printf("  n-shot:       %d%n", hellaResult.nShot());
-            System.out.printf("  Accuracy:     %.1f%% (%d/%d)%n",
-                    hellaResult.accuracy() * 100,
-                    hellaResult.numCorrect(),
-                    hellaResult.numTotal());
-            System.out.printf("  95%% CI:       [%.1f%%, %.1f%%]%n",
-                    hellaResult.ci95Lower() * 100,
-                    hellaResult.ci95Upper() * 100);
-            System.out.printf("  CI width:     ±%.1fpp%n",
-                    (hellaResult.ci95Upper() - hellaResult.ci95Lower()) * 100 / 2);
-            System.out.println();
-
-            // ------------------------------------------------------------------
-            // Step 4: Evaluate on TriviaQA-lite
-            // ------------------------------------------------------------------
-            System.out.println("--- Evaluating mock-always-A on triviaqa-lite (5-shot) ---");
-            var triviaResult = evalClient.evaluate("triviaqa-lite", 5, "mock-always-A");
-            System.out.printf("  Accuracy: %.1f%% [%.1f%%, %.1f%%]%n",
-                    triviaResult.accuracy() * 100,
-                    triviaResult.ci95Lower() * 100,
-                    triviaResult.ci95Upper() * 100);
-            System.out.println("  (Expected: 0% — 'A' is never a valid answer for open-ended questions)");
-            System.out.println();
-
-            // ------------------------------------------------------------------
-            // Step 5: CI interpretation lesson
-            // ------------------------------------------------------------------
-            System.out.println("--- CI Width Reference ---");
-            System.out.println("  n=100  examples -> 95% CI width ≈ ±10pp");
-            System.out.println("  n=200  examples -> 95% CI width ≈ ±7pp");
-            System.out.println("  n=500  examples -> 95% CI width ≈ ±4.5pp");
-            System.out.println("  n=1000 examples -> 95% CI width ≈ ±3pp");
-            System.out.println("  n=14000 examples (MMLU) -> 95% CI width < ±1pp");
-            System.out.println();
-            System.out.println("  Implication: with 100 examples, a model scoring 72% is");
-            System.out.println("  statistically indistinguishable from one scoring 62-82%.");
-            System.out.println("  Most leaderboard comparisons use 100-500 examples.");
-            System.out.println();
-            System.out.println("Done.");
+            // Before a release: 200 questions, the old prompt and the new one.
+            // The new one is right on 12 more questions, and wrong on 5 that worked before.
+            var old = IntStream.range(0, 200).mapToObj(i -> i < 150).toList();
+            var next = IntStream.range(0, 200).mapToObj(i -> i < 145 || i >= 150 && i < 162).toList();
+            var verdict = client.compare(old, next);
+            System.out.printf("New prompt: %+.1f points, between %+.1f and %+.1f: %s%n",
+                    100 * verdict.gap(), 100 * verdict.gapLow(), 100 * verdict.gapHigh(), verdict.verdict());
         };
     }
 }

@@ -1,1 +1,1 @@
-# embedding-pipeline — v0: single-model serving, v1: batching+cache, v2: versioning+drift
+"""Build your own embedding pipeline: texts become numbers, fast, and safely when the model changes."""

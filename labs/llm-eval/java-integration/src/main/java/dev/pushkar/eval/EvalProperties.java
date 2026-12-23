@@ -3,31 +3,14 @@ package dev.pushkar.eval;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
- * Configuration properties for the LLM eval harness client.
+ * Settings under {@code eval} in application.yml.
  *
- * <p>Configure in {@code application.yml}:
- * <pre>
- * eval:
- *   base-url: http://localhost:8000
- *   default-n-shot: 5
- *   default-model: mock-always-A
- * </pre>
+ * @param baseUrl where the Python server listens
  */
 @ConfigurationProperties(prefix = "eval")
-public record EvalProperties(
-        String baseUrl,
-        int defaultNShot,
-        String defaultModel
-) {
+public record EvalProperties(String baseUrl) {
+
     public EvalProperties {
-        if (baseUrl == null || baseUrl.isBlank()) {
-            baseUrl = "http://localhost:8000";
-        }
-        if (defaultNShot <= 0) {
-            defaultNShot = 5;
-        }
-        if (defaultModel == null || defaultModel.isBlank()) {
-            defaultModel = "mock-always-A";
-        }
+        if (baseUrl == null || baseUrl.isBlank()) baseUrl = "http://localhost:8000";
     }
 }

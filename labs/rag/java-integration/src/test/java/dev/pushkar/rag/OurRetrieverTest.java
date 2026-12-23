@@ -1,130 +1,130 @@
 package dev.pushkar.rag;
 
-import dev.langchain4j.rag.content.Content;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.sun.net.httpserver.HttpServer;
+import dev.langchain4j.data.message.AiMessage;
+import dev.langchain4j.data.message.UserMessage;
+import dev.langchain4j.model.chat.ChatModel;
+import dev.langchain4j.model.chat.request.ChatRequest;
+import dev.langchain4j.model.chat.response.ChatResponse;
+import dev.langchain4j.rag.content.ContentMetadata;
 import dev.langchain4j.rag.query.Query;
+import dev.langchain4j.service.AiServices;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.Mock;
-import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.web.client.ResourceAccessException;
 
-import java.util.List;
-
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.anyInt;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
-
-/**
- * Unit tests for {@link OurRetriever}.
- *
- * <p>All tests mock {@link RagClient} — no network or Python server required.
- * This follows the "test the boundary" pattern: we test that OurRetriever correctly
- * maps RagClient responses to LangChain4j Content objects, handles errors gracefully,
- * and preserves metadata.
- */
-@ExtendWith(MockitoExtension.class)
+/** A small HTTP server plays the Python server, a few lines of Java play the language model. */
 class OurRetrieverTest {
 
-    @Mock
-    private RagClient mockClient;
+    private static final String ONE = """
+            {"version": "v3", "passages": [{"document": 7, "text": "Dogs are welcome.", "score": 2.5}]}""";
+    private static final String NONE = """
+            {"version": "v3", "passages": []}""";
 
+    /** A model that writes down what it was asked. */
+    private static final class Model implements ChatModel {
+        final List<ChatRequest> asked = new ArrayList<>();
+
+        @Override
+        public ChatResponse doChat(ChatRequest request) {
+            asked.add(request);
+            return ChatResponse.builder().aiMessage(AiMessage.from("Yes [1].")).build();
+        }
+
+        String question() {
+            var messages = asked.get(0).messages();
+            return ((UserMessage) messages.get(messages.size() - 1)).singleText();
+        }
+    }
+
+    interface Assistant {
+        String answer(String question);
+    }
+
+    private final Model model = new Model();
+    private final List<String> requests = new ArrayList<>();
+    private String reply = ONE;
+    private HttpServer server;
     private OurRetriever retriever;
 
     @BeforeEach
-    void setUp() {
-        retriever = new OurRetriever(mockClient, 3);
+    void start() throws IOException {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/search", exchange -> {
+            requests.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            var bytes = reply.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+        var url = "http://127.0.0.1:" + server.getAddress().getPort();
+        retriever = new OurRetriever(new RagClient(url), "v3", 3);
     }
 
-    // ── Test 1: successful retrieval returns correct Content list ─────────────
-
-    @Test
-    void retrieve_returnsContentList_whenBackendReturnsSourceChunks() {
-        // Arrange
-        var sources = List.of(
-                "WAL ensures durability by writing to a log first.",
-                "PostgreSQL and MySQL InnoDB both use WAL."
-        );
-        var ragResult = new RagClient.RagResult("WAL answer", sources, "v1-hybrid");
-        when(mockClient.query("What is WAL?", 3)).thenReturn(ragResult);
-
-        // Act
-        Query query = Query.from("What is WAL?");
-        List<Content> contents = retriever.retrieve(query);
-
-        // Assert
-        assertThat(contents).hasSize(2);
-        assertThat(contents.get(0).textSegment().text())
-                .isEqualTo("WAL ensures durability by writing to a log first.");
-        assertThat(contents.get(1).textSegment().text())
-                .isEqualTo("PostgreSQL and MySQL InnoDB both use WAL.");
-        verify(mockClient).query("What is WAL?", 3);
+    @AfterEach
+    void stop() {
+        server.stop(0);
     }
 
-    // ── Test 2: empty sources returns empty list ──────────────────────────────
-
     @Test
-    void retrieve_returnsEmptyList_whenBackendReturnsEmptySources() {
-        // Arrange
-        var ragResult = new RagClient.RagResult("No relevant chunks found.", List.of(), "v0-naive");
-        when(mockClient.query(anyString(), anyInt())).thenReturn(ragResult);
+    void thePassagesArriveWithTheirDocumentAndScore() {
+        var found = retriever.retrieve(Query.from("Can I bring my puppy?"));
 
-        // Act
-        List<Content> contents = retriever.retrieve(Query.from("obscure question"));
-
-        // Assert
-        assertThat(contents).isEmpty();
+        assertThat(found).hasSize(1);
+        assertThat(found.get(0).textSegment().text()).isEqualTo("Dogs are welcome.");
+        assertThat(found.get(0).textSegment().metadata().getInteger("document")).isEqualTo(7);
+        assertThat(found.get(0).metadata().get(ContentMetadata.SCORE)).isEqualTo(2.5);
+        assertThat(requests.get(0)).contains("\"version\":\"v3\"", "\"top_k\":3");
     }
 
-    // ── Test 3: query timeout / network error returns empty list gracefully ───
-
     @Test
-    void retrieve_returnsEmptyList_whenBackendThrowsException() {
-        // Arrange — simulate a connection timeout
-        when(mockClient.query(anyString(), anyInt()))
-                .thenThrow(new ResourceAccessException("Connection refused"));
+    void thePassagesGoToTheModelWithNumbers() {
+        var answer = new RagService(retriever, model).answer("Can I bring my puppy?");
 
-        // Act — should NOT propagate the exception; logs a warning and returns empty
-        List<Content> contents = retriever.retrieve(Query.from("any question"));
-
-        // Assert
-        assertThat(contents).isEmpty();
+        assertThat(answer).isEqualTo("Yes [1].");
+        assertThat(model.question()).isEqualTo("[1] Dogs are welcome.\n\nQuestion: Can I bring my puppy?");
     }
 
-    // ── Test 4: source metadata is preserved in Content objects ──────────────
-
     @Test
-    void retrieve_preservesSourceMetadata_inTextSegment() {
-        // Arrange
-        var sources = List.of("Consistent hashing uses a hash ring.");
-        var ragResult = new RagClient.RagResult("answer", sources, "v1-hybrid");
-        when(mockClient.query(anyString(), anyInt())).thenReturn(ragResult);
+    void withNothingFoundTheModelIsNotAsked() {
+        reply = NONE;
 
-        // Act
-        List<Content> contents = retriever.retrieve(Query.from("consistent hashing"));
+        var answer = new RagService(retriever, model).answer("Do you have a swimming pool?");
 
-        // Assert — metadata should record the backend source and version
-        assertThat(contents).hasSize(1);
-        var meta = contents.get(0).textSegment().metadata();
-        assertThat(meta.getString("source")).isEqualTo("python-rag-backend");
-        assertThat(meta.getString("version")).isEqualTo("v1-hybrid");
+        assertThat(answer).isEqualTo(RagService.NOTHING);
+        assertThat(model.asked).isEmpty();
     }
 
-    // ── Test 5: LangChain4j integration — retriever called by AiServices ─────
+    /** Why RagService does not use AiServices: with nothing found, the bare question goes out. */
+    @Test
+    void aiServicesAsksTheModelAnyway() {
+        reply = NONE;
+        var assistant = AiServices.builder(Assistant.class)
+                .chatModel(model)
+                .contentRetriever(retriever)
+                .build();
+
+        assistant.answer("Do you have a swimming pool?");
+
+        assertThat(model.question()).isEqualTo("Do you have a swimming pool?");
+    }
 
     @Test
-    void retrieve_delegatesToRagClient_withCorrectTopK() {
-        // Arrange
-        OurRetriever retrieverWithTopK5 = new OurRetriever(mockClient, 5);
-        var ragResult = new RagClient.RagResult("answer", List.of("chunk1"), "v2-rerank");
-        when(mockClient.query("test question", 5)).thenReturn(ragResult);
+    void aServerThatIsDownIsAnErrorAndNotAnEmptyAnswer() {
+        server.stop(0);
 
-        // Act
-        retrieverWithTopK5.retrieve(Query.from("test question"));
-
-        // Assert — verify top_k=5 was passed to the client
-        verify(mockClient).query("test question", 5);
+        assertThatThrownBy(() -> retriever.retrieve(Query.from("Can I bring my puppy?")))
+                .isInstanceOf(ResourceAccessException.class);
     }
 }

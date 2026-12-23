@@ -1,207 +1,123 @@
-# v2_gpt.py — GPT-style autoregressive transformer.
-#
-# Architecture overview:
-#   Input tokens → token embedding + learned positional embedding
-#      → N × TransformerBlock (with causal mask)
-#      → LayerNorm
-#      → linear head → logits over vocab
-#
-# The key difference from an encoder-only transformer (BERT): causal masking.
-# Each token can only attend to itself and *previous* tokens. This constraint
-# makes the model autoregressive: given a prefix, it predicts one token at a
-# time. The training objective is to maximize log P(x_t | x_1, ..., x_{t-1})
-# for every position t simultaneously — cross-entropy over all positions, no
-# labels needed (the input IS the label, shifted by one position).
-#
-# This is self-supervised learning. The "label" for position t is x_{t+1},
-# which comes free from the same sequence. This is why LLMs can train on
-# the entire internet without any human annotation.
-#
-# Config (default — small enough to train in ~15 min on M2):
-#   n_layer=6, n_head=6, n_embd=384, context_length=256, vocab_size=65
-#   ~10M parameters total
+"""v2: a GPT. Blocks on top of each other, and a loop that writes text.
 
-from __future__ import annotations
+The second block looks back with what the first one found, so now the model can
+look something up. First "?" learns that milk is asked for, and "ben" learns that
+he ordered milk. Then "?" finds ben.
+
+What v2 wastes: for every new word it reads the whole text again, although the
+words before it have not changed. v3 remembers them.
+"""
+
+import math
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from dataclasses import dataclass
-from torch import Tensor
 
-from v1_transformer_block import TransformerBlock
+from v0_attention import future
+from v1_transformer_block import Block, check_length
 
 
 @dataclass
 class GPTConfig:
-    """Hyperparameters for the GPT model.
+    """The size of a model. These numbers make one with 10.8 million weights."""
 
-    Default values match a small character-level model that trains in ~15 min
-    on an M2 MacBook. For a larger model, scale n_embd and n_layer.
-    """
-    vocab_size: int = 65          # character-level vocabulary (TinyShakespeare)
-    context_length: int = 256     # maximum sequence length (context window)
-    n_embd: int = 384             # embedding dimension (d_model)
-    n_head: int = 6               # number of attention heads; d_k = n_embd // n_head = 64
-    n_layer: int = 6              # number of transformer blocks
-    dropout: float = 0.1          # dropout probability
-    bias: bool = False            # no bias in linear layers (GPT-2 style)
+    vocab_size: int = 65
+    context_length: int = 256
+    n_embd: int = 384
+    n_head: int = 6
+    n_layer: int = 6
+    dropout: float = 0.0
 
 
 class GPT(nn.Module):
-    """
-    GPT-style decoder-only transformer.
-
-    Layer layout:
-        wte  — token embedding  (vocab_size → n_embd)
-        wpe  — position embedding (context_length → n_embd)
-             Note: learned positional embeddings (not sinusoidal).
-             GPT-2 uses learned PE; we follow that convention here.
-        blocks — N × TransformerBlock with causal mask
-        ln_f  — final layer norm (applied before the output head)
-        head  — linear projection (n_embd → vocab_size), no softmax
-                (softmax is inside F.cross_entropy during training)
-    """
-
-    def __init__(self, config: GPTConfig) -> None:
+    def __init__(self, config):
         super().__init__()
         self.config = config
-
-        self.transformer = nn.ModuleDict({
-            "wte":    nn.Embedding(config.vocab_size, config.n_embd),
-            "wpe":    nn.Embedding(config.context_length, config.n_embd),
-            "drop":   nn.Dropout(config.dropout),
-            "blocks": nn.ModuleList([
-                TransformerBlock(config.n_embd, config.n_head, dropout=config.dropout)
-                for _ in range(config.n_layer)
-            ]),
-            "ln_f":   nn.LayerNorm(config.n_embd),
-        })
-
-        # Output head: projects from embedding space back to vocabulary logits.
-        # No bias — the embedding already has a bias-equivalent in the LayerNorm.
-        # Weight tying: share the token embedding matrix with the output head.
-        # This halves the parameter count in the embedding/output layers (~5M params
-        # saved for vocab_size=50k) and often improves perplexity.
-        self.head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
-        self.transformer["wte"].weight = self.head.weight  # weight tying
-
-        # Pre-compute the causal mask: upper triangle (excluding diagonal) is True.
-        # shape: (1, 1, context_length, context_length) — broadcasts over batch+heads.
-        # Registered as a buffer so it moves to the correct device with .to(device).
-        causal = torch.triu(
-            torch.ones(config.context_length, config.context_length, dtype=torch.bool),
-            diagonal=1,
+        self.window = config.context_length
+        self.token_emb = nn.Embedding(config.vocab_size, config.n_embd)
+        self.pos_emb = nn.Embedding(config.context_length, config.n_embd)
+        self.drop = nn.Dropout(config.dropout)
+        self.blocks = nn.ModuleList(
+            Block(config.n_embd, config.n_head, config.dropout)
+            for _ in range(config.n_layer)
         )
-        self.register_buffer("causal_mask", causal.unsqueeze(0).unsqueeze(0))
+        self.norm = nn.LayerNorm(config.n_embd)
+        self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
+        start_small(self)
+        # Reading a word and guessing it use the same table (weight tying).
+        self.lm_head.weight = self.token_emb.weight
+        self.register_buffer("mask", future(self.window), persistent=False)
 
-        # Parameter count logging
-        n_params = sum(p.numel() for p in self.parameters())
-        print(f"GPT initialized: {n_params / 1e6:.1f}M parameters")
+    def forward(self, ids):
+        T = ids.size(1)
+        check_length(T, self.window)
+        places = torch.arange(T, device=ids.device)
+        x = self.token_emb(ids) + self.pos_emb(places)
+        x = self.drop(x)
+        looks = []
+        for block in self.blocks:
+            x, weights = block(x, self.mask[:T, :T])
+            looks.append(weights)
+        return self.lm_head(self.norm(x)), looks
 
-    def forward(self, idx: Tensor, targets: Tensor | None = None) -> tuple[Tensor, Tensor | None]:
-        """
-        Args:
-            idx:     token index tensor — shape (B, T)
-            targets: next-token targets — shape (B, T), same as idx shifted left by 1.
-                     If None, returns logits only (inference mode).
 
-        Returns:
-            logits: (B, T, vocab_size) — unnormalized scores over vocabulary
-            loss:   scalar cross-entropy loss, or None if targets not provided
-        """
-        B, T = idx.shape
-        assert T <= self.config.context_length, (
-            f"Sequence length {T} exceeds context_length {self.config.context_length}"
-        )
+def start_small(model):
+    """GPT-2's start: small random numbers, so that at first it is sure of nothing.
 
-        # Token + position embeddings
-        positions = torch.arange(T, device=idx.device)
-        tok_emb = self.transformer["wte"](idx)        # (B, T, n_embd)
-        pos_emb = self.transformer["wpe"](positions)  # (T, n_embd) — broadcasts over B
-        x = self.transformer["drop"](tok_emb + pos_emb)
+    GPT-2 takes 0.02 at a width of 768. A narrower word needs bigger numbers to be
+    as long. And a block adds to x twice: after n blocks these 2n random steps are
+    sqrt(2n) steps long, so the table that ends a step starts smaller by that much.
+    """
+    size = 0.02 * math.sqrt(768 / model.config.n_embd)
+    adds = 2 * model.config.n_layer
+    for name, p in model.named_parameters():
+        if name.endswith("bias"):
+            nn.init.zeros_(p)
+        elif name.endswith(("attn.out.weight", "mlp.shrink.weight")):
+            nn.init.normal_(p, std=size / math.sqrt(adds))
+        elif p.dim() == 2:
+            nn.init.normal_(p, std=size)
 
-        # Slice the causal mask to the actual sequence length T
-        mask = self.causal_mask[:, :, :T, :T]
 
-        # N transformer blocks, each attending causally
-        for block in self.transformer["blocks"]:
-            x = block(x, mask)
+@contextmanager
+def only_reading(model):
+    """No dropout and no gradients in here. Afterwards the model is as it was."""
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.no_grad():
+            yield
+    finally:
+        model.train(was_training)
 
-        # Final layer norm + output projection
-        x = self.transformer["ln_f"](x)
-        logits = self.head(x)  # (B, T, vocab_size)
 
-        # Compute cross-entropy loss if targets are provided (training / eval mode)
-        loss = None
-        if targets is not None:
-            # F.cross_entropy expects (N, C) logits and (N,) targets.
-            # Reshape: (B, T, vocab_size) → (B*T, vocab_size) and (B, T) → (B*T,)
-            loss = F.cross_entropy(
-                logits.view(-1, logits.size(-1)),
-                targets.view(-1),
-            )
+def sample(logits, temperature=1.0, top_k=None, rng=None):
+    """Picks one next word for each text. logits is (texts, vocab).
 
-        return logits, loss
+    temperature: 0 always takes the best word, above 1 takes more risks.
+    top_k: only the k best words take part.
+    """
+    if temperature == 0:
+        return logits.argmax(dim=-1, keepdim=True)
+    vocab = logits.size(-1)
+    best, words = logits.topk(min(top_k or vocab, vocab))
+    probs = F.softmax(best / temperature, dim=-1)
+    pick = torch.multinomial(probs, 1, generator=rng)
+    return words.gather(-1, pick)
 
-    @torch.no_grad()
-    def generate(
-        self,
-        prompt_ids: Tensor,
-        max_new_tokens: int,
-        temperature: float = 1.0,
-        top_k: int = 40,
-    ) -> Tensor:
-        """
-        Autoregressive token generation with temperature scaling and top-k sampling.
 
-        Args:
-            prompt_ids:     seed tokens — shape (1, T_prompt) or (T_prompt,)
-            max_new_tokens: how many tokens to generate
-            temperature:    >1.0 = more random, <1.0 = more deterministic.
-                            temperature=0 would give greedy decoding (argmax).
-            top_k:          only sample from the top-k most likely tokens.
-                            Prevents the model from sampling very unlikely tokens
-                            that can derail generation. top_k=1 = greedy.
+def generate(model, ids, count, **choice):
+    """Writes `count` more words, one after the other.
 
-        Returns:
-            generated tokens appended to the prompt — shape (1, T_prompt + max_new_tokens)
-        """
-        self.eval()
-
-        # Ensure shape is (1, T)
-        if prompt_ids.dim() == 1:
-            prompt_ids = prompt_ids.unsqueeze(0)
-
-        idx = prompt_ids
-
-        for _ in range(max_new_tokens):
-            # Crop to context_length if the running sequence got too long
-            idx_cond = idx[:, -self.config.context_length :]
-
-            logits, _ = self(idx_cond)
-
-            # Logits for the *last* position — this is what we sample from
-            logits = logits[:, -1, :]  # (1, vocab_size)
-
-            # Temperature scaling: divide before softmax.
-            # High T → flatter distribution → more random. Low T → peakier → more greedy.
-            logits = logits / max(temperature, 1e-6)
-
-            # Top-k filtering: zero out all logits below the k-th largest value.
-            # This prevents sampling from the long tail of low-probability tokens.
-            if top_k is not None and top_k < logits.size(-1):
-                top_k_vals, _ = torch.topk(logits, top_k)
-                min_val = top_k_vals[:, -1].unsqueeze(-1)
-                logits = logits.masked_fill(logits < min_val, float('-inf'))
-
-            probs = F.softmax(logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)  # (1, 1)
-
-            idx = torch.cat([idx, next_token], dim=1)
-
-        return idx
-
-    def num_parameters(self) -> int:
-        """Total trainable parameters."""
-        return sum(p.numel() for p in self.parameters() if p.requires_grad)
+    choice: temperature, top_k and rng, see sample().
+    """
+    with only_reading(model):
+        for _ in range(count):
+            seen = ids[:, -model.window:]
+            logits, _ = model(seen)
+            new = sample(logits[:, -1], **choice)
+            ids = torch.cat([ids, new], dim=1)
+    return ids

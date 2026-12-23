@@ -1,112 +1,74 @@
 package dev.pushkar.promptopt;
 
 import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
+import java.net.http.HttpClient;
 import java.util.List;
-import java.util.Map;
 
-/**
- * Thin HTTP client for our Python Prompt Optimization Framework server.
- *
- * <p>Wraps three endpoints:
- * <ul>
- *   <li>POST /compile  — compile a FewShotModule from trainset + valset
- *   <li>POST /forward  — run a module forward pass
- *   <li>GET  /history  — retrieve optimization trial history
- * </ul>
- *
- * <p>Uses Spring Framework 6.1's {@link RestClient} — fluent, type-safe,
- * throws {@link RestClientException} on non-2xx.
- *
- * <p>Contrast: Spring AI's {@code PromptTemplate} renders a template with
- * variable substitution. Our framework goes further — it optimizes the
- * template itself by evaluating candidate instructions and demo configurations
- * on a validation set. Template rendering and template optimization are
- * complementary, not competing, concerns.
- *
- * Hard cap: stays under 60 lines of logic.
- */
+/** Client for the Python server of this lab. */
 public class PromptOptClient {
 
     private final RestClient http;
 
     public PromptOptClient(String baseUrl) {
+        // Java asks for HTTP/2 first. uvicorn does not speak it, and loses the text we send.
+        var http1 = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
         this.http = RestClient.builder()
                 .baseUrl(baseUrl)
-                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
+                .requestFactory(new JdkClientHttpRequestFactory(http1))
                 .build();
     }
 
-    /** Compile a FewShotModule from training data. Returns compilation stats. */
-    public CompileResponse compile(CompileRequest request) {
-        var resp = http.post()
-                .uri("/compile")
+    /**
+     * Lets one version look for a prompt. Many calls of the model, so do it once
+     * and keep the prompt.
+     *
+     * @param version v0 (no examples), v1 (the first five), v2 (search) or v3 (honest search)
+     */
+    public Result optimize(String version, int trials) {
+        return post("/optimize", new Order(version, trials), Result.class);
+    }
+
+    /** The team for one ticket. One call of the model. */
+    public String answer(Prompt prompt, String ticket) {
+        return post("/answer", new Question(prompt, ticket), Answer.class).team();
+    }
+
+    public boolean isHealthy() {
+        try {
+            var health = http.get().uri("/health").retrieve().body(Health.class);
+            return health != null && "ok".equals(health.status());
+        } catch (RestClientException e) {
+            return false;
+        }
+    }
+
+    private <T> T post(String path, Object body, Class<T> type) {
+        return http.post().uri(path)
                 .contentType(MediaType.APPLICATION_JSON)
-                .body(request)
+                .body(body)
                 .retrieve()
-                .body(CompileResponse.class);
-        if (resp == null) throw new PromptOptException("Server returned null on /compile");
-        return resp;
+                .body(type);
     }
 
-    /** Run a module forward pass on the given inputs. */
-    public ForwardResponse forward(ForwardRequest request) {
-        var resp = http.post()
-                .uri("/forward")
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(request)
-                .retrieve()
-                .body(ForwardResponse.class);
-        if (resp == null) throw new PromptOptException("Server returned null on /forward");
-        return resp;
-    }
+    record Order(String version, int trials) {}
 
-    /** Retrieve optimization trial history from the last /compile call. */
-    public List<HistoryEntry> getHistory() {
-        var resp = http.get().uri("/history").retrieve().body(HistoryEntry[].class);
-        return resp != null ? List.of(resp) : List.of();
-    }
+    record Question(Prompt prompt, String ticket) {}
 
-    // ── Request / response records ───────────────────────────────────────────
+    record Answer(String team) {}
 
-    public record SignatureModel(List<String> inputs, List<String> outputs, String instructions) {}
-    public record ExampleModel(Map<String, String> inputs, Map<String, String> outputs) {}
+    record Health(String status) {}
 
-    public record CompileRequest(
-            SignatureModel signature,
-            List<ExampleModel> trainset,
-            List<ExampleModel> valset,
-            int numTrials,
-            int maxBootstrappedDemos,
-            int maxLlmCalls
-    ) {}
+    public record Demo(String ticket, String team) {}
 
-    public record CompileResponse(
-            String status,
-            int demosSelected,
-            int trialsRun,
-            double bestValAccuracy
-    ) {}
+    public record Prompt(String instruction, List<Demo> demos) {}
 
-    public record ForwardRequest(
-            SignatureModel signature,
-            Map<String, String> inputs,
-            boolean useCompiled
-    ) {}
-
-    public record ForwardResponse(Map<String, String> outputs, int promptLength) {}
-
-    public record HistoryEntry(
-            int iteration,
-            String instruction,
-            double valAccuracy,
-            int llmCalls,
-            int demoCount
-    ) {}
-
-    public static class PromptOptException extends RuntimeException {
-        public PromptOptException(String msg) { super(msg); }
-    }
+    /**
+     * @param says  the score that the version reports
+     * @param truth its score on 1,000 tickets that nobody has seen
+     */
+    public record Result(Prompt prompt, double says, double truth, int trials, int calls) {}
 }

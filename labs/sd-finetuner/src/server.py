@@ -1,271 +1,172 @@
-# server.py — FastAPI server for SD LoRA fine-tuning jobs.
-#
-# Endpoints:
-#   POST /train        — queue a training job, return job_id
-#   GET  /status/{id}  — poll job status + progress + loss
-#   GET  /adapters     — list saved LoRA adapter files
-#
-# Training runs in a background thread so the API remains responsive.
-# In production, you'd use Celery + Redis or a job queue; here we use
-# Python's threading.Thread for simplicity.
+"""The lab as a small HTTP server, with v3: one model, and a small file for every dog.
+
+  POST /train            {"pictures": [[-1.1, 0.02], [-1.05, 0.0]]}
+  GET  /status/{job_id}
+  POST /draw             {"adapter": "<job_id>", "caption": "a sks dog", "count": 50}
+  GET  /adapters
+  GET  /health
+
+  python -m src.server --port 8000
+
+Training takes longer than a request should. So /train answers at once with the
+id of a job, and /status says how far it is. One job trains at a time, the
+others wait in line. With SD_ADAPTERS=<folder> the files survive a restart.
+
+It listens on this computer only: there is no login.
+"""
 
 from __future__ import annotations
 
+import argparse
+import os
+import tempfile
 import threading
-import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Optional
+from typing import Annotated
 
-try:
-    from fastapi import FastAPI, HTTPException
-    from pydantic import BaseModel, Field
-    HAS_FASTAPI = True
-except ImportError:
-    HAS_FASTAPI = False
-    # Stub classes for environments without FastAPI
-    class BaseModel:  # type: ignore
-        pass
-    def Field(*args, **kwargs):  # type: ignore
-        return None
+import torch
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+
+from . import v3_lora
+from .diffusion import draw
+from .base import base_model
 
 
-# ---------------------------------------------------------------------------
-# Request / Response models
-# ---------------------------------------------------------------------------
+class Job(BaseModel):
+    job_id: str
+    status: str = "queued"          # queued, running, done, failed
+    step: int = 0
+    steps: int
+    loss: float | None = None       # mean of the last steps: one alone is mostly noise
+    trained_numbers: int = 0
+    all_numbers: int = 0
+    error: str | None = None
+
+
+class Lab:
+    def __init__(self, folder: Path):
+        self.folder = folder
+        self.base = base_model()
+        self.lock = threading.Lock()        # guards the two below
+        self.jobs: dict[str, Job] = {}
+        self.models = {file.stem: v3_lora.load(self.base, file) for file in sorted(folder.glob("*.pt"))}
+        self.trainer = ThreadPoolExecutor(max_workers=1)
+
+    def submit(self, pictures: torch.Tensor, steps: int, rank: int) -> Job:
+        job = Job(job_id=uuid.uuid4().hex, steps=steps)
+        with self.lock:
+            self.jobs[job.job_id] = job
+        self.trainer.submit(self.run, job.job_id, pictures, steps, rank)
+        return job
+
+    def run(self, job_id: str, pictures: torch.Tensor, steps: int, rank: int) -> None:
+        recent: list[float] = []
+
+        def on_step(step: int, loss: float) -> None:
+            recent.append(loss)
+            del recent[:-50]
+            self.change(job_id, step=step, loss=sum(recent) / len(recent))
+
+        self.change(job_id, status="running")
+        try:
+            model = v3_lora.teach(self.base, pictures, rank=rank, alpha=rank, steps=steps, on_step=on_step)
+            v3_lora.save(model, self.folder / f"{job_id}.pt")
+        except Exception as error:
+            self.change(job_id, status="failed", error=str(error))
+            raise
+        learn, everything = v3_lora.count(model)
+        with self.lock:
+            self.models[job_id] = model
+        self.change(job_id, status="done", trained_numbers=learn, all_numbers=everything)
+
+    def change(self, job_id: str, **news) -> None:
+        """Puts a new Job in place of the old one. Whoever reads the old one sees no half of a change."""
+        with self.lock:
+            self.jobs[job_id] = self.jobs[job_id].model_copy(update=news)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    with tempfile.TemporaryDirectory() as temporary:
+        folder = Path(os.environ.get("SD_ADAPTERS") or temporary)
+        folder.mkdir(parents=True, exist_ok=True)
+        app.state.lab = Lab(folder)
+        yield
+        app.state.lab.trainer.shutdown(cancel_futures=True)
+
+
+app = FastAPI(title="Teach a picture model your dog", lifespan=lifespan)
+
+Dot = Annotated[list[Annotated[float, Field(ge=-10, le=10)]], Field(min_length=2, max_length=2)]
+
 
 class TrainRequest(BaseModel):
-    dataset_dir: str = Field(default="", description="Path to instance image directory")
-    steps: int = Field(default=100, ge=1, le=2000, description="Training steps")
-    rank: int = Field(default=4, ge=1, le=64, description="LoRA rank")
-    lr: float = Field(default=1e-4, gt=0.0, description="Learning rate")
-    reg_dir: Optional[str] = Field(default=None, description="Path to regularization images")
+    pictures: list[Dot] = Field(min_length=1, max_length=100)
+    steps: int = Field(default=400, ge=1, le=5000)
+    rank: int = Field(default=4, ge=1, le=64)
 
 
-class TrainResponse(BaseModel):
-    job_id: str
-    status: str = "queued"
+class DrawRequest(BaseModel):
+    adapter: str | None = None      # the id of a job, or nothing for the model as it was
+    caption: str = "a dog"
+    count: int = Field(default=50, ge=1, le=1000)
+    seed: int = 0
 
 
-class StatusResponse(BaseModel):
-    status: str  # "queued" | "running" | "complete" | "error"
-    progress: int = 0  # steps completed
-    total_steps: int = 0
-    loss: Optional[float] = None
-    error: Optional[str] = None
-    elapsed_seconds: Optional[float] = None
-    trainable_pct: Optional[float] = None
+class Drawn(BaseModel):
+    pictures: list[Dot]
 
 
 class AdapterInfo(BaseModel):
-    path: str
-    size_bytes: int
     job_id: str
+    size_bytes: int
 
 
-# ---------------------------------------------------------------------------
-# In-memory job store
-# ---------------------------------------------------------------------------
+# These are ordinary functions, so FastAPI runs each request in a thread of its own.
 
-class JobStore:
-    """Thread-safe in-memory store for training jobs."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._jobs: dict[str, dict] = {}
-
-    def create(self, job_id: str, total_steps: int) -> None:
-        with self._lock:
-            self._jobs[job_id] = {
-                "status": "queued",
-                "progress": 0,
-                "total_steps": total_steps,
-                "loss": None,
-                "error": None,
-                "elapsed_seconds": None,
-                "trainable_pct": None,
-                "adapter_path": None,
-            }
-
-    def update(self, job_id: str, **kwargs) -> None:
-        with self._lock:
-            if job_id in self._jobs:
-                self._jobs[job_id].update(kwargs)
-
-    def get(self, job_id: str) -> Optional[dict]:
-        with self._lock:
-            return self._jobs.get(job_id)
-
-    def all_jobs(self) -> dict[str, dict]:
-        with self._lock:
-            return dict(self._jobs)
+@app.post("/train", status_code=202)
+def train(request: TrainRequest) -> Job:
+    return app.state.lab.submit(torch.tensor(request.pictures), request.steps, request.rank)
 
 
-job_store = JobStore()
-adapters_dir = Path("./adapters")
+@app.get("/status/{job_id}")
+def status(job_id: str) -> Job:
+    job = app.state.lab.jobs.get(job_id)
+    if job is None:
+        raise HTTPException(404, f"there is no job {job_id!r}")
+    return job
 
 
-# ---------------------------------------------------------------------------
-# Background training worker
-# ---------------------------------------------------------------------------
-
-def _run_training(
-    job_id: str,
-    request: "TrainRequest",
-) -> None:
-    """
-    Background thread: run the training loop and update job_store.
-
-    Uses SDLoRATrainer.train() with progress callbacks simulated
-    by step-by-step training (each step updates the job store).
-    """
+@app.post("/draw")
+def draw_pictures(request: DrawRequest) -> Drawn:
+    lab: Lab = app.state.lab
+    model = lab.models.get(request.adapter) if request.adapter else lab.base
+    if model is None:
+        raise HTTPException(404, f"there is no adapter {request.adapter!r}")
     try:
-        job_store.update(job_id, status="running")
-
-        from .v2_trainer import SDLoRATrainer, count_parameters, _prepare_for_stub
-        from .v0_dataset import SyntheticDataset
-
-        trainer = SDLoRATrainer(rank=request.rank, alpha=float(request.rank))
-        trainable, total = count_parameters(trainer.unet)
-        trainable_pct = 100.0 * trainable / total
-
-        job_store.update(
-            job_id,
-            total_steps=request.steps,
-            trainable_pct=trainable_pct,
-        )
-
-        # Create dataset
-        if request.dataset_dir:
-            from .v0_dataset import DreamBoothDataset
-            ds: object = DreamBoothDataset(request.dataset_dir, class_noun="subject")
-        else:
-            ds = SyntheticDataset(size=8)
-
-        import torch.optim as optim
-        optimizer = optim.Adam(trainer.lora_params, lr=request.lr)
-        trainer._optimizer = optimizer
-
-        schedule = trainer.schedule
-        start = time.time()
-        last_loss = 0.0
-
-        trainer.unet.train()
-        for step in range(request.steps):
-            idx = step % len(ds)
-            raw = ds[idx][0]
-            img = _prepare_for_stub(raw)
-            loss = trainer.training_step(img)
-            last_loss = loss
-
-            # Update progress every step
-            job_store.update(
-                job_id,
-                progress=step + 1,
-                loss=last_loss,
-                elapsed_seconds=time.time() - start,
-            )
-
-        # Save adapter
-        adapters_dir.mkdir(exist_ok=True)
-        adapter_path = str(adapters_dir / f"{job_id}.pt")
-        save_lora = __import__(
-            "src.v1_lora_unet", fromlist=["save_lora"]
-        ).save_lora
-        save_lora(trainer.lora_params, adapter_path)
-
-        job_store.update(
-            job_id,
-            status="complete",
-            progress=request.steps,
-            loss=last_loss,
-            elapsed_seconds=time.time() - start,
-            adapter_path=adapter_path,
-        )
-
-    except Exception as exc:
-        job_store.update(job_id, status="error", error=str(exc))
+        dots = draw(model, request.caption, request.count, request.seed)
+    except ValueError as error:
+        raise HTTPException(422, str(error))
+    return Drawn(pictures=dots.tolist())
 
 
-# ---------------------------------------------------------------------------
-# FastAPI application
-# ---------------------------------------------------------------------------
+@app.get("/adapters")
+def adapters() -> list[AdapterInfo]:
+    files = sorted(app.state.lab.folder.glob("*.pt"))
+    return [AdapterInfo(job_id=file.stem, size_bytes=file.stat().st_size) for file in files]
 
-if HAS_FASTAPI:
-    app = FastAPI(
-        title="SD LoRA Fine-Tuner API",
-        description=(
-            "REST API for starting DreamBooth-style LoRA fine-tuning jobs, "
-            "polling progress, and listing saved adapters."
-        ),
-        version="0.1.0",
-    )
 
-    @app.post("/train", response_model=TrainResponse)
-    def start_training(request: TrainRequest) -> TrainResponse:
-        """
-        Queue a new LoRA fine-tuning job.
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok"}
 
-        Returns a job_id for polling via GET /status/{job_id}.
-        Training runs asynchronously in a background thread.
-        """
-        job_id = str(uuid.uuid4())
-        job_store.create(job_id, total_steps=request.steps)
 
-        thread = threading.Thread(
-            target=_run_training,
-            args=(job_id, request),
-            daemon=True,
-        )
-        thread.start()
-
-        return TrainResponse(job_id=job_id, status="queued")
-
-    @app.get("/status/{job_id}", response_model=StatusResponse)
-    def get_status(job_id: str) -> StatusResponse:
-        """
-        Poll the status of a training job.
-
-        Returns status (queued/running/complete/error), steps completed,
-        current loss, and elapsed time.
-        """
-        job = job_store.get(job_id)
-        if job is None:
-            raise HTTPException(status_code=404, detail=f"Job {job_id!r} not found")
-
-        return StatusResponse(
-            status=job["status"],
-            progress=job["progress"],
-            total_steps=job["total_steps"],
-            loss=job["loss"],
-            error=job["error"],
-            elapsed_seconds=job["elapsed_seconds"],
-            trainable_pct=job["trainable_pct"],
-        )
-
-    @app.get("/adapters", response_model=list[AdapterInfo])
-    def list_adapters() -> list[AdapterInfo]:
-        """
-        List all saved LoRA adapter files.
-
-        Returns paths and sizes for all completed training runs.
-        """
-        result: list[AdapterInfo] = []
-
-        # Collect from job store
-        for job_id, job in job_store.all_jobs().items():
-            if job["status"] == "complete" and job.get("adapter_path"):
-                path = Path(job["adapter_path"])
-                if path.exists():
-                    result.append(AdapterInfo(
-                        path=str(path),
-                        size_bytes=path.stat().st_size,
-                        job_id=job_id,
-                    ))
-
-        return result
-
-    @app.get("/health")
-    def health() -> dict:
-        """Health check endpoint."""
-        return {"status": "ok", "adapters_dir": str(adapters_dir)}
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=8000)
+    uvicorn.run(app, host="127.0.0.1", port=parser.parse_args().port)

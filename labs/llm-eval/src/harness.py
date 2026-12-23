@@ -1,92 +1,83 @@
-# harness.py — EvalSuite and EvalReport helpers for end-to-end evaluation.
-#
-# Composes v0, v1, and v2 into a single evaluation pipeline:
-#   1. Filter contaminated examples (v2).
-#   2. Evaluate with few-shot prompting or log-likelihood (v0/v1).
-#   3. Compute bootstrap CI (v2).
-#   4. Return an EvalReport with all results.
+"""The switch: the same two models and the same questions, judged by each version."""
 
 from __future__ import annotations
 
-from typing import Callable
+from dataclasses import dataclass
 
 import numpy as np
 
-from src.tasks import Task
-from src.v0_fewshot import FewShotEvaluator, EvalResult
-from src.v2_contamination import (
-    ContaminationDetector,
-    EvalReport,
-    bootstrap_ci,
-)
+from . import v0_read_letter, v1_letter_chances
+from .questions import Sheet
+from .v2_error_bars import Gap, compare, wilson
+from .v3_no_leaks import remove_leaked
+
+VERSIONS = ("v0", "v1", "v2", "v3")
 
 
-class Harness:
-    """
-    End-to-end evaluation harness combining contamination filtering,
-    few-shot evaluation, and bootstrap confidence intervals.
+@dataclass
+class Score:
+    right: int
+    count: int
+    low: float | None = None  # the error bars, from v2 on
+    high: float | None = None
 
-    Usage:
-        harness = Harness(detector=detector)
-        report = harness.run(model_fn, task, n_shot=5)
-        print(report)
-    """
+    @property
+    def share(self) -> float:
+        return self.right / self.count if self.count else 0.0
 
-    def __init__(
-        self,
-        detector: ContaminationDetector | None = None,
-        n_bootstrap: int = 1000,
-        confidence: float = 0.95,
-        rng: np.random.Generator | None = None,
-    ) -> None:
-        self.detector = detector
-        self.n_bootstrap = n_bootstrap
-        self.confidence = confidence
-        self.rng = rng
 
-    def run(
-        self,
-        model_fn: Callable[[str], str],
-        task: Task,
-        n_shot: int = 5,
-    ) -> EvalReport:
-        """
-        Run full evaluation pipeline on a task.
+@dataclass
+class Report:
+    a: Score
+    b: Score
+    gap: Gap | None  # from v2 on
+    removed: int  # questions that were in the training text, from v3 on
+    verdict: str  # "a is better", "b is better" or "cannot tell"
+    a_right: list[bool]  # question by question
+    b_right: list[bool]
 
-        Steps:
-          1. Filter contaminated examples if a detector is configured.
-          2. Evaluate using FewShotEvaluator.
-          3. Compute bootstrap CI from per-example results.
-          4. Return EvalReport.
 
-        Args:
-            model_fn: Callable (prompt) -> completion string.
-            task: The evaluation task.
-            n_shot: Few-shot examples per prompt.
+def evaluate(version, a, b, sheet: Sheet, documents=(), seed=0) -> Report:
+    """Which model is better?"""
+    if version not in VERSIONS:
+        raise ValueError(f"no version {version!r}, there is {', '.join(VERSIONS)}")
+    questions = sheet.questions
+    if version == "v3":
+        questions = remove_leaked(questions, documents)
+    removed = len(sheet.questions) - len(questions)
 
-        Returns:
-            EvalReport with accuracy, CI, and contamination stats.
-        """
-        contaminated_count = 0
-        if self.detector is not None:
-            task, contaminated_count = self.detector.filter_task(task)
+    answers = v0_read_letter.answers if version == "v0" else v1_letter_chances.answers
+    a_right = check(answers(a, questions, sheet.examples), questions)
+    b_right = check(answers(b, questions, sheet.examples), questions)
 
-        evaluator = FewShotEvaluator()
-        result: EvalResult = evaluator.evaluate(model_fn, task, n_shot=n_shot)
+    if version in ("v0", "v1"):
+        a_score = Score(sum(a_right), len(a_right))
+        b_score = Score(sum(b_right), len(b_right))
+        verdict = better(a_score.right, b_score.right)
+        return Report(a_score, b_score, None, removed, verdict, a_right, b_right)
 
-        binary_results = [ex.correct for ex in result.examples_evaluated]
-        ci = bootstrap_ci(
-            binary_results,
-            n_bootstrap=self.n_bootstrap,
-            confidence=self.confidence,
-            rng=self.rng,
-        )
+    gap = compare(a_right, b_right, np.random.default_rng(seed))
+    return Report(with_bars(a_right), with_bars(b_right), gap, removed, judge(gap), a_right, b_right)
 
-        return EvalReport(
-            task=result.task_name,
-            n_shot=n_shot,
-            accuracy=result.accuracy,
-            ci_95=(ci.lower, ci.upper),
-            contaminated_examples=contaminated_count,
-            total_examples=result.num_total + contaminated_count,
-        )
+
+def check(letters, questions) -> list[bool]:
+    """No letter is a wrong answer."""
+    pairs = zip(letters, questions, strict=True)
+    return [letter == question.answer for letter, question in pairs]
+
+
+def with_bars(right: list[bool]) -> Score:
+    return Score(sum(right), len(right), *wilson(sum(right), len(right)))
+
+
+def better(a: float, b: float) -> str:
+    if a == b:
+        return "cannot tell"
+    return "a is better" if a > b else "b is better"
+
+
+def judge(gap: Gap) -> str:
+    """Only when all of the error bar is on one side."""
+    if gap.low <= 0 <= gap.high:
+        return "cannot tell"
+    return better(0, gap.mean)

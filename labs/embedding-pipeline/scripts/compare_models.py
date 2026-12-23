@@ -1,13 +1,9 @@
-# compare_models.py — compare two embedding models on the probe corpus.
-#
-# Prints the two v2 metrics side by side:
-#   - matched-pair cosine distance (measure_drift): same text, model A vs model B
-#   - neighbour overlap@k: do both models agree on each text's nearest neighbours?
-# plus a baseline: cosine distance between unrelated text pairs.
-#
-# Run from labs/embedding-pipeline/ (downloads both models on first run):
-#   python scripts/compare_models.py
-#   python scripts/compare_models.py all-MiniLM-L6-v2 all-mpnet-base-v2
+"""How different are the numbers of two models for the same texts?
+
+    python scripts/compare_models.py
+
+It reads data/probe_texts.txt. No speed is measured, so it gives the same figures on any machine.
+"""
 
 from __future__ import annotations
 
@@ -16,33 +12,28 @@ from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+LAB = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(LAB))
 
-from src.v2_versioned import EmbeddingDrift, ModelRegistry  # noqa: E402
+from src.models import BIGGER, SMALL, Model
+from src.v2_versioned import distance, shared_neighbours
 
 
-def main(model_a: str = "all-MiniLM-L6-v2", model_b: str = "all-MiniLM-L12-v2") -> None:
-    texts = (ROOT / "data" / "probe_texts.txt").read_text().splitlines()
-    registry = ModelRegistry()
-    registry.register_model("a", model_a)
-    registry.register_model("b", model_b)
-    drift = EmbeddingDrift(registry)
+def main() -> None:
+    texts = (LAB / "data" / "probe_texts.txt").read_text().strip().split("\n")
+    small = Model(SMALL, device="cpu").encode(texts)
+    bigger = Model(BIGGER, device="cpu").encode(texts)
 
-    print(f"{model_a} vs {model_b} on {len(texts)} probe texts")
-    if registry.get_version_meta("a").dimension == registry.get_version_meta("b").dimension:
-        emb_b = registry.embed(texts, version="b")
-        shuffled = emb_b[np.random.default_rng(0).permutation(len(texts))]
-        unrelated = float(np.mean(1.0 - np.einsum("ij,ij->i", registry.embed(texts, version="a"), shuffled)))
-        print(f"  matched-pair cosine distance:   {drift.measure_drift(texts, 'a', 'b'):.3f}")
-        print(f"  unrelated-pair cosine distance: {unrelated:.3f}  (baseline)")
-    else:
-        print("  matched-pair cosine distance:   n/a (different dimensions)")
-    for k in (5, 10):
-        label = f"neighbour overlap@{k}:"
-        print(f"  {label:<32}{drift.neighbour_overlap(texts, 'a', 'b', k=k):.3f}")
-    print(f"  share one index?                {drift.is_compatible('a', 'b', texts)}")
+    shuffled = np.random.default_rng(0).permutation(len(texts))
+    print(f"texts: {len(texts)}")
+    print(f"same text, {SMALL} against {BIGGER}: cosine distance {distance(small, bigger):.2f}")
+    print(f"one text of each, {SMALL} against {BIGGER}: cosine distance {distance(small, bigger[shuffled]):.2f}")
+    print(f"10 nearest texts that both models agree on: {shared_neighbours(small, bigger):.2f}")
+
+    crossed = bigger @ small.T  # the same index, asked with numbers of the new model
+    found = (np.argmax(crossed, axis=1) == np.arange(len(texts))).sum()
+    print(f"asked with the new model, the old index puts the text itself first: {found} of {len(texts)}")
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:3])
+    main()

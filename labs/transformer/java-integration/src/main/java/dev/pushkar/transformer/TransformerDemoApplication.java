@@ -5,18 +5,17 @@ import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
 
+import java.util.List;
+
 /**
- * Demo Spring Boot application that calls our locally-trained GPT model.
+ * Asks the model that you have trained.
  *
- * <p>Prerequisites:
- * <ol>
- *   <li>Train the model: {@code cd labs/transformer/src && python train.py}
- *   <li>Start the server: {@code uvicorn server:app --host 0.0.0.0 --port 8000}
- *   <li>Run this: {@code mvn spring-boot:run}
- * </ol>
+ * Train it and start the server first, in labs/transformer:
+ *   python src/train.py
+ *   python src/server.py
  *
- * <p>From this application's perspective, the model is just an OpenAI-compatible
- * LLM. Swapping it for GPT-4 requires changing only {@code application.yml}.
+ * Then run this, in labs/transformer/java-integration:
+ *   mvn spring-boot:run
  */
 @SpringBootApplication
 public class TransformerDemoApplication {
@@ -28,34 +27,19 @@ public class TransformerDemoApplication {
     @Bean
     CommandLineRunner demo(TransformerService transformer) {
         return args -> {
-            System.out.println("=== Transformer From Scratch — Spring AI Demo ===\n");
+            System.out.println("health: " + transformer.health());
 
-            // Shakespeare-style prompts — our model trained on TinyShakespeare
-            // so these should produce the most coherent completions.
-            String[] prompts = {
-                "ROMEO:\nBut soft, what light through yonder",
-                "HAMLET:\nTo be or not to be",
-                "KING RICHARD:\nNow is the winter of",
-            };
+            // The same words twice, but two friends have changed places. The model cannot
+            // know who ordered what: it can only read it in the text.
+            var questions = List.of(
+                    "tea for ana. milk for ben. who gets milk?",
+                    "tea for ben. milk for ana. who gets milk?",
+                    "tea for ana. milk for ben. who gets milk?");
 
-            for (String prompt : prompts) {
-                System.out.println("Prompt: " + prompt.replace("\n", "\\n"));
-                long t0 = System.currentTimeMillis();
-                String completion = transformer.generate(prompt);
-                long elapsed = System.currentTimeMillis() - t0;
-                System.out.printf("Completion (%dms): %s%n%n",
-                        elapsed, completion.replace("\n", "\\n"));
+            for (var question : questions) {
+                System.out.println(question + " -> " + transformer.complete(question));
             }
-
-            // The second call with the same prompt should hit the Caffeine cache
-            System.out.println("--- Cached call (should be ~0ms) ---");
-            long t0 = System.currentTimeMillis();
-            transformer.generate(prompts[0]);
-            System.out.printf("Cache hit took: %dms (vs ~50-200ms for a model call)%n%n",
-                    System.currentTimeMillis() - t0);
-
-            System.out.printf("Cache hit rate: %.1f%%%n", transformer.cacheHitRate() * 100);
-            System.out.println("\nDone. Health: " + transformer.health().getStatus());
+            System.out.println("answers from the cache: " + transformer.cacheHits());
         };
     }
 }

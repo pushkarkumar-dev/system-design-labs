@@ -1,28 +1,29 @@
 package dev.pushkar.embedding;
 
+import java.net.http.HttpClient;
+import org.springframework.ai.embedding.EmbeddingModel;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.web.client.RestClientCustomizer;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 
-/**
- * Spring Boot auto-configuration for the embedding pipeline client.
- *
- * <p>Registers {@link EmbeddingClient} as a Spring bean configured from
- * {@link EmbeddingProperties}. The {@code baseUrl} defaults to
- * {@code http://localhost:8000} (our Python server) but can be overridden
- * in {@code application.yml}.
- *
- * <p>Note: Spring AI's {@code OpenAiEmbeddingClient} is auto-configured
- * separately by the {@code spring-ai-openai-spring-boot-starter} on the
- * classpath. Both beans are available — see {@link EmbeddingDemoApplication}
- * for how they're used side by side.
- */
-@Configuration
+/** Spring AI makes the EmbeddingModel from spring.ai.openai.*. We add the index and HTTP/1.1. */
+@AutoConfiguration
 @EnableConfigurationProperties(EmbeddingProperties.class)
 public class EmbeddingAutoConfiguration {
 
     @Bean
-    public EmbeddingClient embeddingClient(EmbeddingProperties props) {
-        return new EmbeddingClient(props.getBaseUrl());
+    public RestClientCustomizer http11() {
+        // the Python server has no HTTP/2
+        var client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
+        return builder -> builder.requestFactory(new JdkClientHttpRequestFactory(client));
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public EmbeddingClient embeddingClient(EmbeddingModel embeddings, EmbeddingProperties properties) {
+        return new EmbeddingClient(embeddings, properties.model());
     }
 }

@@ -1,30 +1,9 @@
 package dev.pushkar.embedding;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 
-/**
- * Configuration properties for the embedding pipeline integration.
- *
- * <p>Bound from {@code application.yml} under the {@code embedding} prefix:
- *
- * <pre>
- * embedding:
- *   base-url: http://localhost:8000
- *   default-version: stable
- * </pre>
- */
+/** The model the index is built with: a full name, never "the current one". */
 @ConfigurationProperties(prefix = "embedding")
-public class EmbeddingProperties {
-
-    /** Base URL of the Python embedding server. */
-    private String baseUrl = "http://localhost:8000";
-
-    /** Default model version to use when no version is specified. */
-    private String defaultVersion = "stable";
-
-    public String getBaseUrl() { return baseUrl; }
-    public void setBaseUrl(String baseUrl) { this.baseUrl = baseUrl; }
-
-    public String getDefaultVersion() { return defaultVersion; }
-    public void setDefaultVersion(String defaultVersion) { this.defaultVersion = defaultVersion; }
+public record EmbeddingProperties(@DefaultValue("all-MiniLM-L6-v2") String model) {
 }

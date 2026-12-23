@@ -1,175 +1,151 @@
-# server.py — FastAPI inference server for the trained GPT model.
-#
-# Exposes two interfaces:
-#   POST /generate — custom JSON API (prompt → generated text)
-#   POST /v1/chat/completions — OpenAI-compatible endpoint for Spring AI
-#
-# The /v1/chat/completions endpoint allows Spring AI's ChatClient to call
-# our toy model without any modification. From Java's perspective, it's
-# identical to calling the real OpenAI API.
-#
-# Start: uvicorn server:app --host 0.0.0.0 --port 8000
-# Or:    python server.py
+"""The trained model behind HTTP. Run train.py first, then: python src/server.py
 
-from __future__ import annotations
+  POST /generate              {"prompt": "tea for ana. milk for ben. who gets milk?", "max_tokens": 2}
+  POST /v1/chat/completions   the same model, in the JSON format of the OpenAI API
+  GET  /health
 
+There is one model and one cache, so there is one text at a time and the others
+wait in line. Many texts at once is another lab: llm-inference.
+"""
+
+import argparse
+import threading
 import time
-import glob
+from contextlib import asynccontextmanager
+from typing import Literal
+
 import torch
-from pathlib import Path
-from typing import Any
-
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-import sys
-sys.path.insert(0, str(Path(__file__).parent))
-
-from v2_gpt import GPT, GPTConfig
-
-# ── App and global state ─────────────────────────────────────────────────────
-
-app = FastAPI(title="Transformer From Scratch", version="0.1.0")
-
-_model: GPT | None = None
-_stoi: dict[str, int] = {}
-_itos: dict[int, str] = {}
-_checkpoint_path: str = ""
-_device: torch.device = torch.device("cpu")
+from train import best_device, load_checkpoint, newest_checkpoint
+from v3_kv_cache import Cache, generate
 
 
-def load_latest_checkpoint() -> None:
-    """Load the most recent checkpoint from the checkpoints/ directory."""
-    global _model, _stoi, _itos, _checkpoint_path, _device
+class Writer:
+    """One trained model with its words and its cache."""
 
-    checkpoints = sorted(glob.glob("checkpoints/step_*.pt"))
-    if not checkpoints:
-        print("No checkpoints found — start the server after running train.py")
-        return
+    def __init__(self, path):
+        self.model, self.tokenizer, _ = load_checkpoint(path)
+        self.model.to(best_device(self.model))
+        self.cache = Cache(self.model)
+        self.checkpoint = path.name
+        self.one_at_a_time = threading.Lock()
 
-    _checkpoint_path = checkpoints[-1]
-    print(f"Loading checkpoint: {_checkpoint_path}")
-
-    if torch.cuda.is_available():
-        _device = torch.device("cuda")
-    elif torch.backends.mps.is_available():
-        _device = torch.device("mps")
-    else:
-        _device = torch.device("cpu")
-
-    ckpt = torch.load(_checkpoint_path, map_location=_device, weights_only=False)
-    _stoi = ckpt["stoi"]
-    _itos = ckpt["itos"]
-
-    config: GPTConfig = ckpt["config"]
-    _model = GPT(config).to(_device)
-    _model.load_state_dict(ckpt["model_state"])
-    _model.eval()
-    print(f"Model loaded on {_device} — val loss at checkpoint: {ckpt.get('val_loss', 'N/A'):.4f}")
-
-
-@app.on_event("startup")
-async def startup() -> None:
-    load_latest_checkpoint()
+    def write(self, prompt, max_tokens, temperature, top_k=None, seed=None):
+        """Returns the new text only, and how many tokens went in."""
+        ids = self.tokenizer.encode(prompt)
+        if not ids:
+            raise ValueError("the prompt is empty")
+        device = self.cache.k.device
+        rng = torch.Generator(device)
+        if seed is None:
+            rng.seed()
+        else:
+            rng.manual_seed(seed)
+        text = torch.tensor([ids], device=device)
+        with self.one_at_a_time:
+            out = generate(
+                self.model, text, max_tokens, self.cache,
+                temperature=temperature, top_k=top_k, rng=rng,
+            )
+        return self.tokenizer.decode(out[0, len(ids):].tolist()), len(ids)
 
 
-# ── Custom inference endpoint ────────────────────────────────────────────────
-
-class GenerateRequest(BaseModel):
+class Ask(BaseModel):
     prompt: str
-    max_tokens: int = 200
-    temperature: float = 0.8
-    top_k: int = 40
+    max_tokens: int = Field(50, ge=1, le=2000)
+    temperature: float = Field(0.8, ge=0, le=10)
+    top_k: int | None = Field(None, ge=1)
+    seed: int | None = None
 
 
-class GenerateResponse(BaseModel):
-    text: str
-    tokens_per_sec: float
-    prompt_tokens: int
-    generated_tokens: int
+class Message(BaseModel):
+    role: str
+    content: str
 
 
-@app.post("/generate", response_model=GenerateResponse)
-def generate(req: GenerateRequest) -> GenerateResponse:
-    if _model is None:
-        raise HTTPException(status_code=503, detail="Model not loaded — run train.py first")
+class Chat(BaseModel):
+    """The part of an OpenAI request that means something here. The rest is ignored."""
 
-    # Encode prompt to token IDs (skip unknown characters)
-    prompt_ids = [_stoi[c] for c in req.prompt if c in _stoi]
-    if not prompt_ids:
-        raise HTTPException(status_code=400, detail="Prompt contains no known characters")
-
-    idx = torch.tensor(prompt_ids, dtype=torch.long, device=_device)
-
-    t0 = time.perf_counter()
-    output_ids = _model.generate(idx, req.max_tokens, req.temperature, req.top_k)
-    elapsed = time.perf_counter() - t0
-
-    generated_ids = output_ids[0].tolist()[len(prompt_ids):]
-    text = "".join(_itos.get(i, "?") for i in output_ids[0].tolist())
-    tokens_per_sec = req.max_tokens / elapsed if elapsed > 0 else 0.0
-
-    return GenerateResponse(
-        text=text,
-        tokens_per_sec=round(tokens_per_sec, 1),
-        prompt_tokens=len(prompt_ids),
-        generated_tokens=len(generated_ids),
-    )
+    messages: list[Message] = Field(min_length=1)
+    max_tokens: int = Field(50, ge=1, le=2000)
+    temperature: float = Field(0.8, ge=0, le=10)
+    seed: int | None = None
+    stream: Literal[False] = False  # not built: say so, instead of a wrong answer
 
 
-# ── OpenAI-compatible endpoint for Spring AI ────────────────────────────────
-#
-# Spring AI's ChatClient sends requests in OpenAI format:
-#   POST /v1/chat/completions
-#   { "model": "...", "messages": [{"role": "user", "content": "..."}] }
-#
-# We extract the user message, run generation, and return the response in
-# the OpenAI format. From Spring AI's perspective, this IS the OpenAI API.
+def create_app(checkpoint=None):
+    writer = None
 
-@app.post("/v1/chat/completions")
-def chat_completions(body: dict[str, Any]) -> dict[str, Any]:
-    if _model is None:
-        raise HTTPException(status_code=503, detail="Model not loaded")
+    @asynccontextmanager
+    async def start(app):
+        nonlocal writer
+        path = checkpoint or newest_checkpoint()
+        writer = Writer(path) if path else None
+        yield
 
-    messages = body.get("messages", [])
-    prompt = " ".join(m.get("content", "") for m in messages if m.get("role") != "system")
-    max_tokens = body.get("max_tokens", 200)
-    temperature = body.get("temperature", 0.8)
+    app = FastAPI(title="Transformer From Scratch", lifespan=start)
 
-    req = GenerateRequest(prompt=prompt, max_tokens=max_tokens, temperature=temperature)
-    result = generate(req)
+    def write(*ask):
+        if writer is None:
+            raise HTTPException(503, "no model yet: run train.py first")
+        try:
+            return writer.write(*ask)
+        except ValueError as problem:
+            raise HTTPException(400, str(problem)) from None
 
-    # Return in OpenAI chat completion format
-    return {
-        "id": "chatcmpl-local",
-        "object": "chat.completion",
-        "model": body.get("model", "gpt-local"),
-        "choices": [{
-            "index": 0,
-            "message": {"role": "assistant", "content": result.text},
-            "finish_reason": "stop",
-        }],
-        "usage": {
-            "prompt_tokens": result.prompt_tokens,
-            "completion_tokens": result.generated_tokens,
-            "total_tokens": result.prompt_tokens + result.generated_tokens,
-        },
-    }
+    @app.post("/generate")
+    def one_text(ask: Ask):
+        begin = time.perf_counter()
+        text, prompt_tokens = write(ask.prompt, ask.max_tokens, ask.temperature, ask.top_k, ask.seed)
+        seconds = time.perf_counter() - begin
+        return {
+            "text": text,
+            "prompt_tokens": prompt_tokens,
+            "generated_tokens": ask.max_tokens,
+            "tokens_per_sec": round(ask.max_tokens / seconds, 1),
+        }
+
+    @app.post("/v1/chat/completions")
+    def chat(ask: Chat):
+        # The model continues a text. It has never seen an instruction, so a
+        # system message would only be more text to continue: it is left out.
+        prompt = " ".join(m.content for m in ask.messages if m.role != "system")
+        text, prompt_tokens = write(prompt, ask.max_tokens, ask.temperature, None, ask.seed)
+        return {
+            "id": f"chatcmpl-{time.time_ns()}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": writer.checkpoint,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "length",  # it never stops by itself
+            }],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": ask.max_tokens,
+                "total_tokens": prompt_tokens + ask.max_tokens,
+            },
+        }
+
+    @app.get("/health")
+    def health():
+        return {
+            "status": "ok" if writer else "no_model",
+            "model_loaded": writer is not None,
+            "checkpoint": writer.checkpoint if writer else None,
+        }
+
+    return app
 
 
-# ── Health endpoint ──────────────────────────────────────────────────────────
-
-@app.get("/health")
-def health() -> dict[str, Any]:
-    return {
-        "status": "ok" if _model is not None else "no_model",
-        "model_loaded": _model is not None,
-        "checkpoint": _checkpoint_path,
-        "device": str(_device),
-        "vocab_size": len(_stoi),
-    }
-
+app = create_app()
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("server:app", host="0.0.0.0", port=8000, reload=False)
+
+    options = argparse.ArgumentParser()
+    options.add_argument("--port", type=int, default=8000)
+    uvicorn.run(app, host="127.0.0.1", port=options.parse_args().port)

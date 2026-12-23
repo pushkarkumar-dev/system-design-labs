@@ -1,122 +1,137 @@
-# server.py — FastAPI server exposing the evaluation harness via HTTP.
-#
-# POST /eval   — Run evaluation on a named task with a mock model
-# GET  /tasks  — List available built-in tasks
-#
-# The server uses a mock "always answers A" model for demonstration.
-# In production, replace the model_fn with a real LLM client.
+"""POST /evaluate, POST /compare, GET /interval, GET /health.
+
+Start it in labs/llm-eval:  uvicorn src.server:app --port 8000
+"""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Literal
 
+import numpy as np
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from src.tasks import ALL_TASKS, Task
-from src.v0_fewshot import FewShotEvaluator
-from src.v2_contamination import bootstrap_ci, EvalReport, ContaminationDetector
+from .harness import Score, evaluate, judge, with_bars
+from .questions import sums
+from .toy_model import ToyModel, training_text
+from .v2_error_bars import compare, wilson
 
-app = FastAPI(
-    title="LLM Eval Harness",
-    description="Few-shot evaluation with log-likelihood scoring and bootstrap confidence intervals.",
-    version="0.1.0",
-)
+app = FastAPI(title="LLM evaluation")
 
 
-# ---------------------------------------------------------------------------
-# Request / response models
-# ---------------------------------------------------------------------------
-
-class EvalRequest(BaseModel):
-    task_name: str
-    n_shot: int = 5
-    model: str = "mock-always-A"   # only "mock-always-A" supported in demo
+class Toy(BaseModel):
+    skill: float = Field(0.75, ge=0, le=1)
+    chatty: float = Field(0.0, ge=0, le=1)
+    likes_a: float = Field(1.0, gt=0, le=100)
+    seen: float = Field(0.0, ge=0, le=1, description="share of the test questions in its training text")
 
 
-class EvalResponse(BaseModel):
-    task: str
-    n_shot: int
-    accuracy: float
-    num_correct: int
-    num_total: int
-    ci_95_lower: float
-    ci_95_upper: float
-    model: str
+class EvaluateRequest(BaseModel):
+    version: Literal["v0", "v1", "v2", "v3"] = "v3"
+    questions: int = Field(2000, ge=1, le=5000)
+    seed: int = 0
+    a: Toy = Toy(skill=0.75, chatty=0.2)
+    b: Toy = Toy(skill=0.70, seen=0.2)
 
 
-class TaskInfo(BaseModel):
-    name: str
-    metric: str
-    num_examples: int
+class ScoreAnswer(BaseModel):
+    right: int
+    questions: int
+    share: float
+    low: float | None
+    high: float | None
 
 
-# ---------------------------------------------------------------------------
-# Mock models
-# ---------------------------------------------------------------------------
-
-def _mock_always_a(prompt: str) -> str:
-    """Always answers 'A'. Useful for testing the harness infrastructure."""
-    return "A"
-
-
-MOCK_MODELS: dict[str, Any] = {
-    "mock-always-A": _mock_always_a,
-}
+class EvaluateAnswer(BaseModel):
+    verdict: str
+    a: ScoreAnswer
+    b: ScoreAnswer
+    gap: float
+    gap_low: float | None
+    gap_high: float | None
+    removed: int
 
 
-# ---------------------------------------------------------------------------
-# Routes
-# ---------------------------------------------------------------------------
+class CompareRequest(BaseModel):
+    """The results of your own two models, question by question."""
 
-@app.get("/tasks", response_model=list[TaskInfo])
-def list_tasks() -> list[TaskInfo]:
-    """List all available built-in evaluation tasks."""
-    return [
-        TaskInfo(name=task.name, metric=task.metric, num_examples=len(task.examples))
-        for task in ALL_TASKS.values()
-    ]
+    a: list[bool] = Field(min_length=1, max_length=20_000)
+    b: list[bool] = Field(min_length=1, max_length=20_000)
+    seed: int = 0
 
 
-@app.post("/eval", response_model=EvalResponse)
-def run_eval(request: EvalRequest) -> EvalResponse:
-    """
-    Run evaluation on a named task with the specified model.
+class CompareAnswer(BaseModel):
+    verdict: str
+    a: ScoreAnswer
+    b: ScoreAnswer
+    gap: float
+    gap_low: float
+    gap_high: float
+    luck: float
 
-    Returns accuracy, per-example counts, and 95% bootstrap confidence interval.
-    """
-    task = ALL_TASKS.get(request.task_name)
-    if task is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Task {request.task_name!r} not found. Available: {list(ALL_TASKS.keys())}",
-        )
 
-    model_fn = MOCK_MODELS.get(request.model)
-    if model_fn is None:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Model {request.model!r} not found. Available: {list(MOCK_MODELS.keys())}",
-        )
+class Interval(BaseModel):
+    low: float
+    high: float
 
-    evaluator = FewShotEvaluator()
-    result = evaluator.evaluate(model_fn, task, n_shot=request.n_shot)
 
-    binary_results = [ex.correct for ex in result.examples_evaluated]
-    ci = bootstrap_ci(binary_results, n_bootstrap=1000)
-
-    return EvalResponse(
-        task=result.task_name,
-        n_shot=result.n_shot,
-        accuracy=result.accuracy,
-        num_correct=result.num_correct,
-        num_total=result.num_total,
-        ci_95_lower=ci.lower,
-        ci_95_upper=ci.upper,
-        model=request.model,
+def score_answer(score: Score) -> ScoreAnswer:
+    return ScoreAnswer(
+        right=score.right, questions=score.count, share=score.share, low=score.low, high=score.high
     )
+
+
+@app.post("/evaluate")
+def evaluate_toys(request: EvaluateRequest) -> EvaluateAnswer:
+    """Two toy models whose real quality you choose, judged by one version."""
+    sheet = sums(request.questions, request.seed)
+    leaked = {
+        name: sheet.questions[: round(toy.seen * len(sheet.questions))]
+        for name, toy in (("a", request.a), ("b", request.b))
+    }
+    models = [
+        ToyModel(sheet.questions, toy.skill, number, toy.chatty, toy.likes_a, leaked[name])
+        for number, (name, toy) in enumerate((("a", request.a), ("b", request.b)))
+    ]
+    documents = training_text(leaked["a"]) + training_text(leaked["b"])
+    report = evaluate(request.version, *models, sheet, documents, request.seed)
+    return EvaluateAnswer(
+        verdict=report.verdict,
+        a=score_answer(report.a),
+        b=score_answer(report.b),
+        gap=report.b.share - report.a.share,
+        gap_low=report.gap.low if report.gap else None,
+        gap_high=report.gap.high if report.gap else None,
+        removed=report.removed,
+    )
+
+
+@app.post("/compare")
+def compare_results(request: CompareRequest) -> CompareAnswer:
+    """Is b better than a? Both must have answered the same questions."""
+    if len(request.a) != len(request.b):
+        raise HTTPException(status_code=422, detail="a and b must be results for the same questions")
+    gap = compare(request.a, request.b, np.random.default_rng(request.seed))
+    return CompareAnswer(
+        verdict=judge(gap),
+        a=score_answer(with_bars(request.a)),
+        b=score_answer(with_bars(request.b)),
+        gap=gap.mean,
+        gap_low=gap.low,
+        gap_high=gap.high,
+        luck=gap.luck,
+    )
+
+
+@app.get("/interval")
+def interval(right: int, count: int) -> Interval:
+    """Error bars for one score."""
+    if not 0 <= right <= count:
+        raise HTTPException(status_code=422, detail="right must lie between 0 and count")
+    low, high = wilson(right, count)
+    return Interval(low=low, high=high)
 
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "version": "0.1.0"}
+    return {"status": "ok"}

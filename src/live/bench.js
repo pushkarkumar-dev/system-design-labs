@@ -81,8 +81,10 @@ export async function mount() {
   /* things in the picture that can be pressed: a button of the table, or something of the lab's own (machine.can, machine.press) */
   stage.onpress?.({ can: (what) => mode === 'break' && !!machine && !task?.over && (harms.has(what) ? !machine.busy : !!machine.can?.(what)), press: (what) => { if (harms.has(what)) return harm(what); machine.press(what); sound.step(.4); tell(); } });
   function tell() {
-    const t = machine.tell({ guessing, to, task: !!task }); if (task?.over) return; say(rich(t.text), t.bad ? 'bad' : ''); act(...t.acts.map(([w, fn], i) => [w, () => { fn(); tell(); }, ...(t.ask ? [i + 1] : [])]));
-    const busy = !!machine.busy; all('[data-harm]').forEach((b) => { b.disabled = busy; }); all('dd', $('meters')).forEach((d, i) => { const [text, bad] = machine.meters()[i]; if (d.textContent !== text) d.textContent = text; d.parentNode.classList.toggle('bad', bad); });
+    const t = machine.tell({ guessing, to, task: !!task }); all('dd', $('meters')).forEach((d, i) => { const [text, bad] = machine.meters()[i]; if (d.textContent !== text) d.textContent = text; d.parentNode.classList.toggle('bad', bad); });
+    /* a solved mission keeps its last words, but the machine runs on */
+    if (task?.over) return; say(rich(t.text), t.bad ? 'bad' : ''); act(...t.acts.map(([w, fn], i) => [w, () => { fn(); tell(); }, ...(t.ask ? [i + 1] : [])]));
+    const busy = !!machine.busy; all('[data-harm]').forEach((b) => { b.disabled = busy; });
   }
   function heard() {
     for (const [what, x] of machine.events()) {
