@@ -1,29 +1,18 @@
 package dev.pushkar.lora;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
+
+import java.time.Duration;
 
 /**
- * Configuration properties for the LoRA inference client.
+ * Settings under {@code lora} in application.yml.
  *
- * <p>Set in {@code application.yml}:
- * <pre>
- * lora:
- *   base-url: http://localhost:8000
- *   max-new-tokens: 100
- *   temperature: 0.8
- *   default-adapter-path: /tmp/adapters/default.pt
- * </pre>
+ * @param baseUrl where the lab's server listens
+ * @param timeout how long to wait for an answer. Training takes the longest.
  */
 @ConfigurationProperties(prefix = "lora")
 public record LoraProperties(
-        String baseUrl,
-        int maxNewTokens,
-        double temperature,
-        String defaultAdapterPath
-) {
-    public LoraProperties {
-        if (baseUrl == null || baseUrl.isBlank()) baseUrl = "http://localhost:8000";
-        if (maxNewTokens <= 0) maxNewTokens = 100;
-        if (temperature < 0) temperature = 0.8;
-    }
-}
+        @DefaultValue("http://127.0.0.1:8000") String baseUrl,
+        @DefaultValue("60s") Duration timeout
+) {}

@@ -1,243 +1,152 @@
-//! # v0 — In-memory inverted index with AND intersection
+//! v0: a list for every word.
 //!
-//! The core data structure of every search engine: instead of mapping
-//! document → [terms], we map term → [doc_ids]. This "inversion" is the
-//! entire idea. Everything else (ranking, compression, persistence) is
-//! layered on top.
+//! The index turns the documents around: not "document 3 has these words", but
+//! "this word is in documents 1, 3 and 9". A question with two words needs two
+//! lists and nothing else, no matter how many documents there are.
 //!
-//! ## Posting lists
-//!
-//! Each term maps to a *posting list* — a sorted Vec of doc IDs that contain
-//! that term. "Sorted" is not an implementation detail: sorted lists enable
-//! O(n+m) intersection via a two-pointer merge join. Without sorting, you'd
-//! need a hash set join at O(n*m) in the worst case.
-//!
-//! ## AND search
-//!
-//! To find docs that contain *all* query terms, we intersect the posting lists.
-//! Classic two-pointer approach:
-//!
-//! ```text
-//! "database" → [1, 3, 5, 7, 9]
-//! "index"    → [1, 2, 5, 8, 9]
-//! intersection: advance the pointer on the smaller value
-//!   both at 1 → match, advance both → [1]
-//!   3 vs 2 → advance "index" pointer
-//!   3 vs 5 → advance "database" pointer
-//!   5 vs 5 → match, advance both → [1, 5]
-//!   7 vs 8 → advance "database" pointer
-//!   9 vs 8 → advance "index" pointer
-//!   9 vs 9 → match → [1, 5, 9]
-//! ```
-//!
-//! This is identical to a merge join in a relational database. The posting list
-//! IS the database index.
+//! What it doesn't do: say which of the documents fits best.
 
 use std::collections::HashMap;
 
-use crate::{tokenize, DocId};
+use crate::{question, words};
 
-/// In-memory inverted index.
-///
-/// term → sorted Vec of doc IDs
+#[derive(Default)]
 pub struct Index {
-    /// The inverted index: term → sorted posting list.
-    postings: HashMap<String, Vec<DocId>>,
-    /// Total number of indexed documents (for stats).
-    doc_count: usize,
+    /// word → the documents that have it, the smallest number first
+    lists: HashMap<String, Vec<u32>>,
+}
+
+/// The documents with all words, and how many entries of the lists were read.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Found {
+    pub docs: Vec<u32>,
+    pub read: usize,
 }
 
 impl Index {
-    pub fn new() -> Self {
-        Self {
-            postings: HashMap::new(),
-            doc_count: 0,
-        }
-    }
-
-    /// Index a document. `text` is tokenized and normalized; each token is
-    /// added to the posting list for that term, maintaining sorted order.
-    ///
-    /// If the same doc_id is indexed twice, the second call is a no-op for
-    /// existing terms (we don't de-duplicate within a document).
-    pub fn index(&mut self, doc_id: DocId, text: &str) {
-        let tokens = tokenize(text);
-        let mut seen_in_doc = std::collections::HashSet::new();
-
-        for token in tokens {
-            if seen_in_doc.insert(token.clone()) {
-                let list = self.postings.entry(token).or_default();
-                // Insert in sorted position. For bulk indexing, a sort-after
-                // approach is faster; this is clear enough for v0.
-                let pos = list.partition_point(|&id| id < doc_id);
-                if pos >= list.len() || list[pos] != doc_id {
-                    list.insert(pos, doc_id);
-                }
+    /// Adds a document. When the number is there already, the new text replaces the old one.
+    pub fn add(&mut self, doc: u32, text: &str) {
+        self.remove(doc);
+        for word in words(text) {
+            let list = self.lists.entry(word).or_default();
+            if let Err(at) = list.binary_search(&doc) {
+                list.insert(at, doc);
             }
         }
-        self.doc_count += 1;
     }
 
-    /// AND search: return doc IDs that contain *all* query terms.
-    ///
-    /// Returns an empty vec if any term has no matches (standard AND semantics).
-    /// Returns all docs if the query is empty.
-    pub fn search(&self, query: &str) -> Vec<DocId> {
-        let terms = tokenize(query);
-        if terms.is_empty() {
-            return Vec::new();
+    /// Nobody knows which words the document has, so every list is searched.
+    pub fn remove(&mut self, doc: u32) {
+        for list in self.lists.values_mut() {
+            if let Ok(at) = list.binary_search(&doc) {
+                list.remove(at);
+            }
         }
+        self.lists.retain(|_, list| !list.is_empty());
+    }
 
-        // Gather posting lists for all query terms. Short-circuit if any term
-        // has no postings at all.
-        let mut lists: Vec<&[DocId]> = Vec::with_capacity(terms.len());
-        for term in &terms {
-            match self.postings.get(term) {
+    /// The documents that have every word of the question.
+    pub fn search(&self, query: &str) -> Found {
+        let mut lists = Vec::new();
+        for word in question(query) {
+            match self.lists.get(&word) {
                 Some(list) => lists.push(list),
-                None => return Vec::new(),
+                None => return Found::default(),
             }
         }
-
-        // Sort by list length ascending — intersect smallest first.
-        // The first list becomes the seed; we only need to scan its length
-        // times in total, not sum-of-all-lengths.
-        lists.sort_by_key(|l| l.len());
-
-        // Two-pointer merge intersection across all lists.
-        intersect_all(&lists)
-    }
-
-    /// Remove a document from the index. O(terms * avg_list_length).
-    pub fn delete(&mut self, doc_id: DocId) {
-        for list in self.postings.values_mut() {
-            if let Ok(pos) = list.binary_search(&doc_id) {
-                list.remove(pos);
-            }
+        // The shortest list first: the answer can only get shorter.
+        lists.sort_by_key(|list| list.len());
+        let Some(first) = lists.first() else { return Found::default() };
+        let mut found = Found { docs: first.to_vec(), read: 0 };
+        for list in &lists[1..] {
+            let (docs, read) = both(&found.docs, list);
+            found = Found { docs, read: found.read + read };
         }
+        found
     }
 
-    pub fn doc_count(&self) -> usize {
-        self.doc_count
-    }
-
-    pub fn term_count(&self) -> usize {
-        self.postings.len()
+    /// Bytes of all lists: 4 per entry.
+    pub fn bytes(&self) -> usize {
+        self.lists.values().map(|list| list.len() * 4).sum()
     }
 }
 
-impl Default for Index {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Intersect multiple sorted posting lists using cascading two-pointer merge.
-///
-/// This is essentially a k-way merge — we intersect list[0] with list[1],
-/// then intersect that result with list[2], and so on. Because we sorted by
-/// list length, the intermediate result is always bounded by the smallest list.
-fn intersect_all(lists: &[&[DocId]]) -> Vec<DocId> {
-    if lists.is_empty() {
-        return Vec::new();
-    }
-
-    let mut result: Vec<DocId> = lists[0].to_vec();
-
-    for list in &lists[1..] {
-        result = intersect_two(&result, list);
-        if result.is_empty() {
-            return result; // early exit — AND can only shrink
-        }
-    }
-
-    result
-}
-
-/// Two-pointer sorted list intersection. O(n + m).
-fn intersect_two(a: &[DocId], b: &[DocId]) -> Vec<DocId> {
-    let mut result = Vec::new();
+/// The numbers that are in both lists. One finger on each list: the finger on the
+/// smaller number moves on. Also returns how many numbers the fingers passed.
+pub fn both(a: &[u32], b: &[u32]) -> (Vec<u32>, usize) {
+    let mut found = Vec::new();
     let (mut i, mut j) = (0, 0);
-
     while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Equal => {
-                result.push(a[i]);
-                i += 1;
-                j += 1;
-            }
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
+        if a[i] == b[j] {
+            found.push(a[i]);
+            i += 1;
+            j += 1;
+        } else if a[i] < b[j] {
+            i += 1;
+        } else {
+            j += 1;
         }
     }
-
-    result
+    (found, i + j)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn build_index() -> Index {
-        let mut idx = Index::new();
-        idx.index(1, "the quick brown fox");
-        idx.index(2, "the lazy dog sleeps");
-        idx.index(3, "a quick brown dog");
-        idx.index(4, "foxes and dogs are animals");
-        idx
+    fn index() -> Index {
+        let mut index = Index::default();
+        index.add(1, "the quick brown fox");
+        index.add(2, "the lazy dog sleeps");
+        index.add(3, "a quick brown dog");
+        index
     }
 
     #[test]
-    fn single_term_returns_all_matching_docs() {
-        let idx = build_index();
-        let mut results = idx.search("quick");
-        results.sort();
-        assert_eq!(results, vec![1, 3]);
+    fn a_document_needs_every_word() {
+        assert_eq!(index().search("quick").docs, [1, 3]);
+        assert_eq!(index().search("brown quick").docs, [1, 3]);
+        assert_eq!(index().search("quick dog").docs, [3]);
+        assert!(index().search("quick lazy").docs.is_empty());
+        assert!(index().search("quick unicorn").docs.is_empty());
+        assert!(index().search("").docs.is_empty());
     }
 
     #[test]
-    fn and_search_returns_intersection() {
-        let idx = build_index();
-        let mut results = idx.search("quick brown");
-        results.sort();
-        assert_eq!(results, vec![1, 3]);
+    fn two_fingers_pass_each_number_once() {
+        let (found, read) = both(&[1, 3, 5, 7, 9], &[1, 2, 5, 8, 9]);
+        assert_eq!(found, [1, 5, 9]);
+        assert_eq!(read, 10);
     }
 
     #[test]
-    fn and_search_empty_for_no_match() {
-        let idx = build_index();
-        let results = idx.search("quick lazy"); // no doc has both
-        assert!(results.is_empty());
+    fn the_fingers_stop_at_the_end_of_the_shorter_list() {
+        let long: Vec<u32> = (0..1000).collect();
+        assert_eq!(both(&[2, 4], &long), (vec![2, 4], 7));
     }
 
     #[test]
-    fn unknown_term_returns_empty() {
-        let idx = build_index();
-        assert!(idx.search("unicorn").is_empty());
+    fn documents_can_come_in_any_order() {
+        let mut index = Index::default();
+        for doc in [5, 1, 3] {
+            index.add(doc, "red apple");
+        }
+        assert_eq!(index.search("red apple").docs, [1, 3, 5]);
     }
 
     #[test]
-    fn empty_query_returns_empty() {
-        let idx = build_index();
-        assert!(idx.search("").is_empty());
+    fn a_new_text_replaces_the_old_one() {
+        let mut index = index();
+        index.add(1, "a slow green turtle");
+        assert_eq!(index.search("quick").docs, [3]);
+        assert_eq!(index.search("green turtle").docs, [1]);
     }
 
     #[test]
-    fn posting_lists_are_sorted() {
-        let mut idx = Index::new();
-        // Index in non-sequential order
-        idx.index(5, "rust");
-        idx.index(1, "rust");
-        idx.index(3, "rust");
-        let list = idx.postings.get("rust").unwrap();
-        assert_eq!(list, &[1, 3, 5]);
-    }
-
-    #[test]
-    fn delete_removes_from_search_results() {
-        let mut idx = build_index();
-        idx.delete(1);
-        let results = idx.search("quick");
-        assert!(!results.contains(&1));
-        assert!(results.contains(&3));
+    fn a_removed_document_is_gone() {
+        let mut index = index();
+        index.remove(1);
+        assert_eq!(index.search("quick").docs, [3]);
+        assert!(!index.lists.contains_key("fox"), "a list without documents is left");
     }
 }

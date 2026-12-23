@@ -1,20 +1,16 @@
 package dev.pushkar.cron;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 
 /**
- * Configuration properties for the distributed cron demo.
- * Set via application.yml under the "cron" prefix.
+ * @param url  where this lab's server is
+ * @param name every instance needs its own, to see who has sent a report
+ * @param when a cron expression. Spring puts the seconds in front
  */
 @ConfigurationProperties(prefix = "cron")
 public record CronProperties(
-        /** Redis host for ShedLock lease storage. Default: localhost */
-        String redisHost,
-        /** Redis port. Default: 6379 */
-        int redisPort
-) {
-    public CronProperties {
-        if (redisHost == null || redisHost.isBlank()) redisHost = "localhost";
-        if (redisPort <= 0) redisPort = 6379;
-    }
-}
+        @DefaultValue("http://localhost:8080") String url,
+        @DefaultValue("java-1") String name,
+        @DefaultValue("*/20 * * * * *") String when
+) {}

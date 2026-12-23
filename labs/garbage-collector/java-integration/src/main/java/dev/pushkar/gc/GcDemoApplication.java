@@ -3,59 +3,50 @@ package dev.pushkar.gc;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.context.annotation.Bean;
 
 /**
- * Spring Boot entry point for the Garbage Collector JVM perspective demo.
+ * The lab from the side of the JVM. Run it with different collectors:
  *
- * Run: mvn spring-boot:run
- * Or:  java -XX:+UseG1GC -jar target/garbage-collector-spring-0.1.0.jar
- *      java -XX:+UseZGC  -jar target/garbage-collector-spring-0.1.0.jar
+ * <pre>
+ *   mvn spring-boot:run
+ *   mvn spring-boot:run -Ddemo.collector=-XX:+UseSerialGC
+ *   mvn spring-boot:run -Ddemo.collector=-XX:+UseZGC
+ * </pre>
  *
- * Change the GC algorithm flag and observe how the output changes.
+ * <ul>
+ *   <li>v0 stops the program and looks at everything. In the JVM that is a
+ *       full collection.
+ *   <li>v1 looks at the young objects most of the time. Serial, Parallel and
+ *       G1 all do that.
+ *   <li>v2 cuts the work into steps. G1, Shenandoah and ZGC go further: they
+ *       mark in threads of their own while the program runs. They need a
+ *       barrier for the same reason as v2.
+ * </ul>
  */
 @SpringBootApplication
-public class GcDemoApplication implements CommandLineRunner {
-
-    private final GcComparison comparison;
-    private final JfrGcDemo jfrDemo;
-    private final GcProperties props;
-
-    public GcDemoApplication(GcComparison comparison, JfrGcDemo jfrDemo, GcProperties props) {
-        this.comparison = comparison;
-        this.jfrDemo = jfrDemo;
-        this.props = props;
-    }
+public class GcDemoApplication {
 
     public static void main(String[] args) {
         SpringApplication.run(GcDemoApplication.class, args);
     }
 
-    @Override
-    public void run(String... args) {
-        System.out.println("\n=== Garbage Collector Lab — JVM Perspective ===\n");
-        System.out.println("This demo maps our toy GC (v0/v1/v2) to real JVM GC algorithms.");
-        System.out.println("Run with -XX:+UseG1GC, -XX:+UseZGC, or -XX:+UseShenandoahGC");
-        System.out.println("to compare pause characteristics.\n");
+    @Bean
+    CommandLineRunner demo(GcStops stops) {
+        return args -> {
+            System.out.println("collectors:        " + GcStops.collectors());
+            System.out.println("parts of the heap: " + GcStops.partsOfTheHeap());
 
-        // 1. Show active GC algorithms.
-        comparison.printActiveGcAlgorithms();
+            var shop = new Shop(100_000);
+            shop.serve(1_000_000);
+            System.out.println("two objects that only have each other are deleted: " + Shop.aRingIsDeleted());
 
-        // 2. Explain G1GC region model (our v1 analogy).
-        comparison.explainG1Regions();
-
-        // 3. Explain ZGC colored pointers (our v2 analogy).
-        comparison.explainZgcColoredPointers();
-
-        // 4. GC observability via JMX / JFR.
-        jfrDemo.demonstrateGcObservability(props.getDemoAllocations());
-
-        System.out.println("=== Summary ===");
-        System.out.println("  v0 mark-sweep  ↔  -XX:+UseSerialGC  (stop the world, no generations)");
-        System.out.println("  v1 generational ↔  -XX:+UseG1GC     (nursery = young regions)");
-        System.out.println("  v2 tri-color   ↔  -XX:+UseZGC       (concurrent marking, colored ptrs)");
-        System.out.println("  beyond v2      ↔  -XX:+UseShenandoahGC (concurrent evacuation)");
-        System.out.println();
-        System.out.println("Our toy misses: moving GC, concurrent evacuation, card table,");
-        System.out.println("precise stack scanning, weak references, and NUMA-aware allocation.");
+            Thread.sleep(200); // the JVM reports a stop a moment later
+            System.out.println("stops so far, with " + shop.objects() + " objects that stay:");
+            for (var kind : stops.soFar()) {
+                System.out.printf("  %-18s %-28s %3d, the longest %.1f ms%n",
+                        kind.action(), kind.cause(), kind.count(), kind.longestMs());
+            }
+        };
     }
 }

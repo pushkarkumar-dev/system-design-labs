@@ -1,15 +1,20 @@
-// Hash Ring HTTP Server
-//
-// Exposes the consistent hashing ring over a simple REST API so any language
-// can use it for routing decisions without reimplementing the ring.
+// The ring (v3) as a small HTTP server, so that a program in any language can
+// ask where a key belongs.
 //
 // Routes:
 //
-//	POST   /nodes          — add a node: {"name":"cache-1","addr":"10.0.0.1:6379"}
-//	DELETE /nodes/{name}   — remove a node by name
-//	GET    /route?key=...  — returns {"node":"cache-1","addr":"10.0.0.1:6379"}
-//	GET    /stats          — distribution stats (key count per node, std deviation)
-//	GET    /health         — liveness check
+//	POST   /nodes         {"name":"cache.01","addr":"10.0.0.1:6379","weight":1}
+//	                      adds a server, or changes its address or its weight
+//	DELETE /nodes/{name}  takes a server out
+//	GET    /route?key=a   {"node":"cache.01","addr":"10.0.0.1:6379","copies":[...]}
+//	GET    /stats         how the keys that somebody asked for are spread
+//	GET    /health        {"status":"ok","nodes":5}
+//
+// Usage:
+//
+//	go run ./cmd/server --port 8080 --vnodes 100 --copies 2
+//
+// It listens on this computer only: there is no login.
 package main
 
 import (
@@ -17,57 +22,53 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"net/http"
-	"strings"
+	"slices"
 	"sync"
 
 	"dev.pushkar/consistent-hashing/pkg/ring"
 )
 
-// ── Server state ──────────────────────────────────────────────────────────────
+// sampleSize is how many different keys /stats remembers.
+const sampleSize = 10_000
 
 type server struct {
-	ring    *ring.ManagedRing
-	mu      sync.Mutex
-	tracked []string // sample keys for remap stat reporting
+	mu    sync.Mutex // guards everything below
+	ring  *ring.CopyRing
+	addrs map[string]string // name → address
+	asked map[string]bool   // the first different keys, for /stats
 }
 
-// ── Request / Response types ──────────────────────────────────────────────────
-
-type addNodeRequest struct {
-	Name string `json:"name"`
-	Addr string `json:"addr"`
-}
-
-type routeResponse struct {
-	Node string `json:"node"`
-	Addr string `json:"addr"`
-}
-
-type statsResponse struct {
-	Nodes       int                `json:"nodes"`
-	KeysPerNode map[string]int     `json:"keysPerNode"`
-	StdDev      float64            `json:"stdDevCV"`   // coefficient of variation
-	Min         int                `json:"min"`
-	Max         int                `json:"max"`
-}
-
-type healthResponse struct {
-	Status string `json:"status"`
-	Nodes  int    `json:"nodes"`
-}
-
-// ── Handlers ──────────────────────────────────────────────────────────────────
-
-// POST /nodes
-func (s *server) addNode(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
+func newServer(vnodes, copies int) *server {
+	return &server{
+		ring:  ring.NewCopyRing(vnodes, copies),
+		addrs: map[string]string{},
+		asked: map[string]bool{},
 	}
+}
 
-	var req addNodeRequest
+func (s *server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /nodes", s.addNode)
+	mux.HandleFunc("DELETE /nodes/{name}", s.removeNode)
+	mux.HandleFunc("GET /route", s.route)
+	mux.HandleFunc("GET /stats", s.stats)
+	mux.HandleFunc("GET /health", s.health)
+	return mux
+}
+
+type nodeRequest struct {
+	Name   string `json:"name"`
+	Addr   string `json:"addr"`
+	Weight int    `json:"weight"`
+}
+
+// addNode also takes a server that is there already: after a restart it can have
+// a new address. Its keys stay, because only the name decides the marks.
+func (s *server) addNode(w http.ResponseWriter, r *http.Request) {
+	var req nodeRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
 		return
@@ -78,137 +79,115 @@ func (s *server) addNode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
-	s.ring.AddNode(ring.Node{Name: req.Name, Addr: req.Addr})
+	_, known := s.addrs[req.Name]
+	s.addrs[req.Name] = req.Addr
+	s.ring.Add(ring.Node{Name: req.Name, Weight: req.Weight})
 	s.mu.Unlock()
 
-	w.WriteHeader(http.StatusCreated)
-	writeJSON(w, map[string]string{"status": "added", "name": req.Name})
+	if known {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "changed", "name": req.Name})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]string{"status": "added", "name": req.Name})
 }
 
-// DELETE /nodes/{name}
 func (s *server) removeNode(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodDelete {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	// Extract name from path: /nodes/{name}
-	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/nodes/"), "/")
-	name := parts[0]
-	if name == "" {
-		http.Error(w, "node name required in path", http.StatusBadRequest)
-		return
-	}
+	name := r.PathValue("name")
 
 	s.mu.Lock()
-	s.ring.RemoveNode(name)
+	_, known := s.addrs[name]
+	delete(s.addrs, name)
+	s.ring.Remove(name)
 	s.mu.Unlock()
 
-	writeJSON(w, map[string]string{"status": "removed", "name": name})
-}
-
-// GET /route?key=...
-func (s *server) route(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	if !known {
+		http.Error(w, "no server with this name", http.StatusNotFound)
 		return
 	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "removed", "name": name})
+}
 
+type place struct {
+	Node string `json:"node"`
+	Addr string `json:"addr"`
+}
+
+type routeResponse struct {
+	place          // the first server: read here
+	Copies []place `json:"copies"` // the others, in the order to try them
+}
+
+func (s *server) route(w http.ResponseWriter, r *http.Request) {
 	key := r.URL.Query().Get("key")
 	if key == "" {
-		http.Error(w, "key query parameter is required", http.StatusBadRequest)
-		return
-	}
-
-	node := s.ring.GetNode(key)
-	if node == nil {
-		http.Error(w, "no nodes in ring", http.StatusServiceUnavailable)
-		return
-	}
-
-	// Track this key in our sample set for distribution stats
-	s.mu.Lock()
-	if len(s.tracked) < 10_000 {
-		s.tracked = append(s.tracked, key)
-	}
-	s.mu.Unlock()
-
-	writeJSON(w, routeResponse{Node: node.Name, Addr: node.Addr})
-}
-
-// GET /stats
-func (s *server) stats(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		http.Error(w, "the parameter key is required", http.StatusBadRequest)
 		return
 	}
 
 	s.mu.Lock()
-	keys := make([]string, len(s.tracked))
-	copy(keys, s.tracked)
-	nodeCount := s.ring.NodeCount()
+	places := []place{}
+	for _, node := range s.ring.Owners(key) {
+		places = append(places, place{Node: node, Addr: s.addrs[node]})
+	}
+	if len(s.asked) < sampleSize {
+		s.asked[key] = true
+	}
 	s.mu.Unlock()
 
-	if len(keys) == 0 || nodeCount == 0 {
-		writeJSON(w, statsResponse{Nodes: nodeCount, KeysPerNode: map[string]int{}})
+	if len(places) == 0 {
+		http.Error(w, "no servers on the ring", http.StatusServiceUnavailable)
 		return
 	}
-
-	dist := s.ring.Distribution(keys)
-	writeJSON(w, statsResponse{
-		Nodes:       nodeCount,
-		KeysPerNode: dist.KeysPerNode,
-		StdDev:      math.Round(dist.StdDev*1000) / 1000,
-		Min:         dist.Min,
-		Max:         dist.Max,
-	})
+	writeJSON(w, http.StatusOK, routeResponse{place: places[0], Copies: places[1:]})
 }
 
-// GET /health
-func (s *server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, healthResponse{Status: "ok", Nodes: s.ring.NodeCount()})
+type statsResponse struct {
+	Nodes       int            `json:"nodes"`
+	Keys        int            `json:"keys"`
+	KeysPerNode map[string]int `json:"keysPerNode"`
+	StdDev      float64        `json:"stdDevCV"` // as a part of the average
+	Min         int            `json:"min"`
+	Max         int            `json:"max"`
 }
 
-// ── Routing ───────────────────────────────────────────────────────────────────
+func (s *server) stats(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	names := slices.Collect(maps.Keys(s.addrs))
+	keys := slices.Collect(maps.Keys(s.asked))
+	load := ring.Load(s.ring, names, keys)
+	s.mu.Unlock()
 
-func (s *server) routes() http.Handler {
-	mux := http.NewServeMux()
-
-	mux.HandleFunc("/nodes", s.addNode)
-	mux.HandleFunc("/nodes/", s.removeNode)
-	mux.HandleFunc("/route", s.route)
-	mux.HandleFunc("/stats", s.stats)
-	mux.HandleFunc("/health", s.health)
-
-	return mux
+	resp := statsResponse{Nodes: len(names), Keys: len(keys), KeysPerNode: load}
+	if len(load) > 0 {
+		counts := slices.Collect(maps.Values(load))
+		resp.Min, resp.Max = slices.Min(counts), slices.Max(counts)
+		resp.StdDev = math.Round(ring.Spread(load)*1000) / 1000
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
-// ── Main ──────────────────────────────────────────────────────────────────────
+func (s *server) health(w http.ResponseWriter, _ *http.Request) {
+	s.mu.Lock()
+	nodes := len(s.addrs)
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "nodes": nodes})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("writing the answer: %v", err)
+	}
+}
 
 func main() {
-	port   := flag.Int("port", 8080, "HTTP port to listen on")
-	vnodes := flag.Int("vnodes", 100, "Virtual nodes per physical node")
+	port := flag.Int("port", 8080, "HTTP port")
+	vnodes := flag.Int("vnodes", 100, "marks on the ring for every server")
+	copies := flag.Int("copies", 2, "servers that have a key, the first one included")
 	flag.Parse()
 
-	srv := &server{
-		ring:    ring.NewManaged(*vnodes),
-		tracked: make([]string, 0, 10_000),
-	}
-
-	addr := fmt.Sprintf(":%d", *port)
-	log.Printf("hash ring server starting on %s (vnodes=%d)", addr, *vnodes)
-	log.Printf("endpoints: POST /nodes  DELETE /nodes/{name}  GET /route?key=  GET /stats  GET /health")
-
-	if err := http.ListenAndServe(addr, srv.routes()); err != nil {
-		log.Fatalf("server failed: %v", err)
-	}
-}
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-func writeJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		log.Printf("json encode error: %v", err)
-	}
+	addr := fmt.Sprintf("127.0.0.1:%d", *port)
+	log.Printf("ring server on http://%s, %d marks for every server, %d copies", addr, *vnodes, *copies)
+	log.Fatal(http.ListenAndServe(addr, newServer(*vnodes, *copies).routes()))
 }

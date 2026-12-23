@@ -6,22 +6,11 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 
 /**
- * Spring Boot auto-configuration for the search engine integration.
+ * Gives an application a {@link SearchRepository}. Each bean can be replaced by one of its own.
  *
- * <p>Registers {@link SearchClient} and {@link SearchRepositoryImpl} as beans
- * only when the application has not already defined its own versions
- * (via {@link ConditionalOnMissingBean}). This follows the standard
- * Spring Boot library pattern: provide sensible defaults that yield to
- * application-level overrides.</p>
- *
- * <p>To override the client URL programmatically, declare your own
- * {@code SearchClient} bean in an {@code @Configuration} class:</p>
- * <pre>
- * {@code @Bean
- * SearchClient searchClient() {
- *     return new SearchClient("http://search.internal:9000");
- * }}
- * </pre>
+ * <p>Spring Boot finds this class through the file
+ * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}.
+ * Without that file the application does not start.
  */
 @AutoConfiguration
 @EnableConfigurationProperties(SearchProperties.class)
@@ -35,8 +24,7 @@ public class SearchAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public SearchRepositoryImpl searchRepository(SearchClient client,
-                                                  SearchProperties props) {
-        return new SearchRepositoryImpl(client, props);
+    public SearchRepository searchRepository(SearchClient client, SearchProperties props) {
+        return new SearchRepository(client, props);
     }
 }

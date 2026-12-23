@@ -6,15 +6,14 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 
 /**
- * Spring Boot auto-configuration for the B+Tree integration.
+ * Spring Boot auto-configuration for the B+tree integration.
  *
- * <p>Any Spring Boot application with this module on the classpath and
- * {@code btree.base-url} in {@code application.yml} gets a ready-to-inject
- * {@link BTreeService} bean with zero extra setup.
+ * <p>An application with this module on the classpath can inject {@link BTreeService}.
+ * Spring Boot finds this class through the file
+ * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}.
  *
- * <p>{@code @ConditionalOnMissingBean} allows the application to override
- * either bean — for example, providing a mock {@link BTreeClient} in tests
- * so tests don't require a running Rust server.
+ * <p>{@code @ConditionalOnMissingBean} means the app can replace either bean
+ * by declaring its own.
  */
 @AutoConfiguration
 @EnableConfigurationProperties(BTreeProperties.class)

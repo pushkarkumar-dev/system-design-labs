@@ -1,18 +1,17 @@
 //! # v2 — Group commit WAL
 //!
-//! The key insight: fsync latency is ~300μs regardless of how much data you
-//! flush. If you batch 64 records into one fsync, you pay 300μs once instead
-//! of 64 × 300μs = 19ms. Throughput goes from ~3k to ~45k writes/sec.
+//! The key insight: an fsync takes about as long for one small record as for
+//! forty. So let forty writers share one. `benches/wal_bench.rs` measures it.
 //!
 //! ## How it works
 //!
-//! Writers call `append()` which writes to a BufWriter and returns immediately.
-//! A background task calls `flush()` which fsyncs all pending records in one
-//! shot and signals all waiting writers.
+//! `append()` puts a record into the program's own buffer and returns at once.
+//! `commit()` moves everything that waits there to the disk with one fsync.
 //!
-//! In this implementation we keep it simple: `append()` batches in a
-//! `pending` buffer, and `commit()` fsyncs everything. Callers decide when
-//! to commit (time-based, count-based, or explicit).
+//! The promise moves with it: `append()` returning means nothing yet, only
+//! `commit()` returning does. A caller that answers its writers before the
+//! commit is fast and wrong. `group.rs` is a caller that does it right: it
+//! collects writes from many threads, commits once, then answers all of them.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -28,6 +27,7 @@ pub struct Wal {
     writer: BufWriter<File>,
     next_offset: u64,
     unflushed: u64,
+    failed: bool,
 }
 
 impl Wal {
@@ -43,41 +43,56 @@ impl Wal {
 
         let next_offset = recovered.len() as u64;
         let file = OpenOptions::new().create(true).append(true).open(path)?;
+        crate::sync_parent(path)?;
 
         Ok((
-            Self { writer: BufWriter::new(file), next_offset, unflushed: 0 },
+            Self { writer: BufWriter::new(file), next_offset, unflushed: 0, failed: false },
             recovered,
         ))
     }
 
-    /// Write to kernel buffer but do NOT fsync yet.
-    /// The record is not durable until `commit()` is called.
+    /// Put a record into the program's own buffer. No flush and no fsync: if
+    /// the program is killed before `commit()` returns, the record is gone.
     pub fn append(&mut self, data: &[u8]) -> io::Result<u64> {
+        let len = u32::try_from(data.len()).map_err(io::Error::other)?;
+        self.begin()?;
+
         let offset = self.next_offset;
         let crc = checksum(data);
 
         self.writer.write_all(&[MAGIC])?;
         self.writer.write_all(&crc.to_le_bytes())?;
-        self.writer.write_all(&(data.len() as u32).to_le_bytes())?;
+        self.writer.write_all(&len.to_le_bytes())?;
         self.writer.write_all(data)?;
 
+        self.failed = false;
         self.next_offset += 1;
         self.unflushed += 1;
         Ok(offset)
     }
 
-    /// Flush to kernel buffer AND fsync. One fsync covers ALL pending records.
-    /// This is the group commit: N records, 1 fsync call.
+    /// Flush to the operating system AND fsync to the disk, once for all the
+    /// records that wait. This is the group commit: N records, 1 fsync call.
     pub fn commit(&mut self) -> io::Result<u64> {
         let count = self.unflushed;
         if count == 0 {
             return Ok(0);
         }
+        self.begin()?;
         self.writer.flush()?;
         self.writer.get_ref().sync_all()?;
+        self.failed = false;
         self.unflushed = 0;
         tracing::debug!("committed {} records in one fsync", count);
         Ok(count)
+    }
+
+    /// As in v1: after a failed write or fsync the log refuses to go on.
+    fn begin(&mut self) -> io::Result<()> {
+        if std::mem::replace(&mut self.failed, true) {
+            return Err(crate::failed_before());
+        }
+        Ok(())
     }
 
     /// Append and immediately commit (same behaviour as v1, for comparison).
@@ -89,6 +104,18 @@ impl Wal {
 
     pub fn pending_count(&self) -> u64 {
         self.unflushed
+    }
+}
+
+impl crate::group::Log for Wal {
+    fn append(&mut self, data: &[u8]) -> io::Result<u64> {
+        Wal::append(self, data)
+    }
+    fn commit(&mut self) -> io::Result<u64> {
+        Wal::commit(self)
+    }
+    fn next_offset(&self) -> u64 {
+        self.next_offset
     }
 }
 

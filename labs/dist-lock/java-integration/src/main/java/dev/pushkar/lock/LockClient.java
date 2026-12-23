@@ -1,94 +1,65 @@
 package dev.pushkar.lock;
 
+import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
-import org.springframework.web.client.RestClientException;
+
+import java.time.Duration;
+import java.util.OptionalLong;
 
 /**
- * Thin HTTP client for the Go distributed lock server.
- *
- * <p>Operations:
- * <ul>
- *   <li>{@link #acquire(String, String, long)} — try to acquire a lock</li>
- *   <li>{@link #release(String, String, long)} — release a held lock</li>
- *   <li>{@link #renew(String, String, long, long)} — extend the TTL of a held lock</li>
- * </ul>
- *
- * <p>Uses Spring Framework 6.1's {@link RestClient}. Hard cap: 60 lines by design.
- * Retry and circuit-breaking live in {@link DistributedLockAspect}, not here.
+ * Asks the Go lock server.
  */
 public class LockClient {
 
+    private record Ask(long token, long ttl_ms) {}
+    private record Token(long token) {}
+    private record Done(boolean ok) {}
+
     private final RestClient http;
 
-    public LockClient(String baseUrl) {
-        this.http = RestClient.builder()
-                .baseUrl(baseUrl)
-                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
-                .build();
+    public LockClient(RestClient http) {
+        this.http = http;
     }
 
     /**
-     * Attempt to acquire the lock on {@code resource} for {@code owner}.
+     * Asks once for the lock.
      *
-     * @param resource  the lock resource name
-     * @param owner     unique identifier for the caller (hostname + PID recommended)
-     * @param ttlMs     lease duration in milliseconds
-     * @return result with {@code ok=true} and a positive {@code token} on success
-     * @throws RestClientException on network or server errors
+     * @return the token, or empty when somebody else has the lock. The server says that with
+     *         409, and RestClient makes an exception of it
      */
-    public AcquireResult acquire(String resource, String owner, long ttlMs) {
-        var body = new AcquireRequest(owner, ttlMs);
+    public OptionalLong acquire(String key, Duration ttl) {
+        try {
+            var answer = http.post()
+                    .uri("/locks/{key}", key)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(new Ask(0, ttl.toMillis()))
+                    .retrieve()
+                    .body(Token.class);
+            return OptionalLong.of(answer.token());
+        } catch (HttpClientErrorException.Conflict busy) {
+            return OptionalLong.empty();
+        }
+    }
+
+    /** Makes the time longer. False means that it was over already. */
+    public boolean renew(String key, long token, Duration ttl) {
         return http.post()
-                .uri("/locks/{resource}", resource)
+                .uri("/locks/{key}/renew", key)
                 .contentType(MediaType.APPLICATION_JSON)
-                .body(body)
+                .body(new Ask(token, ttl.toMillis()))
                 .retrieve()
-                .body(AcquireResult.class);
+                .body(Done.class).ok();
     }
 
-    /**
-     * Release the lock on {@code resource}. No-op if the token does not match
-     * (the lock expired and was re-acquired by another holder).
-     */
-    public void release(String resource, String owner, long token) {
-        http.method(org.springframework.http.HttpMethod.DELETE)
-                .uri("/locks/{resource}", resource)
+    /** Gives the lock back. False means that its time was over already. */
+    public boolean release(String key, long token) {
+        return http.method(HttpMethod.DELETE)
+                .uri("/locks/{key}", key)
                 .contentType(MediaType.APPLICATION_JSON)
-                .body(new ReleaseRequest(owner, token))
+                .body(new Token(token))
                 .retrieve()
-                .toBodilessEntity();
+                .body(Done.class).ok();
     }
-
-    /**
-     * Renew the TTL of a held lock. Returns {@code true} if the renewal succeeded.
-     * Returns {@code false} if the lock expired or the token no longer matches.
-     */
-    public boolean renew(String resource, String owner, long token, long ttlMs) {
-        var result = http.post()
-                .uri("/locks/{resource}/renew", resource)
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(new RenewRequest(owner, token, ttlMs))
-                .retrieve()
-                .body(RenewResult.class);
-        return result != null && result.renewed();
-    }
-
-    // ── Request / response records ────────────────────────────────────────────
-
-    record AcquireRequest(String owner, long ttl_ms) {}
-
-    /**
-     * Result of a lock acquire attempt.
-     *
-     * @param token positive fencing token on success; 0 on failure
-     * @param ok    true if the lock was granted
-     */
-    public record AcquireResult(long token, boolean ok) {}
-
-    record ReleaseRequest(String owner, long token) {}
-
-    record RenewRequest(String owner, long token, long ttl_ms) {}
-
-    record RenewResult(boolean renewed) {}
 }

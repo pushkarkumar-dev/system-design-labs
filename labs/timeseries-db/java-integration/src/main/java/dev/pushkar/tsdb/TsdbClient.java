@@ -3,67 +3,59 @@ package dev.pushkar.tsdb;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.web.client.RestClient;
-import org.springframework.web.client.RestClientException;
 
-import java.time.Instant;
 import java.util.List;
-import java.util.Map;
 
 /**
- * Thin HTTP client for the Rust TSDB server.
+ * Talks to the Rust server. All times are milliseconds since 1970.
  *
- * <p>Three operations mirror the server's REST API:
- * <ul>
- *   <li>{@link #insert(String, double)} — write a point at now()</li>
- *   <li>{@link #insertWithTimestamp(String, long, double)} — write with explicit ts</li>
- *   <li>{@link #query(String, long, long)} — range scan</li>
- * </ul>
- *
- * <p>Kept to 60 lines by design. Retry and circuit-breaking belong in
- * {@link TsdbMicrometerRegistry}, not here.
+ * <p>{@link RestClient} throws on any answer that is not 2xx.
  */
 public class TsdbClient {
 
     private final RestClient http;
 
     public TsdbClient(String baseUrl) {
-        this.http = RestClient.builder()
-                .baseUrl(baseUrl)
-                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
-                .build();
+        this.http = RestClient.create(baseUrl);
     }
 
-    /** Insert a data point at the current wall-clock time (milliseconds). */
-    public void insert(String metric, double value) {
-        insertWithTimestamp(metric, Instant.now().toEpochMilli(), value);
-    }
-
-    /** Insert a data point with an explicit timestamp (milliseconds since epoch). */
-    public void insertWithTimestamp(String metric, long timestampMs, double value) {
-        var body = Map.of("metric", metric, "timestamp", timestampMs, "value", value);
-        http.post()
-                .uri("/insert")
+    /** Sends all points in one request. A point that is older than the last one of its metric is refused. */
+    public Inserted insert(List<NewPoint> points) {
+        return http.post().uri("/insert")
                 .contentType(MediaType.APPLICATION_JSON)
-                .body(body)
+                .body(points)
                 .retrieve()
-                .toBodilessEntity();
+                .body(Inserted.class);
     }
 
-    /** Query all raw data points in [startTs, endTs] (inclusive, ms epoch). */
-    public List<DataPoint> query(String metric, long startTs, long endTs) {
-        var result = http.get()
-                .uri("/query?metric={m}&start={s}&end={e}", metric, startTs, endTs)
+    /** The points from {@code start} up to and including {@code end}. */
+    public List<Point> query(String metric, long start, long end) {
+        return http.get()
+                .uri("/query?metric={metric}&start={start}&end={end}", metric, start, end)
                 .retrieve()
-                .body(new ParameterizedTypeReference<List<DataPoint>>() {});
-        return result != null ? result : List.of();
+                .body(new ParameterizedTypeReference<>() {});
     }
 
-    /** Java record matching the TSDB JSON response. */
-    public record DataPoint(long timestamp, double value) {}
-
-    /** Runtime exception for TSDB communication failures. */
-    public static class TsdbException extends RuntimeException {
-        public TsdbException(String msg)                  { super(msg); }
-        public TsdbException(String msg, Throwable cause) { super(msg, cause); }
+    /** One bar for every {@code step} milliseconds. Whole minutes and hours don't need the points any more. */
+    public Chart chart(String metric, long start, long end, long step) {
+        return http.get()
+                .uri("/chart?metric={metric}&start={start}&end={end}&step={step}", metric, start, end, step)
+                .retrieve()
+                .body(Chart.class);
     }
+
+    public List<String> metrics() {
+        return http.get().uri("/metrics").retrieve().body(new ParameterizedTypeReference<>() {});
+    }
+
+    public record NewPoint(String metric, long timestamp, double value) {}
+
+    public record Inserted(int inserted, int late) {}
+
+    public record Point(long timestamp, double value) {}
+
+    /** @param read how many points or summaries the server had to read for the bars */
+    public record Chart(List<Bar> bars, int read) {}
+
+    public record Bar(long timestamp, long count, double average, double min, double max) {}
 }

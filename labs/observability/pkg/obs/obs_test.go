@@ -1,12 +1,13 @@
 package obs_test
 
 import (
-	"bytes"
-	"context"
-	"errors"
+	"encoding/json"
+	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -15,388 +16,425 @@ import (
 	"github.com/pushkar1005/system-design-labs/labs/observability/pkg/obs"
 )
 
-// ---------------------------------------------------------------------------
-// v0: Metrics tests (8 tests)
-// ---------------------------------------------------------------------------
+func took(service string, ms float64) obs.Request {
+	return obs.Request{Service: service, Status: 200, Ms: ms}
+}
 
-func TestCounterInc(t *testing.T) {
-	c := obs.NewCounter("test counter", nil)
-	c.Inc()
-	c.Inc()
-	c.Inc()
-	if got := c.Value(); got != 3 {
-		t.Fatalf("expected 3, got %g", got)
+// the story of the lab: 99 requests take 10 ms, and one takes two seconds
+func hundred(v obs.Version) {
+	for i := 0; i < 99; i++ {
+		v.Done(took("gateway", 10))
+	}
+	v.Done(took("gateway", 2000))
+}
+
+// ── v0 ──────────────────────────────────────────────────────────────────────
+
+func TestV0TheAverageHidesTheSlowOne(t *testing.T) {
+	a := obs.NewAverage()
+	hundred(a)
+	if got := a.Mean("gateway"); got != 29.9 {
+		t.Errorf("mean %v, want 29.9", got)
+	}
+	if got := a.Mean("nobody"); got != 0 {
+		t.Errorf("mean of a service without requests: %v", got)
 	}
 }
 
-func TestCounterAdd(t *testing.T) {
-	c := obs.NewCounter("add counter", nil)
-	c.Add(5.5)
-	c.Add(2.5)
-	if got := c.Value(); got != 8 {
-		t.Fatalf("expected 8, got %g", got)
-	}
-}
-
-func TestGaugeSetIncDec(t *testing.T) {
-	g := obs.NewGauge("test gauge", nil)
-	g.Set(10)
-	if g.Value() != 10 {
-		t.Fatal("Set failed")
-	}
-	g.Inc()
-	if g.Value() != 11 {
-		t.Fatal("Inc failed")
-	}
-	g.Dec()
-	g.Dec()
-	if g.Value() != 9 {
-		t.Fatal("Dec failed")
-	}
-}
-
-func TestHistogramBucketsCorrect(t *testing.T) {
-	h := obs.NewHistogram("latency", nil, nil) // uses DefaultBuckets
-	// Observe 0.01 — should land in buckets with upper bound >= 0.01
-	h.Observe(0.01)
-
-	buckets := h.Buckets()
-	// First bucket that catches 0.01 is index 2 (upper bound 0.01).
-	// All buckets from that index onward should have count 1.
-	for i, ub := range buckets {
-		got := h.BucketCount(i)
-		if ub >= 0.01 {
-			if got != 1 {
-				t.Errorf("bucket[%d] ub=%g: expected count 1, got %d", i, ub, got)
-			}
-		} else {
-			if got != 0 {
-				t.Errorf("bucket[%d] ub=%g: expected count 0, got %d", i, ub, got)
-			}
-		}
-	}
-}
-
-func TestLabelsInOutput(t *testing.T) {
-	reg := obs.NewMetricsRegistry()
-	c := obs.NewCounter("http_requests", map[string]string{"method": "GET", "status": "200"})
-	reg.Register("http_requests_total", c)
-	c.Inc()
-
-	var buf bytes.Buffer
-	if err := obs.WritePrometheusText(&buf, reg.Gather()); err != nil {
-		t.Fatal(err)
-	}
-	out := buf.String()
-	if !strings.Contains(out, `method="GET"`) {
-		t.Errorf("expected method label in output, got:\n%s", out)
-	}
-	if !strings.Contains(out, `status="200"`) {
-		t.Errorf("expected status label in output, got:\n%s", out)
-	}
-}
-
-func TestPrometheusTextParseable(t *testing.T) {
-	reg := obs.NewMetricsRegistry()
-	reg.Register("requests_total", obs.NewCounter("total requests", nil))
-	reg.Register("active_conns", obs.NewGauge("active connections", nil))
-	reg.Register("req_duration_seconds", obs.NewHistogram("request duration", nil, nil))
-
-	var buf bytes.Buffer
-	if err := obs.WritePrometheusText(&buf, reg.Gather()); err != nil {
-		t.Fatal(err)
-	}
-	// Verify: every non-comment line contains a space.
-	for _, line := range strings.Split(buf.String(), "\n") {
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if !strings.Contains(line, " ") {
-			t.Errorf("non-parseable line (no space): %q", line)
-		}
-	}
-}
-
-func TestConcurrentCounterInc(t *testing.T) {
-	c := obs.NewCounter("concurrent counter", nil)
-	var wg sync.WaitGroup
-	const goroutines = 100
-	const incPerGoroutine = 1000
-	wg.Add(goroutines)
-	for i := 0; i < goroutines; i++ {
+func TestV0AndV1CountEveryRequestOfManyThreads(t *testing.T) {
+	a, h := obs.NewAverage(), obs.NewHistogram(obs.Borders)
+	var all sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		all.Add(1)
 		go func() {
-			defer wg.Done()
-			for j := 0; j < incPerGoroutine; j++ {
-				c.Inc()
+			defer all.Done()
+			for j := 0; j < 200; j++ {
+				a.Done(took("stock", 7))
+				h.Done(took("stock", 7))
 			}
 		}()
 	}
-	wg.Wait()
-	want := float64(goroutines * incPerGoroutine)
-	if got := c.Value(); got != want {
-		t.Fatalf("expected %g after concurrent incs, got %g", want, got)
+	all.Wait()
+	_, n, _ := h.Slower("stock", 1000)
+	if a.Mean("stock") != 7 || n != 10_000 {
+		t.Errorf("mean %v and %d requests, want 7 and 10000", a.Mean("stock"), n)
 	}
 }
 
-func TestGatherReturnsAllMetrics(t *testing.T) {
-	reg := obs.NewMetricsRegistry()
-	reg.Register("m_a", obs.NewCounter("a", nil))
-	reg.Register("m_b", obs.NewGauge("b", nil))
-	reg.Register("m_c", obs.NewHistogram("c", nil, nil))
-	families := reg.Gather()
-	if len(families) != 3 {
-		t.Fatalf("expected 3 families, got %d", len(families))
+// ── v1 ──────────────────────────────────────────────────────────────────────
+
+func TestV1TheSlowOneStandsAlone(t *testing.T) {
+	h := obs.NewHistogram(obs.Borders)
+	hundred(h)
+	want := []int{0, 99, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0}
+	if got := h.Bars("gateway"); !reflect.DeepEqual(got, want) {
+		t.Errorf("bars %v, want %v", got, want)
 	}
 }
 
-func TestTimestampWithin1Second(t *testing.T) {
-	reg := obs.NewMetricsRegistry()
-	c := obs.NewCounter("ts_test", nil)
-	reg.Register("ts_test_total", c)
-	c.Inc()
-	families := reg.Gather()
-	if len(families) == 0 || len(families[0].Samples) == 0 {
-		t.Fatal("no samples")
-	}
-	ts := families[0].Samples[0].Timestamp
-	nowMs := time.Now().UnixMilli()
-	diff := nowMs - ts
-	if diff < 0 {
-		diff = -diff
-	}
-	if diff > 1000 {
-		t.Fatalf("timestamp %d is more than 1s from now %d", ts, nowMs)
+func TestV1ATimeOnTheBorderBelongsToTheBar(t *testing.T) {
+	for ms, want := range map[float64]int{0: 0, 5: 0, 5.001: 1, 10: 1, 10_000: 10, 10_001: 11, 30_000: 11} {
+		if bar := obs.NewHistogram(obs.Borders).Count(took("stock", ms)); bar.Index != want {
+			t.Errorf("%g ms went into bar %d, want %d", ms, bar.Index, want)
+		}
 	}
 }
 
-// ---------------------------------------------------------------------------
-// v1: Tracing tests (5 tests)
-// ---------------------------------------------------------------------------
-
-func TestSpanStartsAndFinishes(t *testing.T) {
-	tracer := obs.NewTracer()
-	span := tracer.StartSpan("db.query", nil)
-	time.Sleep(1 * time.Millisecond)
-	span.Finish()
-
-	if span.Duration < time.Millisecond {
-		t.Fatalf("expected duration >= 1ms, got %v", span.Duration)
-	}
-	if span.TraceID == "" {
-		t.Fatal("TraceID must not be empty")
-	}
-	if span.SpanID == "" {
-		t.Fatal("SpanID must not be empty")
+func TestV1ErrorsHaveARowOfTheirOwn(t *testing.T) {
+	h := obs.NewHistogram(obs.Borders)
+	h.Done(obs.Request{Service: "stock", Status: 200, Ms: 7})
+	h.Done(obs.Request{Service: "stock", Status: 500, Ms: 7})
+	if h.Rows() != 2 || h.Bars("stock")[1] != 2 || h.Failed("stock") != 1 {
+		t.Errorf("%d rows, bars %v, %d failed", h.Rows(), h.Bars("stock"), h.Failed("stock"))
 	}
 }
 
-func TestParentChildLinkage(t *testing.T) {
-	tracer := obs.NewTracer()
-	root := tracer.StartSpan("http.request", nil)
-	child := tracer.StartSpan("db.query", root)
-	child.Finish()
-	root.Finish()
-
-	if child.TraceID != root.TraceID {
-		t.Fatalf("child TraceID %q != root TraceID %q", child.TraceID, root.TraceID)
+func TestV1RowsGrowWithTheLabelsAndNotWithTheRequests(t *testing.T) {
+	h := obs.NewHistogram(obs.Borders)
+	for i := 0; i < 5000; i++ {
+		h.Done(obs.Request{Service: "gateway", Status: 200, Ms: float64(i), Customer: fmt.Sprint(i)})
 	}
-	if child.ParentSpanID != root.SpanID {
-		t.Fatalf("child ParentSpanID %q != root SpanID %q", child.ParentSpanID, root.SpanID)
+	if h.Rows() != 1 {
+		t.Errorf("5000 customers made %d rows", h.Rows())
 	}
 }
 
-func TestTraceparentHeaderFormat(t *testing.T) {
-	tracer := obs.NewTracer()
-	span := tracer.StartSpan("op", nil)
-
-	hdrs := make(map[string]string)
-	obs.Inject(span, hdrs)
-
-	tp, ok := hdrs["traceparent"]
-	if !ok {
-		t.Fatal("traceparent header missing")
+// The same rules as histogram_quantile in Prometheus.
+func TestV1APercentileIsAGuessFromTheBars(t *testing.T) {
+	fill := func(slow int, ms float64) *obs.Histogram {
+		h := obs.NewHistogram(obs.Borders)
+		for i := 0; i < 100; i++ {
+			if i < slow {
+				h.Done(took("gateway", ms))
+			} else {
+				h.Done(took("gateway", 10))
+			}
+		}
+		return h
 	}
-	// Format: 00-<32hex>-<16hex>-01
-	parts := strings.Split(tp, "-")
-	if len(parts) != 4 {
-		t.Fatalf("expected 4 parts, got %d: %q", len(parts), tp)
+	for _, c := range []struct {
+		slow     int
+		ms, want float64
+		why      string
+	}{
+		{1, 2000, 10, "one in a hundred is not in the 99th percentile yet"},
+		{2, 2000, 1750, "halfway between the borders 1000 and 2500: nobody waited that long"},
+		{2, 30_000, 10_000, "after the last border it says the last border"},
+	} {
+		if got := fill(c.slow, c.ms).Percentile("gateway", 99); got != c.want {
+			t.Errorf("%d of 100 at %g ms: p99 is %g, want %g (%s)", c.slow, c.ms, got, c.want, c.why)
+		}
 	}
-	if parts[0] != "00" {
-		t.Errorf("version must be '00', got %q", parts[0])
-	}
-	if len(parts[1]) != 32 {
-		t.Errorf("traceID must be 32 hex chars, got %d: %q", len(parts[1]), parts[1])
-	}
-	if len(parts[2]) != 16 {
-		t.Errorf("spanID must be 16 hex chars, got %d: %q", len(parts[2]), parts[2])
-	}
-	if parts[3] != "01" {
-		t.Errorf("flags must be '01', got %q", parts[3])
-	}
-
-	// Round-trip: Extract should recover the IDs.
-	traceID, parentSpanID := obs.Extract(hdrs)
-	if traceID != span.TraceID {
-		t.Errorf("Extract traceID %q != span.TraceID %q", traceID, span.TraceID)
-	}
-	if parentSpanID != span.SpanID {
-		t.Errorf("Extract parentSpanID %q != span.SpanID %q", parentSpanID, span.SpanID)
+	if !math.IsNaN(obs.NewHistogram(obs.Borders).Percentile("gateway", 99)) {
+		t.Error("no requests, and still a percentile")
 	}
 }
 
-func TestMiddlewareCreatesSpans(t *testing.T) {
-	tracer := obs.NewTracer()
-	var capturedSpan *obs.Span
-
-	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		capturedSpan = obs.SpanFromContext(r.Context())
-		w.WriteHeader(http.StatusOK)
-	})
-
-	handler := obs.TracingMiddleware(tracer)(inner)
-
-	req := httptest.NewRequest("GET", "/ping", nil)
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-
-	if capturedSpan == nil {
-		t.Fatal("no span in context")
+func TestV1OnlyABorderCanBeAskedFor(t *testing.T) {
+	h := obs.NewHistogram(obs.Borders)
+	hundred(h)
+	if slow, all, err := h.Slower("gateway", 1000); slow != 1 || all != 100 || err != nil {
+		t.Errorf("%d of %d, %v", slow, all, err)
 	}
-	if capturedSpan.Operation != "GET /ping" {
-		t.Errorf("unexpected operation: %q", capturedSpan.Operation)
+	if _, _, err := h.Slower("gateway", 1500); err == nil {
+		t.Error("the bars cannot know who was slower than 1500 ms")
 	}
-	// Span should be finished and in the store.
-	all := tracer.Store().All()
-	if len(all) == 0 {
-		t.Fatal("no spans in store after request")
+	if _, err := obs.NewAlarm(h, "gateway", 1500, 0.01); err == nil {
+		t.Error("this alarm would never ring")
 	}
 }
 
-func TestErrorStatusPropagated(t *testing.T) {
-	tracer := obs.NewTracer()
-	span := tracer.StartSpan("risky.op", nil)
-	span.SetError(errors.New("something went wrong"))
-	span.Finish()
+// ── the alarm ───────────────────────────────────────────────────────────────
 
-	if span.Status != obs.SpanStatusError {
-		t.Fatal("expected SpanStatusError")
-	}
-	if span.Tags["error"] != "something went wrong" {
-		t.Errorf("expected error tag, got %q", span.Tags["error"])
-	}
-}
-
-// ---------------------------------------------------------------------------
-// v2: Logging + alert tests (4 tests)
-// ---------------------------------------------------------------------------
-
-func TestStructuredLogIncludesTraceID(t *testing.T) {
-	var buf bytes.Buffer
-	logger := obs.NewLogger(&buf, obs.LevelDebug)
-
-	tracer := obs.NewTracer()
-	span := tracer.StartSpan("op", nil)
-	ctx := obs.ContextWithSpan(context.Background(), span)
-
-	logger.Info(ctx, "request handled")
-
-	out := buf.String()
-	if !strings.Contains(out, span.TraceID) {
-		t.Errorf("expected trace_id %q in log output:\n%s", span.TraceID, out)
-	}
-	if !strings.Contains(out, span.SpanID) {
-		t.Errorf("expected span_id %q in log output:\n%s", span.SpanID, out)
-	}
-}
-
-func TestLogAggregatorMergesOrdered(t *testing.T) {
-	// Two log sources with interleaved timestamps.
-	t1 := "2026-05-08T10:00:01.000000000Z"
-	t2 := "2026-05-08T10:00:02.000000000Z"
-	t3 := "2026-05-08T10:00:03.000000000Z"
-
-	src1 := strings.NewReader(
-		`{"timestamp":"` + t1 + `","level":"INFO","message":"first"}` + "\n" +
-			`{"timestamp":"` + t3 + `","level":"INFO","message":"third"}` + "\n",
-	)
-	src2 := strings.NewReader(
-		`{"timestamp":"` + t2 + `","level":"INFO","message":"second"}` + "\n",
-	)
-
-	var out bytes.Buffer
-	if err := obs.LogAggregator(&out, src1, src2); err != nil {
+func TestAlarmStopsWhenTheBadMinuteIsOver(t *testing.T) {
+	h := obs.NewHistogram(obs.Borders)
+	alarm, err := obs.NewAlarm(h, "gateway", 1000, 0.01)
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 lines, got %d:\n%s", len(lines), out.String())
+	if alarm.Look() {
+		t.Error("rings before anybody came")
 	}
-	if !strings.Contains(lines[0], "first") {
-		t.Errorf("line 0 should be 'first', got: %s", lines[0])
+	hundred(h)
+	if !alarm.Look() {
+		t.Error("one in a hundred was slow, and the alarm is silent")
 	}
-	if !strings.Contains(lines[1], "second") {
-		t.Errorf("line 1 should be 'second', got: %s", lines[1])
+	if alarm.Look() {
+		t.Error("nobody came since the last look, and it still rings")
 	}
-	if !strings.Contains(lines[2], "third") {
-		t.Errorf("line 2 should be 'third', got: %s", lines[2])
-	}
-}
-
-func TestAlertFiresWhenThresholdExceeded(t *testing.T) {
-	reg := obs.NewMetricsRegistry()
-	c := obs.NewCounter("error_total", nil)
-	reg.Register("error_total", c)
-	c.Add(150) // above threshold of 100
-
-	alerts := []obs.Alert{
-		{
-			Name:        "HighErrorRate",
-			Expr:        "error_total > 100",
-			Annotations: map[string]string{"summary": "Too many errors"},
-		},
-	}
-	firing := obs.EvaluateAlerts(reg, alerts)
-	if len(firing) != 1 {
-		t.Fatalf("expected 1 firing alert, got %d", len(firing))
-	}
-	if firing[0].Name != "HighErrorRate" {
-		t.Errorf("expected HighErrorRate, got %q", firing[0].Name)
-	}
-	if firing[0].CurrentValue != 150 {
-		t.Errorf("expected CurrentValue=150, got %g", firing[0].CurrentValue)
+	h.Done(took("gateway", 10))
+	if alarm.Look() {
+		t.Error("the only new request was fast, and it still rings")
 	}
 }
 
-func TestAlertResolvesWhenBelowThreshold(t *testing.T) {
-	reg := obs.NewMetricsRegistry()
-	g := obs.NewGauge("queue_depth", nil)
-	reg.Register("queue_depth", g)
-	g.Set(50) // below threshold of 1000
-
-	alerts := []obs.Alert{
-		{Name: "QueueDepthCritical", Expr: "queue_depth > 1000"},
+func TestAlarmRingsInABadMinuteAfterAGoodMonth(t *testing.T) {
+	h := obs.NewHistogram(obs.Borders)
+	alarm, _ := obs.NewAlarm(h, "gateway", 1000, 0.01)
+	for i := 0; i < 100_000; i++ {
+		h.Done(took("gateway", 10))
 	}
-	firing := obs.EvaluateAlerts(reg, alerts)
-	if len(firing) != 0 {
-		t.Fatalf("expected 0 firing alerts, got %d", len(firing))
+	if alarm.Look() {
+		t.Error("rings in the good month")
+	}
+	for i := 0; i < 50; i++ {
+		h.Done(took("gateway", 5000))
+	}
+	if !alarm.Look() {
+		t.Error("everybody waits five seconds, and the alarm is silent")
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Additional: Histogram +Inf bucket
-// ---------------------------------------------------------------------------
+// ── v2 ──────────────────────────────────────────────────────────────────────
 
-func TestHistogramInfBucket(t *testing.T) {
-	h := obs.NewHistogram("h", nil, nil)
-	h.Observe(999.0) // way beyond all finite buckets
-	// +Inf bucket (last) must always be incremented.
-	buckets := h.Buckets()
-	last := len(buckets) - 1
-	if !math.IsInf(buckets[last], 1) {
-		t.Fatal("last bucket must be +Inf")
+func TestV2OneLineForEveryRequest(t *testing.T) {
+	var out strings.Builder
+	l := obs.NewLog(&out, 10)
+	l.Done(obs.Request{Service: "gateway", Status: 200, Ms: 12.5, Customer: "fay"})
+	l.Done(obs.Request{Service: "stock", Status: 200, Ms: 7})
+	want := `{"time":"0001-01-01T00:00:00Z","service":"gateway","status":200,"ms":12.5,"customer":"fay"}
+{"time":"0001-01-01T00:00:00Z","service":"stock","status":200,"ms":7}
+`
+	if out.String() != want {
+		t.Errorf("got\n%swant\n%s", out.String(), want)
 	}
-	if got := h.BucketCount(last); got != 1 {
-		t.Fatalf("+Inf bucket count: expected 1, got %d", got)
+}
+
+func TestV2SearchesOnlyTheLastLines(t *testing.T) {
+	l := obs.NewLog(io.Discard, 3)
+	for i := 1; i <= 5; i++ {
+		l.Done(took("stock", float64(i)))
+	}
+	found := l.Find(func(obs.Request) bool { return true })
+	if len(found) != 3 || found[0].Ms != 3 || found[2].Ms != 5 {
+		t.Errorf("found %v", found)
+	}
+}
+
+// ── v3 ──────────────────────────────────────────────────────────────────────
+
+const (
+	trace = "4bf92f3577b34da6a3ce929d0e0e4736"
+	span  = "00f067aa0ba902b7"
+)
+
+// ids counts, so that a test knows what comes.
+func ids() func(int) string {
+	n := 0
+	return func(bytes int) string { n++; return fmt.Sprintf("%0*x", 2*bytes, n) }
+}
+
+func tracing() *obs.Tracing {
+	return obs.NewTracing(obs.NewHistogram(obs.Borders), obs.NewLog(io.Discard, 1000), ids())
+}
+
+func TestV3AHeaderContinuesTheTrace(t *testing.T) {
+	h := http.Header{}
+	h.Set("TraceParent", "00-"+trace+"-"+span+"-01")
+	var r obs.Request
+	tracing().Begin(&r, h)
+	if r.Trace != trace || r.Parent != span || len(r.Span) != 16 || r.Span == span {
+		t.Errorf("trace %s, parent %s, span %s", r.Trace, r.Parent, r.Span)
+	}
+}
+
+func TestV3ABrokenHeaderStartsANewTrace(t *testing.T) {
+	for _, header := range []string{
+		"",
+		"hello",
+		"00",
+		"00-" + trace + "-" + span,              // no flags
+		"00-" + trace + "-" + span + "-01-more", // too many parts
+		"ff-" + trace + "-" + span + "-01",      // no such version
+		"00-" + trace[:31] + "-" + span + "-01", // too short
+		"00-" + strings.ToUpper(trace) + "-" + span + "-01", // only small letters
+		"00-" + strings.Repeat("z", 32) + "-" + span + "-01",
+		"00-" + strings.Repeat("0", 32) + "-" + span + "-01",
+		"00-" + trace + "-" + strings.Repeat("0", 16) + "-01",
+	} {
+		h := http.Header{"Traceparent": {header}}
+		var r obs.Request
+		tracing().Begin(&r, h)
+		if r.Trace == "" || r.Trace == trace || r.Parent != "" {
+			t.Errorf("%q: trace %q, parent %q", header, r.Trace, r.Parent)
+		}
+	}
+}
+
+func TestV3ARequestLeavesABarALineAndALink(t *testing.T) {
+	v := tracing()
+	at := time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC)
+	for i, one := range []struct {
+		id string
+		ms float64
+	}{{"a", 10}, {"b", 10}, {"c", 2000}} {
+		v.Done(obs.Request{Time: at.Add(time.Duration(i) * time.Second), Service: "gateway", Status: 200, Ms: one.ms, Trace: one.id})
+	}
+	if v.Bars.Bars("gateway")[1] != 2 || len(v.Trace("c")) != 1 {
+		t.Error("a bar or a line is missing")
+	}
+	fast, _ := v.Example("gateway", 1)
+	slow, _ := v.Example("gateway", 8)
+	if fast.Trace != "b" || slow.Trace != "c" {
+		t.Errorf("the bars lead to %q and %q, want b and c", fast.Trace, slow.Trace)
+	}
+	if _, ok := v.Example("gateway", 2); ok {
+		t.Error("an empty bar leads to a trace")
+	}
+}
+
+func TestV3OwnTimeLeavesOutTheWaiting(t *testing.T) {
+	spans := []obs.Request{
+		{Service: "gateway", Ms: 2000, Span: "g"},
+		{Service: "orders", Ms: 1999, Span: "o", Parent: "g"},
+		{Service: "stock", Ms: 1997, Span: "s", Parent: "o"},
+	}
+	for i, want := range []float64{1, 2, 1997} {
+		if got := obs.Own(spans, spans[i]); got != want {
+			t.Errorf("%s: %g ms of its own, want %g", spans[i].Service, got, want)
+		}
+	}
+	if got := obs.Slowest(spans).Service; got != "stock" {
+		t.Errorf("look at %s", got)
+	}
+}
+
+func TestV3TakesPiecesFromOtherPrograms(t *testing.T) {
+	v := tracing()
+	good := obs.Request{Time: time.Unix(1, 0), Service: "web", Status: 200, Ms: 12, Trace: trace, Span: span}
+	if err := v.Take(good); err != nil || len(v.Trace(trace)) != 1 {
+		t.Errorf("a good piece: %v", err)
+	}
+	for name, spoil := range map[string]func(*obs.Request){
+		"no trace":   func(r *obs.Request) { r.Trace = "" },
+		"bad span":   func(r *obs.Request) { r.Span = `"} 1` },
+		"bad parent": func(r *obs.Request) { r.Parent = "x" },
+		"no service": func(r *obs.Request) { r.Service = "" },
+		"no status":  func(r *obs.Request) { r.Status = 0 },
+		"no time":    func(r *obs.Request) { r.Time = time.Time{} },
+	} {
+		bad := good
+		spoil(&bad)
+		if v.Take(bad) == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// ── around a service ────────────────────────────────────────────────────────
+
+// last keeps the last request that a service answered.
+type last struct{ obs.Request }
+
+func (l *last) Done(r obs.Request) { l.Request = r }
+
+func watched(t *testing.T, service http.HandlerFunc) (seen obs.Request, failed error) {
+	t.Helper()
+	l := &last{}
+	server := httptest.NewServer(obs.Watch(l, obs.NewJumpClock(), "stock", service))
+	res, err := http.Post(server.URL+"/?customer=fay", "", nil)
+	if err == nil {
+		res.Body.Close()
+	}
+	server.Close() // waits until the service is done
+	return l.Request, err
+}
+
+func TestWatchKnowsWhoAskedAndWhatTheAnswerWas(t *testing.T) {
+	seen, _ := watched(t, func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "yes") })
+	if seen.Service != "stock" || seen.Customer != "fay" || seen.Status != 200 {
+		t.Errorf("saw %+v", seen)
+	}
+	seen, _ = watched(t, func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
+	if seen.Status != 404 {
+		t.Errorf("status %d, want 404", seen.Status)
+	}
+}
+
+func TestWatchARequestThatCrashesLeavesAMark(t *testing.T) {
+	seen, err := watched(t, func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+	if err == nil {
+		t.Fatal("the service did not crash")
+	}
+	if seen.Service != "stock" || seen.Status != 500 {
+		t.Errorf("the crash left %+v", seen)
+	}
+}
+
+// ── the text for Prometheus ─────────────────────────────────────────────────
+
+func scrape(v obs.Version, accept string) (body, kind string, status int) {
+	r := httptest.NewRequest("GET", "/metrics", nil)
+	r.Header.Set("Accept", accept)
+	w := httptest.NewRecorder()
+	obs.Metrics(v)(w, r)
+	return w.Body.String(), w.Header().Get("Content-Type"), w.Code
+}
+
+func TestMetricsOfV0(t *testing.T) {
+	a := obs.NewAverage()
+	hundred(a)
+	body, _, _ := scrape(a, "")
+	want := `# TYPE http_request_duration_seconds summary
+http_request_duration_seconds_sum{service="gateway"} 2.99
+http_request_duration_seconds_count{service="gateway"} 100
+`
+	if body != want {
+		t.Errorf("got\n%s", body)
+	}
+}
+
+func TestMetricsOfV1CountEverythingFasterToo(t *testing.T) {
+	h := obs.NewHistogram([]float64{10, 1000})
+	hundred(h)
+	body, kind, _ := scrape(h, "")
+	want := `# TYPE http_request_duration_seconds histogram
+http_request_duration_seconds_bucket{service="gateway",status="200",le="0.01"} 99
+http_request_duration_seconds_bucket{service="gateway",status="200",le="1.0"} 99
+http_request_duration_seconds_bucket{service="gateway",status="200",le="+Inf"} 100
+http_request_duration_seconds_sum{service="gateway",status="200"} 2.99
+http_request_duration_seconds_count{service="gateway",status="200"} 100
+`
+	if body != want || !strings.HasPrefix(kind, "text/plain") {
+		t.Errorf("%s\n%s", kind, body)
+	}
+}
+
+func TestMetricsOfV3NameATraceOnlyInTheNewFormat(t *testing.T) {
+	v := tracing()
+	v.Done(obs.Request{Service: "stock", Status: 200, Ms: 2000, Trace: trace})
+	old, _, _ := scrape(v, "text/plain")
+	if strings.Contains(old, trace) {
+		t.Error("the old format has no place for a trace")
+	}
+	body, kind, _ := scrape(v, "application/openmetrics-text; version=1.0.0")
+	line := `le="2.5"} 1 # {trace_id="` + trace + `"} 2.0` + "\n"
+	if !strings.Contains(body, line) || !strings.HasSuffix(body, "# EOF\n") || !strings.HasPrefix(kind, "application/openmetrics-text") {
+		t.Errorf("%s\n%s", kind, body)
+	}
+}
+
+func TestMetricsAQuoteInANameDoesNotEndTheLabel(t *testing.T) {
+	h := obs.NewHistogram([]float64{10})
+	h.Done(took(`a"b\c`, 1))
+	body, _, _ := scrape(h, "")
+	if !strings.Contains(body, `service="a\"b\\c"`) {
+		t.Errorf("got\n%s", body)
+	}
+}
+
+func TestMetricsOfV2DoNotExist(t *testing.T) {
+	if _, _, status := scrape(obs.NewLog(io.Discard, 1), ""); status != 404 {
+		t.Errorf("status %d", status)
+	}
+}
+
+// a line can be read back into the same request: the Java service relies on it
+func TestARequestSurvivesTheTripThroughJSON(t *testing.T) {
+	want := obs.Request{Time: time.Date(2026, 1, 5, 9, 0, 0, 5e6, time.UTC), Service: "web", Status: 502, Ms: 1.25, Customer: "fay", Trace: trace, Span: span, Parent: span}
+	data, _ := json.Marshal(want)
+	var got obs.Request
+	if err := json.Unmarshal(data, &got); err != nil || got != want {
+		t.Errorf("%v\n%+v\n%+v", err, got, want)
 	}
 }

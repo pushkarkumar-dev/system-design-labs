@@ -4,34 +4,46 @@ import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.EnableAspectJAutoProxy;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.web.client.RestClient;
+
+import java.net.http.HttpClient;
+import java.time.Duration;
 
 /**
- * Auto-configuration for the distributed lock client and AOP aspect.
+ * Gives the application a {@link LockTemplate} and the {@link GuardedStore}.
  *
- * <p>Registers:
- * <ul>
- *   <li>{@link LockClient} — HTTP client wired to the Go lock server URL from properties</li>
- *   <li>{@link DistributedLockAspect} — AOP aspect that intercepts {@code @DistributedLock} methods</li>
- * </ul>
- *
- * <p>Both beans are conditional on absence — applications can override either by
- * declaring their own beans.
+ * <p>Spring Boot finds this class through the file
+ * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}.
  */
 @AutoConfiguration
-@EnableAspectJAutoProxy
 @EnableConfigurationProperties(LockProperties.class)
 public class LockAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
     public LockClient lockClient(LockProperties props) {
-        return new LockClient(props.serviceUrl());
+        return new LockClient(http(props));
     }
 
     @Bean
     @ConditionalOnMissingBean
-    public DistributedLockAspect distributedLockAspect(LockClient client, LockProperties props) {
-        return new DistributedLockAspect(client, props);
+    public LockTemplate lockTemplate(LockClient client, LockProperties props) {
+        return new LockTemplate(client, props);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public GuardedStore guardedStore(LockProperties props) {
+        return new GuardedStore(http(props));
+    }
+
+    private static RestClient http(LockProperties props) {
+        var factory = new JdkClientHttpRequestFactory(HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(1))
+                .build());
+        factory.setReadTimeout(Duration.ofSeconds(2));
+        return RestClient.builder().baseUrl(props.serviceUrl()).requestFactory(factory).build();
     }
 }

@@ -1,31 +1,28 @@
-//! # B+Tree KV Store
+//! # A key-value store on a B+tree
 //!
-//! Three staged implementations, each in its own module:
+//! Four versions, each in its own module, each runs:
 //!
-//! - `v0` — In-memory B+Tree with order-4 (max 3 keys per node).
-//!           All data in leaves; leaves doubly-linked for range scans.
-//! - `v1` — Page-managed B+Tree on disk. Each node is a fixed 4096-byte page.
-//!           Page cache (LRU) keeps hot pages in memory.
-//! - `v2` — WAL-protected B+Tree. WAL covers partial page writes.
-//!           Free list reclaims pages from deletes.
+//! - `v0` — the pages are in memory. A restart forgets everything.
+//! - `v1` — the pages are in a file. A power cut in a split loses old records.
+//! - `v2` — a write-ahead log: the new pages go there first. The file only grows.
+//! - `v3` — a page that is left over after a delete is used again.
 //!
-//! The public API is consistent across stages so the HTTP server (main.rs)
-//! can switch between them by changing a single type alias.
+//! The tree itself is the same in all of them: `tree` searches, inserts and
+//! splits, and `page` is one page and its bytes. v1, v2 and v3 write the same
+//! file. The HTTP server (main.rs) uses v3.
 //!
-//! ## B+Tree vs LSM-Tree
-//!
-//! Both solve the same problem: durable ordered KV storage. The tradeoff:
-//!
-//! | | B+Tree | LSM-Tree |
-//! |---|---|---|
-//! | Read | O(log N) guaranteed | O(log N) amortized (multiple levels) |
-//! | Write | O(log N) dirty pages | O(1) to memtable |
-//! | Range | O(end-start) leaf walk | O((end-start) × log N) without merge iterator |
-//! | Space | Predictable (pages) | Unpredictable (compaction debt) |
-//!
-//! B+Trees are used by: InnoDB (MySQL), PostgreSQL, SQLite, Oracle.
-//! LSM-Trees are used by: RocksDB, LevelDB, Cassandra, ScyllaDB, TiKV.
+//! `disk` has a computer in memory whose power can fail, and `check` reads a whole
+//! tree and says what is wrong with it. The tests are built on these two.
 
+pub mod check;
+pub mod disk;
+pub mod page;
+pub mod tree;
 pub mod v0;
 pub mod v1;
 pub mod v2;
+pub mod v3;
+
+pub(crate) fn failed_before() -> std::io::Error {
+    std::io::Error::other("an earlier write failed: open the tree again, that reads what is really there")
+}

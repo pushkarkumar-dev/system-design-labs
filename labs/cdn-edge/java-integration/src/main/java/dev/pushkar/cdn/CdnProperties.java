@@ -1,39 +1,18 @@
 package dev.pushkar.cdn;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 
 import java.time.Duration;
 
 /**
- * Typed configuration for the CDN edge integration.
+ * The settings under {@code cdn} in {@code application.yml}.
  *
- * <p>Bound from {@code application.yml} under the {@code cdn} prefix.
- *
- * <p>Example YAML:
- * <pre>
- * cdn:
- *   edge-url: http://localhost:8080
- *   cache:
- *     max-entries: 500
- *     ttl: 5m
- * </pre>
+ * @param edgeUrl where the Go edge is
+ * @param timeout how long we wait for it
  */
-@ConfigurationProperties(prefix = "cdn")
+@ConfigurationProperties("cdn")
 public record CdnProperties(
-        /** Base URL of the Go CDN edge node. */
-        String edgeUrl,
-        CacheProperties cache
-) {
-    public CdnProperties {
-        if (edgeUrl == null) edgeUrl = "http://localhost:8080";
-        if (cache == null)   cache = new CacheProperties(500, Duration.ofMinutes(5));
-    }
-
-    /**
-     * @param maxEntries Maximum entries in the in-JVM Caffeine cache (L0, in-process).
-     *                   Keeps the hottest objects in the JVM heap; zero network RTT.
-     * @param ttl        TTL for in-JVM cache entries. Should be shorter than the CDN
-     *                   cache TTL so that CDN can serve a hit even when Caffeine has evicted.
-     */
-    public record CacheProperties(int maxEntries, Duration ttl) {}
-}
+        @DefaultValue("http://localhost:8080") String edgeUrl,
+        @DefaultValue("500ms") Duration timeout
+) {}

@@ -1,110 +1,58 @@
 package dev.pushkar.lora;
 
-import org.springframework.http.MediaType;
+import com.fasterxml.jackson.databind.PropertyNamingStrategies.SnakeCaseStrategy;
+import com.fasterxml.jackson.databind.annotation.JsonNaming;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
+import java.util.List;
+
 /**
- * HTTP client for the Python LoRA fine-tuning server.
+ * Client for the lab's server (src/server.py).
  *
- * <p>Wraps the FastAPI server's three primary endpoints:
- * <ul>
- *   <li>{@code POST /generate} — generate text with the currently loaded adapter
- *   <li>{@code POST /switch-adapter} — swap adapter weights (base model stays loaded)
- *   <li>{@code GET /stats} — adapter server statistics
- * </ul>
+ * <p>The customer is a part of every request. The server answers many customers
+ * in one pass, so there is nothing to switch and nobody to wait for.
  *
- * <p>The key insight encoded here: adapter switching is cheap (~45 ms) because
- * only the A and B matrices are copied. The base GPT-2 model (~500 MB) stays
- * in memory. This is what makes multi-tenant LoRA serving practical.
- *
- * <p>Kept under 60 lines of logic per the lab spec.
+ * <p>{@link RestClient} throws a {@link RestClientException} on any answer that
+ * is not 2xx, for example 404 for a customer who was never trained.
  */
 public class LoraInferenceClient {
 
     private final RestClient http;
-    private final LoraProperties props;
 
-    public LoraInferenceClient(LoraProperties props) {
-        this.props = props;
-        this.http = RestClient.builder()
-                .baseUrl(props.baseUrl())
-                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
-                .build();
+    public LoraInferenceClient(RestClient http) {
+        this.http = http;
     }
 
-    /** Generate text using the currently loaded LoRA adapter. */
-    public GenerateResponse generate(String prompt) {
-        var body = new GenerateRequest(prompt, props.maxNewTokens(), props.temperature(), null);
-        var resp = http.post().uri("/generate")
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(body).retrieve().body(GenerateResponse.class);
-        if (resp == null) throw new LoraException("Server returned null on /generate");
-        return resp;
+    /** Trains the strips of one customer. The big model does not change. */
+    public Trained train(String customer, List<Sample> samples) {
+        return http.post().uri("/train")
+                .body(new TrainRequest(customer, samples))
+                .retrieve().body(Trained.class);
     }
 
-    /** Generate with a specific adapter — switches adapter, then generates. */
-    public GenerateResponse generateWithAdapter(String prompt, String adapterPath) {
-        var body = new GenerateRequest(prompt, props.maxNewTokens(), props.temperature(), adapterPath);
-        var resp = http.post().uri("/generate")
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(body).retrieve().body(GenerateResponse.class);
-        if (resp == null) throw new LoraException("Server returned null on /generate");
-        return resp;
+    public String generate(String customer, String prompt) {
+        return http.post().uri("/generate")
+                .body(new GenerateRequest(customer, prompt))
+                .retrieve().body(Generated.class).text();
     }
 
-    /** Switch adapters. Base model stays loaded — only A/B matrices are swapped. */
-    public SwitchAdapterResponse switchAdapter(String adapterPath) {
-        var body = new SwitchAdapterRequest(adapterPath);
-        var resp = http.post().uri("/switch-adapter")
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(body).retrieve().body(SwitchAdapterResponse.class);
-        if (resp == null) throw new LoraException("Server returned null on /switch-adapter");
-        return resp;
+    public Stats stats() {
+        return http.get().uri("/stats").retrieve().body(Stats.class);
     }
 
-    /** Fetch adapter server statistics. */
-    public StatsResponse stats() {
-        var resp = http.get().uri("/stats").retrieve().body(StatsResponse.class);
-        if (resp == null) throw new LoraException("Server returned null on /stats");
-        return resp;
-    }
+    public record Sample(String prompt, String answer) {}
 
-    /** Liveness check. */
-    public boolean isHealthy() {
-        try {
-            var resp = http.get().uri("/health").retrieve().body(HealthResponse.class);
-            return resp != null && resp.modelLoaded();
-        } catch (RestClientException e) {
-            return false;
-        }
-    }
+    record TrainRequest(String customer, List<Sample> samples) {}
 
-    // ── Request / response records ──────────────────────────────────────────
+    record GenerateRequest(String customer, String prompt) {}
 
-    record GenerateRequest(String prompt, int maxNewTokens, double temperature, String adapterPath) {}
+    record Generated(String customer, String text) {}
 
-    public record GenerateResponse(String text, String prompt, int maxNewTokens, double temperature) {}
+    // Python writes first_loss, Java writes firstLoss. Without this line every number here is 0.
+    @JsonNaming(SnakeCaseStrategy.class)
+    public record Trained(String customer, double firstLoss, double lastLoss, long trainedNumbers, long frozenNumbers) {}
 
-    record SwitchAdapterRequest(String adapterPath) {}
-
-    public record SwitchAdapterResponse(
-            String adapterPath,
-            double switchLatencyMs,
-            int nLoraLayers
-    ) {}
-
-    public record StatsResponse(
-            String baseModelName,
-            String currentAdapter,
-            int adapterSwitches,
-            int totalRequests,
-            int nLoraLayers
-    ) {}
-
-    public record HealthResponse(String status, boolean modelLoaded, String baseModel) {}
-
-    public static class LoraException extends RuntimeException {
-        public LoraException(String msg) { super(msg); }
-    }
+    @JsonNaming(SnakeCaseStrategy.class)
+    public record Stats(String baseModel, List<String> customers, int passes, int words, int mostTogether) {}
 }

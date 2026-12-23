@@ -1,109 +1,64 @@
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
-use vector_index::{flat::FlatIndex, hnsw::HnswIndex, ivf::IvfIndex};
+//! One search in 10,000 vectors of 128 numbers, for every version, and what it
+//! costs to add one vector to the graph.
+//!
+//! cargo bench
 
-// ── Shared test data setup ────────────────────────────────────────────────────
+use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+use vector_index::{clouds, v0, v1, v2, v3};
 
-fn make_vectors(n: usize, dim: usize) -> Vec<Vec<f32>> {
-    let mut state = 0xdeadbeef_u64;
-    (0..n)
-        .map(|_| {
-            let v: Vec<f32> = (0..dim)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    (state % 20000) as f32 / 10000.0 - 1.0
-                })
-                .collect();
-            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            v.into_iter().map(|x| x / norm).collect()
-        })
-        .collect()
-}
+const N: usize = 10_000;
+const DIM: usize = 128;
+const K: usize = 10;
 
-// ── Benchmarks ────────────────────────────────────────────────────────────────
+fn search(c: &mut Criterion) {
+    let mut points = clouds(N + 256, DIM, 50, 1);
+    let queries = points.split_off(N);
+    let file = std::env::temp_dir().join(format!("vector-bench-{}", std::process::id()));
 
-fn bench_flat_search(c: &mut Criterion) {
-    let dim = 128;
-    let n = 10_000;
-    let vecs = make_vectors(n, dim);
-
-    let mut idx = FlatIndex::new();
-    for (i, v) in vecs.iter().enumerate() {
-        idx.add(format!("v{i}"), v.clone());
+    let every = v0::Index::new(points.clone());
+    let cells = v1::Index::build(points.clone(), 100);
+    let codes = v3::Index::build(&points, 100, 16, 256, &file).unwrap();
+    let mut graph = v2::Index::new(16, 200, 1);
+    for point in &points {
+        graph.add(point.clone());
     }
 
-    let query = vecs[42].clone();
+    let mut group = c.benchmark_group("search_10000x128");
+    // The queries take turns, so that no version answers one question from its caches.
+    let mut turn = queries.iter().cycle();
+    group.bench_function("v0_every_point", |b| b.iter(|| every.search(turn.next().unwrap(), K)));
+    let mut turn = queries.iter().cycle();
+    group.bench_function("v1_4_of_100_cells", |b| b.iter(|| cells.search(turn.next().unwrap(), K, 4)));
+    let mut turn = queries.iter().cycle();
+    group.bench_function("v2_graph_ef_50", |b| b.iter(|| graph.search(turn.next().unwrap(), K, 50)));
+    let mut turn = queries.iter().cycle();
+    group.bench_function("v3_codes_50_again", |b| {
+        b.iter(|| codes.search(turn.next().unwrap(), K, 4, 50).unwrap())
+    });
+    group.finish();
+    std::fs::remove_file(file).unwrap();
+}
 
-    c.bench_function("flat_scan_10k_k10", |b| {
-        b.iter(|| {
-            let _ = idx.search(&query, 10);
-        });
+fn add(c: &mut Criterion) {
+    let points = clouds(1000, DIM, 50, 1);
+    c.bench_function("add_1000_to_the_graph", |b| {
+        b.iter_batched(
+            || points.clone(),
+            |points| {
+                let mut graph = v2::Index::new(16, 200, 1);
+                for point in points {
+                    graph.add(point);
+                }
+                graph
+            },
+            BatchSize::LargeInput,
+        )
     });
 }
 
-fn bench_hnsw_search(c: &mut Criterion) {
-    let dim = 128;
-    let n = 10_000;
-    let vecs = make_vectors(n, dim);
-
-    let mut idx = HnswIndex::new(16, 200);
-    for (i, v) in vecs.iter().enumerate() {
-        idx.insert(format!("v{i}"), v.clone());
-    }
-
-    let query = vecs[42].clone();
-
-    let mut group = c.benchmark_group("hnsw_search_10k");
-    for ef in [10, 50, 100, 200] {
-        group.bench_with_input(BenchmarkId::from_parameter(ef), &ef, |b, &ef| {
-            b.iter(|| {
-                let _ = idx.search(&query, 10, ef);
-            });
-        });
-    }
-    group.finish();
+criterion_group! {
+    name = benches;
+    config = Criterion::default().sample_size(20);
+    targets = search, add
 }
-
-fn bench_ivf_search(c: &mut Criterion) {
-    let dim = 128;
-    let n = 10_000;
-    let vecs = make_vectors(n, dim);
-    let ids: Vec<String> = (0..n).map(|i| format!("v{i}")).collect();
-
-    let query = vecs[42].clone();
-
-    let mut group = c.benchmark_group("ivf_search_10k");
-    for nprobe in [1, 4, 8, 16] {
-        let idx = IvfIndex::build(ids.clone(), vecs.clone(), 100, nprobe, 10);
-        group.bench_with_input(BenchmarkId::from_parameter(nprobe), &nprobe, |b, _| {
-            b.iter(|| {
-                let _ = idx.search(&query, 10);
-            });
-        });
-    }
-    group.finish();
-}
-
-fn bench_hnsw_insert(c: &mut Criterion) {
-    let dim = 128;
-    let vecs = make_vectors(1000, dim);
-
-    c.bench_function("hnsw_insert_1k", |b| {
-        b.iter(|| {
-            let mut idx = HnswIndex::new(16, 200);
-            for (i, v) in vecs.iter().enumerate() {
-                idx.insert(format!("v{i}"), v.clone());
-            }
-        });
-    });
-}
-
-criterion_group!(
-    benches,
-    bench_flat_search,
-    bench_hnsw_search,
-    bench_ivf_search,
-    bench_hnsw_insert,
-);
 criterion_main!(benches);

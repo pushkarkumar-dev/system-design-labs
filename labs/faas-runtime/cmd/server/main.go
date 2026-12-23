@@ -1,80 +1,81 @@
-// Command server runs the FaaS runtime HTTP server with a few demo functions.
+// Command server runs one function for everybody who asks over HTTP.
 //
-// Usage:
+//	go run ./cmd/server -version 1
 //
-//	go run ./cmd/server        # starts on :8080
-//	go run ./cmd/server -addr :9090
-//
-// Demo endpoints:
-//
-//	GET  /functions          → list registered functions
-//	POST /invoke/echo        → echo body back
-//	POST /invoke/upper       → uppercase the body
-//	POST /invoke/slow        → sleeps 200ms (demos timeout behaviour)
-//	GET  /stats              → invocation statistics
+//	curl -d 1000003 localhost:8080/invoke/primes
+//	curl -d hang    localhost:8080/invoke/primes     (stopped after 2 seconds)
+//	curl -d crash   localhost:8080/invoke/primes
+//	curl localhost:8080/stats/primes
 package main
 
 import (
-	"context"
+	"encoding/json"
+	"errors"
 	"flag"
-	"fmt"
+	"io"
 	"log"
 	"net/http"
-	"strings"
+	"os"
 	"time"
 
 	"github.com/pushkar1005/system-design-labs/labs/faas-runtime/pkg/faas"
 )
 
 func main() {
-	addr := flag.String("addr", ":8080", "HTTP listen address")
+	primes := faas.Primes(2_000_000)
+	faas.RoomMain(primes) // every room is this program, started once more
+
+	addr := flag.String("addr", "localhost:8080", "address to listen on")
+	version := flag.Int("version", 3, "0, 1, 2 or 3")
+	keep := flag.Duration("keep", time.Minute, "how long a room waits for the next call")
 	flag.Parse()
 
-	// v2 runtime: warm pool + snapshots + billing.
-	rt := faas.NewRuntimeFull(3)
+	runtime, err := faas.NewRuntime(*version, primes, faas.Processes{Log: os.Stderr}, *keep)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("v%d is ready, http://%s", *version, *addr)
+	log.Fatal(http.ListenAndServe(*addr, handler(map[string]*faas.Runtime{primes.Name: runtime})))
+}
 
-	// echo: returns the request body verbatim.
-	rt.RegisterFull("echo", func(ctx context.Context, req faas.Request) faas.Response {
-		return faas.Response{
-			StatusCode: http.StatusOK,
-			Body:       req.Body,
-			Headers:    map[string]string{"Content-Type": "text/plain"},
+func handler(functions map[string]*faas.Runtime) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /invoke/{name}", func(w http.ResponseWriter, r *http.Request) {
+		runtime := functions[r.PathValue("name")]
+		if runtime == nil {
+			http.Error(w, "there is no function with this name", http.StatusNotFound)
+			return
 		}
-	}, 10*time.Second, 128)
-
-	// upper: returns the body uppercased.
-	rt.RegisterFull("upper", func(ctx context.Context, req faas.Request) faas.Response {
-		return faas.Response{
-			StatusCode: http.StatusOK,
-			Body:       []byte(strings.ToUpper(string(req.Body))),
-			Headers:    map[string]string{"Content-Type": "text/plain"},
+		input, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
-	}, 10*time.Second, 128)
-
-	// slow: sleeps 200ms — use with a short timeout to trigger 504.
-	rt.RegisterFull("slow", func(ctx context.Context, req faas.Request) faas.Response {
-		select {
-		case <-time.After(200 * time.Millisecond):
-		case <-ctx.Done():
+		begin := time.Now()
+		output, err := runtime.Invoke(r.Context(), string(input))
+		log.Printf("%q took %v %v", input, time.Since(begin).Round(100*time.Microsecond), err)
+		switch {
+		case errors.Is(err, faas.ErrTimeout):
+			http.Error(w, err.Error(), http.StatusGatewayTimeout)
+		case err != nil:
+			http.Error(w, err.Error(), http.StatusBadGateway)
+		default:
+			io.WriteString(w, output)
 		}
-		return faas.Response{StatusCode: http.StatusOK, Body: []byte("done")}
-	}, 500*time.Millisecond, 256)
-
-	// greet: reads a "name" query parameter.
-	rt.RegisterFull("greet", func(ctx context.Context, req faas.Request) faas.Response {
-		name := req.QueryParams["name"]
-		if name == "" {
-			name = "world"
+	})
+	mux.HandleFunc("GET /stats/{name}", func(w http.ResponseWriter, r *http.Request) {
+		runtime := functions[r.PathValue("name")]
+		if runtime == nil {
+			http.Error(w, "there is no function with this name", http.StatusNotFound)
+			return
 		}
-		return faas.Response{
-			StatusCode: http.StatusOK,
-			Body:       []byte(fmt.Sprintf("Hello, %s!", name)),
-			Headers:    map[string]string{"Content-Type": "text/plain"},
-		}
-	}, 10*time.Second, 128)
-
-	log.Printf("FaaS runtime listening on %s", *addr)
-	log.Printf("Try: curl -X POST http://localhost%s/invoke/echo -d 'hello'", *addr)
-	log.Printf("Try: curl http://localhost%s/functions", *addr)
-	log.Fatal(http.ListenAndServe(*addr, rt))
+		s := runtime.Stats()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"calls": s.Calls, "cold": s.Cold, "restored": s.Restored, "warm": s.Warm,
+			"timeouts": s.Timeouts, "crashes": s.Crashes, "open": runtime.Free(),
+			"gbSeconds": s.Bill.GBSeconds, "dollars": s.Bill.Dollars(),
+		})
+	})
+	return mux
 }

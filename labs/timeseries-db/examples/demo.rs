@@ -1,112 +1,52 @@
-//! Quick demo showing v0, v1, and v2 side by side.
-//! Run with: cargo run --example demo
+//! How many bytes a point takes, and what is left of a week.
+//!
+//! cargo run --release --example demo
 
-use timeseries_db::{v0, v1, v2};
+use timeseries_db::v3::{Store, DAY, HOUR, MINUTE};
+use timeseries_db::{v0, v1, v2, Point};
+
+const START: i64 = 1_699_999_200_000;
 
 fn main() {
-    println!("=== v0 — in-memory TSDB (BTreeMap) ===");
-    {
-        let mut db = v0::Tsdb::new();
-        let base = 1_700_000_000_000i64;
-
-        for i in 0..5i64 {
-            db.insert("cpu.usage", base + i * 1000, 0.40 + i as f64 * 0.05);
-        }
-
-        println!("inserted 5 points for cpu.usage");
-        println!("range query [base, base+3s]:");
-        for pt in db.query("cpu.usage", base, base + 3_000) {
-            println!("  ts={} val={:.2}", pt.timestamp, pt.value);
-        }
-        println!("last: {:?}", db.last("cpu.usage"));
-        println!(
-            "approx storage: {} bytes for {} points ({} bytes/point)",
-            db.approx_bytes(),
-            db.total_points(),
-            db.approx_bytes() / db.total_points()
-        );
+    println!("120 points, one every 10 seconds: bytes per point");
+    println!("{:>34} {:>7} {:>7}", "v0", "v1", "v2");
+    let shapes: [(&str, fn(i64) -> f64); 4] = [
+        ("always 0.45", |_| 0.45),
+        ("whole numbers, 45 to 54", |i| (45 + i * 7 % 10) as f64),
+        ("two decimals, 0.45 to 0.54", |i| (45 + i * 7 % 10) as f64 / 100.0),
+        ("a sine curve", |i| (i as f64 / 10.0).sin()),
+    ];
+    for (name, value) in shapes {
+        show(name, &points(120, value));
     }
+    let mut missed = points(121, |_| 0.45);
+    missed.remove(60);
+    show("always 0.45, one missed", &missed);
 
-    println!("\n=== v1 — Gorilla-compressed chunks ===");
-    {
-        let dir = tempfile::tempdir().expect("create temp dir");
-        let mut db = v1::Tsdb::open(dir.path()).expect("open db");
-        let base = 1_700_000_000_000i64;
-
-        // Insert 130 points — enough to complete one chunk (128) and start another
-        let n = 130usize;
-        for i in 0..n as i64 {
-            db.insert("cpu.usage", base + i * 1000, 0.40 + (i % 20) as f64 * 0.02)
-                .expect("insert");
-        }
-        // Flush the partial buffer
-        db.flush("cpu.usage").expect("flush");
-
-        let pts = db.query("cpu.usage", base, base + (n as i64 - 1) * 1000);
-        println!("inserted {n} points, recovered {}", pts.len());
-
-        let raw_bytes = n * 16;
-        let compressed = db.compressed_bytes();
-        println!(
-            "storage: {} bytes raw → {} bytes compressed (ratio {:.1}:1)",
-            raw_bytes,
-            compressed,
-            raw_bytes as f64 / compressed as f64
-        );
-
-        // Show the first few and last few points
-        println!("first 3 points:");
-        for pt in pts.iter().take(3) {
-            println!("  ts={} val={:.4}", pt.timestamp, pt.value);
-        }
-        println!("last 3 points:");
-        for pt in pts.iter().rev().take(3).collect::<Vec<_>>().iter().rev() {
-            println!("  ts={} val={:.4}", pt.timestamp, pt.value);
-        }
+    let mut store = Store::default();
+    for point in points(7 * DAY / 10_000, |i| (45 + i * 7 % 10) as f64) {
+        store.insert("cpu", point).unwrap();
     }
-
-    println!("\n=== v2 — multi-tier downsampling ===");
-    {
-        let mut db = v2::Tsdb::new();
-
-        // Simulate 2 hours of data at 1-second resolution
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
-        // Use a fixed base to make output reproducible
-        let base = (now / 3_600_000) * 3_600_000; // round down to nearest hour
-
-        println!("inserting 7200 points (2h at 1s resolution)...");
-        for i in 0..7200i64 {
-            db.insert(
-                "cpu.usage",
-                base + i * 1000,
-                50.0 + (i % 60) as f64 * 0.5,
-            );
-        }
-
-        let stats = db.storage_stats("cpu.usage").unwrap();
-        println!("raw tier:    {} points ({} bytes)", stats.raw_points, stats.raw_bytes_approx);
-        println!("minute tier: {} buckets ({} bytes)", stats.minute_buckets, stats.minute_bytes_approx);
-        println!("hour tier:   {} buckets ({} bytes)", stats.hour_buckets, stats.hour_bytes_approx);
-
-        let raw_pts = db.query("cpu.usage", base, base + 59_000, v2::Resolution::Raw);
-        let min_pts = db.query("cpu.usage", base, base + 3_599_000, v2::Resolution::Minute);
-        let hr_pts = db.query("cpu.usage", base, base + 7_199_000, v2::Resolution::Hour);
-        println!("raw query (1 min window):    {} points", raw_pts.len());
-        println!("minute query (1 hr window):  {} points", min_pts.len());
-        println!("hour query (2 hr window):    {} points", hr_pts.len());
-        println!("hour avg: {:.2}", hr_pts.first().map(|p| p.value).unwrap_or(0.0));
-
-        // Simulate compaction
-        let compact_stats = db.compact();
-        println!(
-            "after compact: {} metrics, purged raw={} min={} hr={}",
-            compact_stats.metrics_compacted,
-            compact_stats.raw_points_purged,
-            compact_stats.minute_points_purged,
-            compact_stats.hour_points_purged,
-        );
+    let end = START + 7 * DAY;
+    println!("\na week of points, as a chart with one bar per hour or minute:");
+    for (name, step) in [("hour", HOUR), ("minute", MINUTE), ("10 seconds", 10_000)] {
+        let (bars, read) = store.chart("cpu", START, end - 1, step);
+        println!("  one bar per {name:10}  {:>6} bars, {read:>6} read", bars.len());
     }
+    println!("\nwhat a week takes, in KB:   points  minutes  hours");
+    for (name, now) in [("all of it", START), ("points older than a day gone", end)] {
+        store.expire(now);
+        let size = store.size("cpu");
+        let points = size.packed + size.fresh;
+        println!("  {name:28} {:>5} {:>8} {:>6}", points / 1000, size.minutes / 1000, size.hours / 1000);
+    }
+}
+
+fn points(count: i64, value: fn(i64) -> f64) -> Vec<Point> {
+    (0..count).map(|i| Point { time: START + i * 10_000, value: value(i) }).collect()
+}
+
+fn show(name: &str, points: &[Point]) {
+    let size = [v0::pack, v1::pack, v2::pack].map(|pack| pack(points).len() as f64 / points.len() as f64);
+    println!("  {name:26} {:>7.2} {:>7.2} {:>7.2}", size[0], size[1], size[2]);
 }

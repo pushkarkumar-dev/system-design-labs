@@ -1,102 +1,78 @@
-"""
-Built-in tools for the agent framework.
+"""The tools of a small shop: plain functions, text in, text out.
 
-These are the "safe" demonstration tools registered in ToolRegistry by default.
-All tools follow the v0 contract: take a string argument, return a string result.
+Every version of the agent gets the same ones. An error message is written for
+the model: it says what would have been right.
 """
 
 from __future__ import annotations
 
-import datetime
-import math
-import re
+import ast
+import operator
+
+STOCK = {"lamp": 120, "chair": 45, "desk": 12}
+SOLD = {"lamp": 15, "chair": 9, "desk": 1}  # pieces a week
+
+# Real tools give back more than the model needs. All of it goes into the prompt.
+STOCK_CARD = """
+Place: room A, shelf 4, on the left behind the door.
+Counted on Monday by the early shift, and once more on Thursday.
+Packed in card, two pieces in a box. Do not put more than five boxes on top of each other.
+The next delivery is not ordered yet. A delivery takes about two weeks.
+Broken pieces are not counted. They stand in room C and go back once a month."""
+SALES_CARD = """
+Average of the last twelve weeks, in the shop and by post.
+Pieces that came back are taken off. Saturday is the strongest day, Monday the weakest.
+Orders that are not paid yet are not counted. There was no special price in this time."""
 
 
-# ---------------------------------------------------------------------------
-# calculator
-# ---------------------------------------------------------------------------
+def stock(item: str) -> str:
+    """How many pieces of an item are in the storeroom"""
+    return f"{item}: {_find(STOCK, item)} in stock{STOCK_CARD}"
 
-_SAFE_NAMES = {
-    name: val
-    for name, val in vars(math).items()
-    if not name.startswith("_")
-}
-_SAFE_NAMES["abs"] = abs
-_SAFE_NAMES["round"] = round
-_SAFE_NAMES["min"] = min
-_SAFE_NAMES["max"] = max
+
+def sales(item: str) -> str:
+    """How many pieces of an item are sold in a week"""
+    return f"{item}: {_find(SOLD, item)} sold a week{SALES_CARD}"
 
 
 def calculator(expression: str) -> str:
-    """
-    Evaluate a simple arithmetic expression.
-
-    Supports: +, -, *, /, **, (), and math functions (sqrt, log, sin, cos, …).
-    Returns an error string rather than raising for bad input.
-    """
-    # Strip everything except digits, operators, parens, dots, and whitespace
-    # plus letters (for function names like sqrt)
-    cleaned = expression.strip()
-    # Guard: reject obvious injection attempts
-    if any(kw in cleaned for kw in ("import", "exec", "eval", "__", "open")):
-        return "ERROR: disallowed expression"
-    try:
-        result = eval(cleaned, {"__builtins__": {}}, _SAFE_NAMES)  # noqa: S307
-        return str(result)
-    except Exception as exc:
-        return f"ERROR: {exc}"
+    """Works out an expression with + - * / ** and brackets"""
+    expression = expression.strip()
+    value = _work_out(ast.parse(expression, mode="eval").body)
+    if isinstance(value, float):
+        value = f"{value:.10g}"  # 8, not 8.0
+    return f"{expression} = {value}"
 
 
-# ---------------------------------------------------------------------------
-# search  (mock — returns deterministic strings for testing)
-# ---------------------------------------------------------------------------
+def manual(item: str) -> str:
+    """The manual of an item, all of it"""
+    _find(STOCK, item)
+    pages = [f"{n}. Keep the {item} dry and clean it with a soft cloth." for n in range(1, 151)]
+    return "\n".join([f"Manual of the {item}. It weighs 4 kg.", *pages, "Two years of guarantee."])
 
-_SEARCH_DB: dict[str, str] = {
-    "wal": (
-        "A Write-Ahead Log (WAL) ensures durability by writing changes to an "
-        "append-only log before applying them to the main data store. "
-        "PostgreSQL, MySQL InnoDB, and RocksDB all rely on WAL."
-    ),
-    "raft": (
-        "Raft is a consensus algorithm designed for understandability. "
-        "It uses leader election and log replication to keep a cluster of "
-        "servers in agreement. Leaders are elected by majority vote."
-    ),
-    "consistent hashing": (
-        "Consistent hashing places both servers and data on a hash ring. "
-        "When a server is added or removed, only the keys between adjacent "
-        "servers on the ring are remapped — O(K/N) keys instead of O(K)."
-    ),
-    "react": (
-        "ReAct (Reason + Act) is a prompting strategy that interleaves "
-        "Thought, Action, and Observation steps to solve complex tasks "
-        "with an LLM. Published by Yao et al. (2022)."
-    ),
-    "agent": (
-        "An LLM agent is a system where an LLM drives a decision loop: "
-        "the model decides what tool to call, observes the result, "
-        "and repeats until it can produce a final answer."
-    ),
+
+def _find(table: dict[str, int], item: str) -> int:
+    if item not in table:
+        raise ValueError(f"no item {item!r}, there are: {', '.join(table)}")
+    return table[item]
+
+
+_SIGNS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+    ast.USub: operator.neg,
 }
 
 
-def search(query: str) -> str:
-    """
-    Mock search — returns a fixed snippet for known topics.
-    Unknown queries return a 'no results' string (not an error).
-    """
-    q = query.lower().strip()
-    for key, snippet in _SEARCH_DB.items():
-        if key in q or q in key:
-            return snippet
-    return f"No results found for '{query}'. Try a different query."
-
-
-# ---------------------------------------------------------------------------
-# current_time
-# ---------------------------------------------------------------------------
-
-
-def current_time(_: str = "") -> str:
-    """Return the current UTC time as an ISO 8601 string."""
-    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+def _work_out(node: ast.AST) -> float:
+    """Only numbers and the signs above. eval() would run any code the model writes."""
+    if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+        return node.value
+    if isinstance(node, ast.BinOp) and type(node.op) in _SIGNS:
+        return _SIGNS[type(node.op)](_work_out(node.left), _work_out(node.right))
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _SIGNS:
+        return _SIGNS[type(node.op)](_work_out(node.operand))
+    raise ValueError("only numbers and + - * / ** ( ) are allowed")

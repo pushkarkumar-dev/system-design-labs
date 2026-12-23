@@ -1,112 +1,65 @@
 package dev.pushkar.tsdb;
 
-import io.micrometer.core.instrument.*;
-import io.micrometer.core.instrument.push.PushMeterRegistry;
-import io.micrometer.core.instrument.push.PushRegistryConfig;
+import io.micrometer.core.instrument.Clock;
+import io.micrometer.core.instrument.Measurement;
+import io.micrometer.core.instrument.Meter;
+import io.micrometer.core.instrument.Statistic;
+import io.micrometer.core.instrument.step.StepMeterRegistry;
+import io.micrometer.core.instrument.step.StepRegistryConfig;
 import io.micrometer.core.instrument.util.NamedThreadFactory;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 /**
- * Micrometer {@link PushMeterRegistry} that pushes all registered meters into
- * the Rust TSDB every {@code pushInterval} seconds.
+ * Sends everything that Micrometer measures to the Rust server, once per step.
  *
- * <h3>Why PushMeterRegistry?</h3>
- * Micrometer's {@code PushMeterRegistry} handles the scheduling loop for you.
- * You override {@link #publish()} and it is called on a fixed interval in a
- * daemon thread. This is the same pattern used by
- * {@code micrometer-registry-influx}, {@code micrometer-registry-datadog}, etc.
- *
- * <h3>Wiring</h3>
- * Declare as a {@code @Bean} (or let {@link TsdbAutoConfiguration} do it):
- * <pre>{@code
- * @Bean
- * public TsdbMicrometerRegistry tsdbRegistry(TsdbClient client, TsdbProperties props) {
- *     return new TsdbMicrometerRegistry(client, props);
- * }
- * }</pre>
- *
- * Any {@code @Bean} or library that accepts {@code MeterRegistry} will
- * automatically push to our TSDB — no code changes needed in those beans.
+ * <p>{@link StepMeterRegistry} calls {@link #publish()} from its own thread. A counter gives what was
+ * added in the last step, not the sum since the start, so that the sum of an hour is
+ * really what happened in this hour. If the server can't be reached, the points of this
+ * step are lost, Micrometer writes a warning, and the application goes on.
  */
-public class TsdbMicrometerRegistry extends PushMeterRegistry {
+public class TsdbMicrometerRegistry extends StepMeterRegistry {
 
     private final TsdbClient client;
-    private final int batchSize;
 
-    public TsdbMicrometerRegistry(TsdbClient client, TsdbProperties props) {
-        super(toConfig(props), Clock.SYSTEM);
+    public TsdbMicrometerRegistry(TsdbClient client, TsdbProperties props, Clock clock) {
+        super(config(props.pushInterval()), clock);
         this.client = client;
-        this.batchSize = props.batchSize();
-        // Start the background publishing thread
-        start(new NamedThreadFactory("tsdb-metrics-publisher"));
+        start(new NamedThreadFactory("tsdb-publisher"));
     }
 
     @Override
     protected void publish() {
-        long nowMs = config().clock().wallTime();
-        List<Runnable> inserts = new ArrayList<>();
-
-        // Collect all gauges
-        for (Gauge gauge : getMeters().stream()
-                .filter(m -> m instanceof Gauge)
-                .map(m -> (Gauge) m)
-                .toList()) {
-            double value = gauge.value();
-            if (Double.isFinite(value)) {
-                String name = sanitize(gauge.getId().getName());
-                inserts.add(() -> client.insertWithTimestamp(name, nowMs, value));
-            }
-        }
-
-        // Collect all counters
-        for (Counter counter : getMeters().stream()
-                .filter(m -> m instanceof Counter)
-                .map(m -> (Counter) m)
-                .toList()) {
-            double count = counter.count();
-            if (Double.isFinite(count)) {
-                String name = sanitize(counter.getId().getName());
-                inserts.add(() -> client.insertWithTimestamp(name, nowMs, count));
-            }
-        }
-
-        // Collect timer totals (as count and totalTime)
-        for (Timer timer : getMeters().stream()
-                .filter(m -> m instanceof Timer)
-                .map(m -> (Timer) m)
-                .toList()) {
-            String base = sanitize(timer.getId().getName());
-            double totalMs = timer.totalTime(TimeUnit.MILLISECONDS);
-            double count = timer.count();
-            if (Double.isFinite(totalMs)) {
-                inserts.add(() -> client.insertWithTimestamp(base + "_total_ms", nowMs, totalMs));
-            }
-            if (Double.isFinite(count)) {
-                inserts.add(() -> client.insertWithTimestamp(base + "_count", nowMs, count));
-            }
-        }
-
-        // Push in batches; retry once on failure
-        for (int i = 0; i < inserts.size(); i += batchSize) {
-            int end = Math.min(i + batchSize, inserts.size());
-            for (Runnable insert : inserts.subList(i, end)) {
-                try {
-                    insert.run();
-                } catch (Exception first) {
-                    // Retry once
-                    try {
-                        insert.run();
-                    } catch (Exception second) {
-                        // Log and continue — a single metric failure shouldn't block others
-                        System.err.println("[TsdbRegistry] failed to push metric: " + second.getMessage());
-                    }
+        long now = clock.wallTime();
+        List<TsdbClient.NewPoint> points = new ArrayList<>();
+        for (Meter meter : getMeters()) {
+            for (Measurement measurement : meter.measure()) {
+                double value = measurement.getValue();
+                if (Double.isFinite(value)) { // JSON has no NaN
+                    points.add(new TsdbClient.NewPoint(name(meter.getId(), measurement.getStatistic()), now, value));
                 }
             }
         }
+        client.insert(points);
+    }
+
+    /**
+     * {@code jvm.memory.used{area=nonheap,id=Metaspace}}. The tags are part of the name: without them
+     * all kinds of memory would be written into one metric. A timer has a count, a total and a max.
+     */
+    static String name(Meter.Id id, Statistic statistic) {
+        String name = id.getName();
+        if (statistic != Statistic.VALUE && statistic != Statistic.UNKNOWN) {
+            name += "." + statistic.getTagValueRepresentation();
+        }
+        String tags = id.getTags().stream()
+                .map(tag -> tag.getKey() + "=" + tag.getValue())
+                .collect(Collectors.joining(",", "{", "}"));
+        return id.getTags().isEmpty() ? name : name + tags;
     }
 
     @Override
@@ -114,18 +67,11 @@ public class TsdbMicrometerRegistry extends PushMeterRegistry {
         return TimeUnit.MILLISECONDS;
     }
 
-    /**
-     * Sanitize metric name for the toy TSDB: replace dots with underscores.
-     * Production Micrometer registries use a {@code NamingConvention} instead.
-     */
-    static String sanitize(String name) {
-        return name.replace('.', '_').replace('-', '_');
-    }
-
-    private static PushRegistryConfig toConfig(TsdbProperties props) {
-        return new PushRegistryConfig() {
+    private static StepRegistryConfig config(Duration step) {
+        return new StepRegistryConfig() {
+            @Override public String prefix() { return "tsdb"; }
             @Override public String get(String key) { return null; }
-            @Override public Duration step() { return props.pushInterval(); }
+            @Override public Duration step() { return step; }
         };
     }
 }

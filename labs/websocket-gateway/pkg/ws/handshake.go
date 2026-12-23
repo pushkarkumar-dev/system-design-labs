@@ -1,76 +1,65 @@
 package ws
 
 import (
-	"crypto/sha1" //nolint:gosec // RFC 6455 mandates SHA-1 for the accept key
+	"crypto/sha1"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
+	"time"
 )
 
-// magicGUID is the fixed GUID defined in RFC 6455 §1.3.
-// It is concatenated with the client's Sec-WebSocket-Key and SHA-1-hashed
-// to produce the Sec-WebSocket-Accept response header.
-const magicGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-
-// ErrNotWebSocket is returned when the HTTP request is not a valid WebSocket
-// upgrade request.
-var ErrNotWebSocket = errors.New("ws: not a valid WebSocket upgrade request")
-
-// AcceptKey derives the Sec-WebSocket-Accept value from the client-supplied
-// Sec-WebSocket-Key.
-//
-// From RFC 6455 §1.3:
-//
-//	accept = base64(SHA-1(key + magicGUID))
-//
-// This is the only use of SHA-1 in the protocol; it is not used for security
-// but for a basic sanity check that the server understands WebSockets.
-func AcceptKey(clientKey string) string {
-	h := sha1.New() //nolint:gosec
-	h.Write([]byte(clientKey))
-	h.Write([]byte(magicGUID))
-	return base64.StdEncoding.EncodeToString(h.Sum(nil))
+// Accept is the answer to the key of a client: SHA-1 over the key and a fixed
+// text from the RFC. It is no secret and protects nothing. It only shows that
+// the server knows the protocol, and did not say yes by accident.
+func Accept(key string) string {
+	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
-// ValidateUpgrade checks that r is a valid WebSocket upgrade request and returns
-// the Sec-WebSocket-Key. Returns ErrNotWebSocket if any required header is missing
-// or has the wrong value.
-func ValidateUpgrade(r *http.Request) (key string, err error) {
-	if r.Method != http.MethodGet {
-		return "", ErrNotWebSocket
+// Upgrade turns an HTTP request into a WebSocket. When it returns an error, the
+// client has its answer already.
+func Upgrade(w http.ResponseWriter, r *http.Request) (*Conn, error) {
+	key := r.Header.Get("Sec-WebSocket-Key")
+	if r.Method != http.MethodGet || key == "" ||
+		!has(r.Header.Get("Upgrade"), "websocket") || !has(r.Header.Get("Connection"), "upgrade") {
+		http.Error(w, "this address speaks WebSocket", http.StatusBadRequest)
+		return nil, errors.New("not a WebSocket request")
 	}
-	if r.Header.Get("Upgrade") != "websocket" {
-		return "", ErrNotWebSocket
+	if r.Header.Get("Sec-WebSocket-Version") != "13" {
+		w.Header().Set("Sec-WebSocket-Version", "13")
+		http.Error(w, "only version 13 is spoken here", http.StatusUpgradeRequired)
+		return nil, errors.New("another version of WebSocket")
 	}
-	if r.Header.Get("Connection") == "" {
-		return "", ErrNotWebSocket
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "cannot take over this connection", http.StatusInternalServerError)
+		return nil, errors.New("cannot take over the connection")
 	}
-	key = r.Header.Get("Sec-Websocket-Key")
-	if key == "" {
-		key = r.Header.Get("Sec-WebSocket-Key")
-	}
-	if key == "" {
-		return "", ErrNotWebSocket
-	}
-	if r.Header.Get("Sec-Websocket-Version") != "13" && r.Header.Get("Sec-WebSocket-Version") != "13" {
-		return "", ErrNotWebSocket
-	}
-	return key, nil
-}
 
-// DoHandshake performs the full HTTP 101 Switching Protocols handshake.
-// On success, the underlying TCP connection is now speaking the WebSocket
-// framing protocol and the caller must not touch w again through net/http.
-func DoHandshake(w http.ResponseWriter, r *http.Request) (key string, err error) {
-	key, err = ValidateUpgrade(r)
+	// From here on the connection is ours, and no longer HTTP.
+	conn, buf, err := hijacker.Hijack()
 	if err != nil {
-		http.Error(w, "not a websocket upgrade", http.StatusBadRequest)
-		return "", err
+		return nil, err
 	}
+	conn.SetDeadline(time.Time{}) // the time limits of the HTTP server end here
+	_, err = fmt.Fprintf(conn, "HTTP/1.1 101 Switching Protocols\r\n"+
+		"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", Accept(key))
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	// The first frames may have arrived with the request. They are in this buffer.
+	return &Conn{conn: conn, in: buf.Reader}, nil
+}
 
-	w.Header().Set("Upgrade", "websocket")
-	w.Header().Set("Connection", "Upgrade")
-	w.Header().Set("Sec-WebSocket-Accept", AcceptKey(key))
-	w.WriteHeader(http.StatusSwitchingProtocols)
-	return key, nil
+// has looks for one word in a header such as "keep-alive, Upgrade".
+func has(header, word string) bool {
+	for _, part := range strings.Split(header, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), word) {
+			return true
+		}
+	}
+	return false
 }

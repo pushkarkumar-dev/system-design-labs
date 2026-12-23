@@ -1,95 +1,72 @@
 package dev.pushkar.speculative;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
-import java.util.List;
+import java.net.http.HttpClient;
 
 /**
- * HTTP client for the Python speculative decoding server.
+ * Client for the Python server of this lab.
  *
- * <p>Wraps {@code POST /generate} and {@code GET /stats} on our FastAPI server.
- * The caller never needs to know whether the server uses speculative decoding
- * internally — the output quality is identical to standard greedy decoding.
- * Only throughput changes: ~3.87 tokens per target forward pass at per-token
- * acceptance 0.82 and K=5, before paying for the draft model.
- *
- * <p>This transparency is a key property of speculative decoding:
- * it is a serving optimization, not a model change. The output distribution
- * is provably identical to non-speculative decoding from the target model.
+ * <p>Whether the server guesses ahead or not is its own business: the request and
+ * the answer look the same, and every text has the same chance. That is why a real
+ * server can switch speculative decoding on without telling anybody.
  */
 public class SpeculativeClient {
 
     private final RestClient http;
-    private final SpeculativeProperties props;
+    private final int maxTokens;
 
     public SpeculativeClient(SpeculativeProperties props) {
-        this.props = props;
+        this.maxTokens = props.maxTokens();
+        // Java asks for HTTP/2 first. uvicorn does not speak it, and loses the text we send.
+        var http1 = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
         this.http = RestClient.builder()
                 .baseUrl(props.baseUrl())
-                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
+                .requestFactory(new JdkClientHttpRequestFactory(http1))
                 .build();
     }
 
-    /** Generate tokens from the given prompt (as token IDs). */
-    public GenerateResponse generate(List<Integer> promptTokens) {
-        var body = new GenerateRequest(promptTokens, props.maxTokens(), props.k());
-        var resp = http.post()
+    /** @param version v0 (no guesses), v1 (always 5), v2 (as many as pay) or v3 (a tree) */
+    public Answer generate(String prompt, String version, double temperature, int seed) {
+        return http.post()
                 .uri("/generate")
                 .contentType(MediaType.APPLICATION_JSON)
-                .body(body)
+                .body(new Question(prompt, version, maxTokens, temperature, seed))
                 .retrieve()
-                .body(GenerateResponse.class);
-        if (resp == null) throw new SpeculativeException("Null response from /generate");
-        return resp;
+                .body(Answer.class);
     }
 
-    /** Fetch aggregate speedup statistics from the server. */
-    public StatsResponse stats() {
-        var resp = http.get().uri("/stats").retrieve().body(StatsResponse.class);
-        if (resp == null) throw new SpeculativeException("Null response from /stats");
-        return resp;
+    public Stats stats() {
+        return http.get().uri("/stats").retrieve().body(Stats.class);
     }
 
-    /** Returns true if the server is reachable and the model is loaded. */
     public boolean isHealthy() {
         try {
-            var resp = http.get().uri("/health").retrieve().body(HealthResponse.class);
-            return resp != null && resp.modelLoaded();
+            var health = http.get().uri("/health").retrieve().body(Health.class);
+            return health != null && "ok".equals(health.status());
         } catch (RestClientException e) {
             return false;
         }
     }
 
-    // ── Request / response records ──────────────────────────────────────────
+    // The server writes max_tokens, not maxTokens. Without the annotation it
+    // would ignore the field, and Java would read 0 from target_calls.
 
-    record GenerateRequest(List<Integer> promptTokens, int maxTokens, int k) {}
+    record Question(String prompt, String version, @JsonProperty("max_tokens") int maxTokens,
+                    double temperature, int seed) {}
 
-    public record GenerateResponse(
-            List<Integer> generatedTokens,
-            int tokensGenerated,
-            int targetCalls,
-            double acceptanceRate,
-            double speedupVsStandard,
-            double timeSec
-    ) {}
+    public record Answer(String text, int tokens,
+                         @JsonProperty("target_calls") int targetCalls,
+                         @JsonProperty("draft_calls") int draftCalls,
+                         int guessed, int kept, double speedup) {}
 
-    public record StatsResponse(
-            double uptimeSec,
-            int totalTokensGenerated,
-            int totalDraftTokensProposed,
-            int totalTargetCalls,
-            double acceptanceRate,
-            double speedupVsStandard,
-            double meanAcceptedPerStep,
-            double p95AcceptedPerStep,
-            double targetCallsPer1kTokens
-    ) {}
+    public record Stats(int requests, int tokens,
+                        @JsonProperty("target_calls") int targetCalls,
+                        @JsonProperty("tokens_per_call") double tokensPerCall) {}
 
-    public record HealthResponse(String status, boolean modelLoaded, int vocabSize) {}
-
-    public static class SpeculativeException extends RuntimeException {
-        public SpeculativeException(String msg) { super(msg); }
-    }
+    record Health(String status) {}
 }

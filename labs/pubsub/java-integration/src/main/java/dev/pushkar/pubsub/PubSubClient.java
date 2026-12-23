@@ -1,90 +1,76 @@
 package dev.pushkar.pubsub;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.web.client.RestClient;
-import org.springframework.web.client.RestClientException;
 
-import java.util.Base64;
+import java.util.List;
 import java.util.Map;
 
-/**
- * PubSubClient wraps the pub/sub broker's HTTP API behind a clean Java interface.
- *
- * <p>Analogous to how {@code AmazonSNS.publish()} abstracts AWS SNS, this
- * client hides the HTTP wire format and provides strongly-typed publish and
- * subscribe methods.
- *
- * <p>Intentionally kept under 60 lines.
- */
+/** Talks to the Go broker, as {@code SnsTemplate} talks to SNS. */
 public class PubSubClient {
 
     private final RestClient http;
 
     public PubSubClient(String baseUrl) {
-        this.http = RestClient.builder()
-                .baseUrl(baseUrl)
-                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
-                .build();
-    }
-
-    /** Create a topic on the broker (idempotent). */
-    public void createTopic(String topic) {
-        http.post().uri("/topics")
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(Map.of("name", topic))
-                .retrieve().toBodilessEntity();
+        this.http = RestClient.create(baseUrl);
     }
 
     /**
-     * Publish a message to a topic with optional attributes.
-     * Body is UTF-8 encoded and base64-transmitted in JSON.
+     * Makes a subscription, or finds the one that is there with these settings.
      *
-     * @return the assigned message ID
+     * @param filter attributes that a message must have. Empty means: all messages
      */
-    public String publish(String topic, String body, Map<String, String> attributes) {
-        try {
-            var payload = Map.of(
-                    "body", Base64.getEncoder().encodeToString(body.getBytes()),
-                    "attributes", attributes != null ? attributes : Map.of()
-            );
-            @SuppressWarnings("unchecked")
-            var resp = (Map<String, Object>) http.post()
-                    .uri("/topics/{topic}/publish", topic)
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(payload)
-                    .retrieve()
-                    .body(Map.class);
-            if (resp == null) throw new PubSubException("null publish response");
-            return (String) resp.get("messageId");
-        } catch (RestClientException e) {
-            throw new PubSubException("publish failed: " + e.getMessage(), e);
-        }
+    public void subscribe(String name, String topic, Map<String, String> filter) {
+        post(Map.of("name", name, "topic", topic, "filter", filter), "/subscriptions")
+                .toBodilessEntity();
     }
 
-    /**
-     * Create a pull subscription on the broker.
-     *
-     * @return the subscription ID assigned by the broker
-     */
-    public String createSubscription(String topic) {
-        try {
-            @SuppressWarnings("unchecked")
-            var resp = (Map<String, Object>) http.post()
-                    .uri("/subscriptions")
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(Map.of("topic", topic))
-                    .retrieve()
-                    .body(Map.class);
-            if (resp == null) throw new PubSubException("null subscribe response");
-            return (String) resp.get("subscriptionId");
-        } catch (RestClientException e) {
-            throw new PubSubException("createSubscription failed: " + e.getMessage(), e);
-        }
+    /** @param key messages with the same key are delivered in their order */
+    public String publish(String topic, String body, Map<String, String> attributes, String key) {
+        return post(Map.of("body", body, "attributes", attributes, "key", key), "/topics/{topic}/messages", topic)
+                .body(Published.class).id();
     }
 
-    /** Runtime exception for broker communication errors. */
-    public static class PubSubException extends RuntimeException {
-        public PubSubException(String msg)                  { super(msg); }
-        public PubSubException(String msg, Throwable cause) { super(msg, cause); }
+    /** The next message, or none. The broker waits so long for one. */
+    public List<Message> pull(String subscription, int waitSeconds) {
+        return http.get()
+                .uri("/subscriptions/{name}/messages?waitSeconds={wait}", subscription, waitSeconds)
+                .retrieve().body(Messages.class).messages();
     }
+
+    /** It is done. False means: too late, the broker has given it out again. */
+    public boolean ack(String subscription, Message message) {
+        return reply(message, "/subscriptions/{name}/ack", subscription);
+    }
+
+    /** It failed. The broker gives it out again after a pause. */
+    public boolean retry(String subscription, Message message) {
+        return reply(message, "/subscriptions/{name}/retry", subscription);
+    }
+
+    public Stats stats(String subscription) {
+        return http.get().uri("/subscriptions/{name}/stats", subscription).retrieve().body(Stats.class);
+    }
+
+    private boolean reply(Message message, String path, String subscription) {
+        return post(Map.of("id", message.id(), "try", message.number()), path, subscription)
+                .onStatus(HttpStatus.GONE::equals, (request, response) -> {})
+                .toBodilessEntity().getStatusCode().is2xxSuccessful();
+    }
+
+    private RestClient.ResponseSpec post(Map<String, ?> body, String path, Object... names) {
+        return http.post().uri(path, names).contentType(MediaType.APPLICATION_JSON).body(body).retrieve();
+    }
+
+    /** @param number which try this is. "try" is a word that Java keeps for itself. */
+    public record Message(String id, String topic, String body, Map<String, String> attributes, String key,
+                          @JsonProperty("try") int number) {}
+
+    public record Stats(int open, int delivered, int retried, int dropped, int dead) {}
+
+    // What the server answers
+    record Published(String id) {}
+    record Messages(List<Message> messages) {}
 }

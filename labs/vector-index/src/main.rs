@@ -1,63 +1,52 @@
-//! Demo: build HNSW with 1000 random vectors and run queries.
+//! The graph (v2) as a small HTTP server that searches by direction (cosine).
 //!
-//! Run: cargo run --bin vector-demo
+//! Routes:
+//!   POST /add     {"id":"a","vector":[1,0]}  → {"id":"a","index_size":1}
+//!   POST /search  {"query":[1,0],"k":3}      → {"results":[{"id":"a","score":1.0}],"measured":1}
+//!   POST /delete  {"ids":["a"]}              → {"deleted":1,"index_size":0}
+//!   GET  /health                             → {"status":"ok","index_size":0}
 //!
-//! Also starts a minimal HTTP server so the Java integration can talk to it.
-//! POST /add    { "id": "str", "vector": [f32, ...] }
-//! POST /search { "query": [f32, ...], "k": usize }
+//! Every vector is scaled to length 1 first. Then the closest point is also the
+//! one with the most similar direction, and 1 − distance / 2 is the cosine: the
+//! score. An id that is there already is replaced.
+//!
+//! Usage:
+//!   cargo run --release -- --port 8088
+//!
+//! Nothing is saved: after a restart the index is empty. The server listens on
+//! this computer only: there is no login.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::str::FromStr;
+use std::sync::{Arc, RwLock};
 
 use axum::{
-    Json, Router,
     extract::State,
-    routing::post,
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpListener;
-use tracing::info;
 
-use vector_index::{
-    flat::FlatIndex,
-    hnsw::HnswIndex,
-    SearchResult,
-};
+use vector_index::{unit, v2};
 
-// ── Shared application state ─────────────────────────────────────────────────
-
-#[derive(Default)]
-struct AppState {
-    flat: FlatIndex,
-    hnsw: HnswIndex,
-    next_id: usize,
+/// The graph knows points by number, the outside world knows them by name.
+struct Shelf {
+    graph: v2::Index,
+    names: Vec<String>,
+    numbers: HashMap<String, usize>,
+    /// How many numbers a vector has. The first one decides.
+    dim: Option<usize>,
 }
 
-impl AppState {
-    fn new() -> Self {
-        Self {
-            flat: FlatIndex::new(),
-            hnsw: HnswIndex::new(16, 200),
-            next_id: 0,
-        }
-    }
-}
-
-type SharedState = Arc<Mutex<AppState>>;
-
-// ── HTTP request/response types ───────────────────────────────────────────────
+type Shared = Arc<RwLock<Shelf>>;
+type Refused = (StatusCode, String);
 
 #[derive(Deserialize)]
-struct AddRequest {
-    id: String,
-    vector: Vec<f32>,
-}
+struct AddRequest { id: String, vector: Vec<f32> }
 
 #[derive(Serialize)]
-struct AddResponse {
-    id: String,
-    index_size: usize,
-}
+struct AddResponse { id: String, index_size: usize }
 
 #[derive(Deserialize)]
 struct SearchRequest {
@@ -65,138 +54,100 @@ struct SearchRequest {
     k: usize,
     #[serde(default = "default_ef")]
     ef: usize,
-    #[serde(default)]
-    use_flat: bool,
 }
 
+/// How many of the closest points a walk keeps in view.
 fn default_ef() -> usize {
     50
 }
 
 #[derive(Serialize)]
-struct SearchResponse {
-    results: Vec<ResultEntry>,
-    index_used: String,
-}
+struct Found { id: String, score: f32 }
 
 #[derive(Serialize)]
-struct ResultEntry {
-    id: String,
-    score: f32,
+struct SearchResponse { results: Vec<Found>, measured: usize }
+
+#[derive(Deserialize)]
+struct DeleteRequest { ids: Vec<String> }
+
+#[derive(Serialize)]
+struct DeleteResponse { deleted: usize, index_size: usize }
+
+#[derive(Serialize)]
+struct HealthResponse { status: &'static str, index_size: usize }
+
+/// The value after `--name`, or the default.
+fn arg<T: FromStr>(name: &str, default: T) -> T {
+    std::env::args().skip_while(|a| a != name).nth(1).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
-
-impl From<SearchResult> for ResultEntry {
-    fn from(r: SearchResult) -> Self {
-        Self { id: r.id, score: r.score }
-    }
-}
-
-// ── HTTP handlers ─────────────────────────────────────────────────────────────
-
-async fn add(
-    State(state): State<SharedState>,
-    Json(req): Json<AddRequest>,
-) -> Json<AddResponse> {
-    let mut s = state.lock().unwrap();
-    s.flat.add(req.id.clone(), req.vector.clone());
-    s.hnsw.insert(req.id.clone(), req.vector);
-    let size = s.flat.len();
-    Json(AddResponse { id: req.id, index_size: size })
-}
-
-async fn search(
-    State(state): State<SharedState>,
-    Json(req): Json<SearchRequest>,
-) -> Json<SearchResponse> {
-    let s = state.lock().unwrap();
-    if req.use_flat {
-        let results = s.flat.search(&req.query, req.k)
-            .into_iter()
-            .map(Into::into)
-            .collect();
-        Json(SearchResponse { results, index_used: "flat".to_string() })
-    } else {
-        let results = s.hnsw.search(&req.query, req.k, req.ef)
-            .into_iter()
-            .map(Into::into)
-            .collect();
-        Json(SearchResponse { results, index_used: "hnsw".to_string() })
-    }
-}
-
-// ── Console demo ──────────────────────────────────────────────────────────────
-
-fn demo_console() {
-    println!("=== Vector Index Demo ===\n");
-
-    // ── v0: flat brute-force ─────────────────────────────────────────────────
-    println!("--- v0: Flat brute-force index ---");
-    let mut flat = FlatIndex::new();
-    flat.add("rust".to_string(),    vec![0.9, 0.1, 0.0]);
-    flat.add("go".to_string(),      vec![0.8, 0.2, 0.0]);
-    flat.add("java".to_string(),    vec![0.5, 0.5, 0.0]);
-    flat.add("haskell".to_string(), vec![0.0, 0.1, 0.9]);
-
-    let query = vec![1.0, 0.0, 0.0]; // "most like Rust"
-    let results = flat.search(&query, 3);
-    println!("Query: [1.0, 0.0, 0.0] — top 3 nearest:");
-    for r in &results {
-        println!("  {} (score: {:.4})", r.id, r.score);
-    }
-
-    // ── v1: HNSW ─────────────────────────────────────────────────────────────
-    println!("\n--- v1: HNSW index (1000 random 32-dim vectors) ---");
-    let dim = 32;
-    let n = 1000;
-    let mut hnsw = HnswIndex::new(16, 200);
-
-    // Deterministic pseudo-random vectors
-    let mut state = 0xdeadbeef_u64;
-    let mut next_f32 = move || -> f32 {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        (state % 20000) as f32 / 10000.0 - 1.0
-    };
-
-    let mut all_vecs: Vec<Vec<f32>> = Vec::new();
-    for i in 0..n {
-        let v: Vec<f32> = (0..dim).map(|_| next_f32()).collect();
-        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let v: Vec<f32> = v.into_iter().map(|x| x / norm).collect();
-        all_vecs.push(v.clone());
-        hnsw.insert(format!("vec{i}"), v);
-    }
-
-    println!("Built HNSW with {n} vectors, {} layers", hnsw.layer_sizes().len());
-
-    let query_vec: Vec<f32> = all_vecs[42].clone(); // search for vec42 itself
-    let hnsw_results = hnsw.search(&query_vec, 5, 50);
-    println!("Searching for vec42 (ef=50), top 5 HNSW results:");
-    for r in &hnsw_results {
-        println!("  {} (score: {:.4})", r.id, r.score);
-    }
-
-    println!("\n=== Demo complete. HTTP server starting on :8088 ===");
-}
-
-// ── Main ──────────────────────────────────────────────────────────────────────
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt::init();
-
-    demo_console();
-
-    let state: SharedState = Arc::new(Mutex::new(AppState::new()));
-
+    let port: u16 = arg("--port", 8088);
+    let shelf = Shelf {
+        graph: v2::Index::new(16, 200, 1),
+        names: Vec::new(),
+        numbers: HashMap::new(),
+        dim: None,
+    };
     let app = Router::new()
-        .route("/add",    post(add))
+        .route("/add", post(add))
         .route("/search", post(search))
-        .with_state(state);
+        .route("/delete", post(delete))
+        .route("/health", get(health))
+        .with_state(Arc::new(RwLock::new(shelf)));
 
-    let addr = "0.0.0.0:8088";
-    info!("Vector index HTTP server listening on {addr}");
-    let listener = TcpListener::bind(addr).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("failed to listen");
+    println!("listening on http://127.0.0.1:{port}");
     axum::serve(listener, app).await.unwrap();
+}
+
+impl Shelf {
+    /// Scales a vector to length 1, or says why that can't be done.
+    fn check(&self, vector: &[f32]) -> Result<Vec<f32>, Refused> {
+        let bad = |why: String| (StatusCode::BAD_REQUEST, why);
+        if let Some(dim) = self.dim.filter(|&dim| dim != vector.len()) {
+            return Err(bad(format!("this index holds vectors of {dim} numbers, got {}", vector.len())));
+        }
+        unit(vector).ok_or_else(|| bad("a vector of zeros has no direction".into()))
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        let Some(number) = self.numbers.remove(id) else { return false };
+        self.graph.remove(number);
+        true
+    }
+}
+
+async fn add(State(shelf): State<Shared>, Json(new): Json<AddRequest>) -> Result<Json<AddResponse>, Refused> {
+    let mut shelf = shelf.write().unwrap();
+    let vector = shelf.check(&new.vector)?;
+    shelf.dim = Some(vector.len());
+    shelf.remove(&new.id);
+    let number = shelf.graph.add(vector);
+    shelf.names.push(new.id.clone());
+    shelf.numbers.insert(new.id.clone(), number);
+    Ok(Json(AddResponse { id: new.id, index_size: shelf.graph.len() }))
+}
+
+async fn search(State(shelf): State<Shared>, Json(ask): Json<SearchRequest>) -> Result<Json<SearchResponse>, Refused> {
+    let shelf = shelf.read().unwrap();
+    let query = shelf.check(&ask.query)?;
+    let answer = shelf.graph.search(&query, ask.k, ask.ef);
+    let results = answer
+        .hits
+        .iter()
+        .map(|hit| Found { id: shelf.names[hit.id].clone(), score: 1.0 - hit.dist / 2.0 })
+        .collect();
+    Ok(Json(SearchResponse { results, measured: answer.measured }))
+}
+
+async fn delete(State(shelf): State<Shared>, Json(ask): Json<DeleteRequest>) -> Json<DeleteResponse> {
+    let mut shelf = shelf.write().unwrap();
+    let deleted = ask.ids.iter().filter(|id| shelf.remove(id)).count();
+    Json(DeleteResponse { deleted, index_size: shelf.graph.len() })
+}
+
+async fn health(State(shelf): State<Shared>) -> Json<HealthResponse> {
+    Json(HealthResponse { status: "ok", index_size: shelf.read().unwrap().graph.len() })
 }

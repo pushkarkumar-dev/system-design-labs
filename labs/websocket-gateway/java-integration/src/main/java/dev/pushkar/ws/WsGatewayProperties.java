@@ -1,28 +1,14 @@
 package dev.pushkar.ws;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 
-/**
- * Configuration properties for the WebSocket gateway client.
- *
- * <p>Set in {@code application.properties}:
- * <pre>
- *   ws-gateway.url=ws://localhost:8080/ws
- *   ws-gateway.connect-timeout-ms=5000
- * </pre>
- */
+import java.net.URI;
+import java.time.Duration;
+
+/** Where the Go gateway is, and how long the handshake may take. */
 @ConfigurationProperties(prefix = "ws-gateway")
-public class WsGatewayProperties {
-
-    /** WebSocket URL of the Go gateway. */
-    private String url = "ws://localhost:8080/ws";
-
-    /** Connection timeout in milliseconds. */
-    private int connectTimeoutMs = 5000;
-
-    public String getUrl() { return url; }
-    public void setUrl(String url) { this.url = url; }
-
-    public int getConnectTimeoutMs() { return connectTimeoutMs; }
-    public void setConnectTimeoutMs(int connectTimeoutMs) { this.connectTimeoutMs = connectTimeoutMs; }
-}
+public record WsGatewayProperties(
+        @DefaultValue("ws://127.0.0.1:8080/ws") URI url,
+        @DefaultValue("5s") Duration timeout
+) {}

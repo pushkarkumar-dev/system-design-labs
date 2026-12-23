@@ -1,244 +1,63 @@
-"""
-v1_cached.py — Content-addressed tensor cache.
+"""v1: keep every result, and use it again.
 
-Cache key = sha256(node_type + params + sha256 of each input value).
-Identical subgraphs always hit, even across separate workflow runs.
-Invalidation is downstream-only: changing a node re-runs it and all
-nodes reachable from it.
+When does a node give the same result as before? When it is the same kind of node,
+with the same settings, and the nodes before it give the same results as before. So
+the key of a result is its recipe: the node, its settings, and the keys of the nodes
+before it. A new seed changes the key of the sampler and of everything after it. The
+checkpoint and the texts keep their keys, and come from the cache.
+
+ComfyUI does it this way too (CacheKeySetInputSignature in comfy_execution/caching.py).
+The other way is to hash the inputs themselves. It would save more: a node whose
+inputs turn out to be the same would not run again. But then gigabytes go through the
+hash, and only while it runs can you know what has to run.
+
+What is still wrong: the models stay in the memory of the GPU for the next run. With a
+second checkpoint it is full, and the run fails. v2 solves that.
 """
+
 from __future__ import annotations
 
-import hashlib
 import json
-import time
-from collections import deque
-from typing import Any
+from hashlib import sha256
 
-from v0_dag import (
-    Node,
-    WorkflowGraph,
-    _NODE_REGISTRY,
-    register_node,
-)
+from .v0_dag import Executor, Workflow, call, in_order, is_link
+
+CACHE_SIZE = 1_000  # results. Without a limit, a server would grow forever.
 
 
-# ---------------------------------------------------------------------------
-# Content hashing
-# ---------------------------------------------------------------------------
-
-def content_hash(value: Any) -> str:
-    """SHA-256 of the JSON representation of value (first 16 chars)."""
-    serialized = json.dumps(value, sort_keys=True, default=str)
-    return hashlib.sha256(serialized.encode()).hexdigest()[:16]
-
-
-def node_cache_key(
-    node_type: str,
-    params: dict[str, Any],
-    input_hashes: dict[str, str],
-) -> str:
-    """Stable cache key combining node type, params, and the hash of each input."""
-    payload = {
-        "node_type": node_type,
-        "params": params,
-        "input_hashes": input_hashes,
-    }
-    serialized = json.dumps(payload, sort_keys=True, default=str)
-    return hashlib.sha256(serialized.encode()).hexdigest()
+def recipe(node: dict, keys: dict[str, str]) -> str:
+    """`keys` has the recipes of the nodes before this one."""
+    inputs = node["inputs"]
+    parts = [node["class_type"]]
+    for name, value in sorted(inputs.items()):
+        if is_link(value):
+            source, output = value
+            value = [keys[source], output]
+        parts.append([name, value])
+    text = json.dumps(parts)
+    return sha256(text.encode()).hexdigest()
 
 
-# ---------------------------------------------------------------------------
-# Cache store
-# ---------------------------------------------------------------------------
+class CachingExecutor(Executor):
+    def __init__(self, vram_mb: int = 12_000) -> None:
+        super().__init__(vram_mb)
+        self.cache: dict[str, tuple] = {}  # recipe -> outputs
 
-class CacheStore:
-    """In-memory dict mapping cache_key → result dict."""
-
-    def __init__(self) -> None:
-        self._store: dict[str, dict[str, Any]] = {}
-
-    def get(self, key: str) -> dict[str, Any] | None:
-        return self._store.get(key)
-
-    def put(self, key: str, result: dict[str, Any]) -> None:
-        self._store[key] = result
-
-    def invalidate_key(self, key: str) -> None:
-        self._store.pop(key, None)
-
-    def size(self) -> int:
-        return len(self._store)
-
-    def clear(self) -> None:
-        self._store.clear()
-
-
-# ---------------------------------------------------------------------------
-# Downstream invalidation
-# ---------------------------------------------------------------------------
-
-def invalidate_downstream(graph: WorkflowGraph, node_id: str) -> list[str]:
-    """BFS from node_id; return all reachable node ids (including node_id itself).
-
-    Call this when a node's params change so downstream results are stale.
-    The caller is responsible for deleting those cache entries.
-    """
-    visited: set[str] = set()
-    queue: deque[str] = deque([node_id])
-    affected: list[str] = []
-
-    while queue:
-        nid = queue.popleft()
-        if nid in visited:
-            continue
-        visited.add(nid)
-        affected.append(nid)
-        for successor in graph.successors(nid):
-            if successor not in visited:
-                queue.append(successor)
-
-    return affected
-
-
-# ---------------------------------------------------------------------------
-# Caching executor
-# ---------------------------------------------------------------------------
-
-class CachingExecutor:
-    """Executes a workflow with content-addressed caching.
-
-    Each node is keyed by (node_type, params, hash-of-each-input).
-    On cache hit the node fn is skipped entirely — the cached output is reused.
-    """
-
-    def __init__(self, cache: CacheStore | None = None) -> None:
-        self.cache: CacheStore = cache if cache is not None else CacheStore()
-        self._node_keys: dict[str, str] = {}   # node_id -> last computed cache key
-        self.stats = {
-            "cache_hits": 0,
-            "cache_misses": 0,
-            "nodes_executed": 0,
-        }
-
-    def run(self, graph: WorkflowGraph) -> dict[str, dict[str, Any]]:
-        """Execute the workflow, using cache to skip unchanged nodes."""
-        order = graph.topological_order()
-        graph.results.clear()
-
-        for nid in order:
-            node = graph.get_node(nid)
-
-            # --- Gather inputs from upstream results ---
-            inputs: dict[str, Any] = {}
-            for edge in graph._edges:
-                if edge.dst_id == nid:
-                    upstream_result = graph.results.get(edge.src_id, {})
-                    inputs[edge.dst_key] = upstream_result.get(edge.src_key)
-
-            # --- Compute cache key ---
-            input_hashes = {k: content_hash(v) for k, v in inputs.items()}
-            key = node_cache_key(node.node_type, node.params, input_hashes)
-            self._node_keys[nid] = key
-
-            # --- Cache-aside: check before execute ---
-            cached = self.cache.get(key)
-            if cached is not None:
-                self.stats["cache_hits"] += 1
-                graph.results[nid] = cached
+    def run(self, workflow: Workflow) -> dict[str, tuple]:
+        self.log.clear()
+        if len(self.cache) > CACHE_SIZE:
+            self.cache.clear()
+        keys, results = {}, {}
+        for node_id in in_order(workflow):
+            node = workflow[node_id]
+            key = recipe(node, keys)
+            if key in self.cache:
+                self.log.append(("cached", node_id))
             else:
-                self.stats["cache_misses"] += 1
-                self.stats["nodes_executed"] += 1
-                output = node.execute(inputs)
-                self.cache.put(key, output)
-                graph.results[nid] = output
-
-        return graph.results
-
-    def invalidate_node(self, graph: WorkflowGraph, node_id: str) -> None:
-        """Invalidate node_id and all its downstream dependents."""
-        affected = invalidate_downstream(graph, node_id)
-        for nid in affected:
-            key = self._node_keys.get(nid)
-            if key:
-                self.cache.invalidate_key(key)
-
-    def reset_stats(self) -> None:
-        self.stats = {"cache_hits": 0, "cache_misses": 0, "nodes_executed": 0}
-
-
-# ---------------------------------------------------------------------------
-# Additional node types (v1)
-# ---------------------------------------------------------------------------
-
-class CheckpointLoaderNode(Node):
-    """Simulates loading a model checkpoint."""
-
-    def execute(self, inputs: dict[str, Any]) -> dict[str, Any]:
-        ckpt_name = self.params.get("ckpt_name", "model.safetensors")
-        # Simulate model weights as a fixed-size float list
-        return {
-            "model_name": ckpt_name,
-            "weights": [0.1] * 768,
-        }
-
-
-class CLIPTextEncodeNode(Node):
-    """Simulates CLIP text encoding."""
-
-    def execute(self, inputs: dict[str, Any]) -> dict[str, Any]:
-        text = self.params.get("text", "")
-        return {
-            "conditioning": [0.0] * 768,
-            "text": text,
-        }
-
-
-class EmptyLatentImageNode(Node):
-    """Creates an empty latent image tensor."""
-
-    def execute(self, inputs: dict[str, Any]) -> dict[str, Any]:
-        width = self.params.get("width", 512)
-        height = self.params.get("height", 512)
-        return {
-            "latent": [[0.0] * 64] * 64,
-            "width": width,
-            "height": height,
-        }
-
-
-# Register new node types
-register_node("CheckpointLoader", CheckpointLoaderNode)
-register_node("CLIPTextEncode", CLIPTextEncodeNode)
-register_node("EmptyLatentImage", EmptyLatentImageNode)
-
-
-# ---------------------------------------------------------------------------
-# Smoke test
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    from v0_dag import WorkflowGraph
-
-    def _make_graph() -> WorkflowGraph:
-        g = WorkflowGraph()
-        g.add_node("ckpt", "CheckpointLoader", {"ckpt_name": "v1-5-pruned.safetensors"})
-        g.add_node("clip", "CLIPTextEncode", {"text": "a cat on a mat"})
-        g.add_node("latent", "EmptyLatentImage", {"width": 512, "height": 512})
-        return g
-
-    executor = CachingExecutor()
-
-    print("First run (all misses):")
-    g = _make_graph()
-    executor.run(g)
-    print(f"  hits={executor.stats['cache_hits']}, misses={executor.stats['cache_misses']}")
-    assert executor.stats["cache_misses"] == 3
-
-    print("Second run (all hits):")
-    executor.reset_stats()
-    g2 = _make_graph()
-    executor.run(g2)
-    print(f"  hits={executor.stats['cache_hits']}, misses={executor.stats['cache_misses']}")
-    assert executor.stats["cache_hits"] == 3
-
-    print("v1 smoke test passed.")
+                inputs = self.collect(node, results)
+                self.load_models(inputs)
+                self.cache[key] = call(node, inputs)
+                self.log.append(("ran", node_id))
+            keys[node_id] = key
+            results[node_id] = self.cache[key]
+        return results

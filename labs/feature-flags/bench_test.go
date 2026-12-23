@@ -1,107 +1,88 @@
-package featureflags_bench_test
+// What does a question cost, and what does a change cost?
+//
+//	go test -run '^$' -bench . -benchmem .
+package flags_bench_test
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
-	"os"
-	"path/filepath"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/pushkar1005/system-design-labs/labs/feature-flags/pkg/flags"
 )
 
-// newBenchService creates a FlagService backed by a temp file.
-func newBenchService(b *testing.B, flagList []flags.Flag) *flags.FlagService {
+var five = flags.Flag{Name: "five-rules", Rules: []flags.Rule{
+	{Users: []string{"ana", "ben", "cleo"}, On: true},
+	{Domain: "example.com", On: true},
+	{Domain: "example.org", On: true},
+	{Users: []string{"mallory"}},
+	{Percent: 20, On: true},
+}}
+
+func store(b *testing.B) *flags.Store {
 	b.Helper()
-	dir := b.TempDir()
-	path := filepath.Join(dir, "flags.json")
-	data, _ := json.Marshal(flagList)
-	os.WriteFile(path, data, 0644)
-	svc, err := flags.NewFlagService(path, "")
+	s, err := flags.Open("", time.Now)
+	if err == nil {
+		err = s.Put(five, "ana")
+	}
 	if err != nil {
-		b.Fatalf("NewFlagService: %v", err)
+		b.Fatal(err)
 	}
-	b.Cleanup(func() { svc.Close() })
-	return svc
+	b.Cleanup(func() { s.Close() })
+	return s
 }
 
-// BenchmarkEvaluateNoTargeting measures flag evaluation with no rules —
-// just a map lookup and DefaultEnabled read.
-//
-// Expected: ~15,000,000 evals/sec on M2 MacBook Pro.
-// Dominated by sync.RWMutex acquisition, not hash or rule logic.
-func BenchmarkEvaluateNoTargeting(b *testing.B) {
-	svc := newBenchService(b, []flags.Flag{
-		{Name: "fast-flag", DefaultEnabled: true},
-	})
-	ctx := flags.EvalContext{UserID: "bench-user"}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		svc.Evaluate("fast-flag", ctx)
-	}
-}
-
-// BenchmarkEvaluateFiveRules measures flag evaluation with 5 targeting rules.
-// Each evaluation walks up to 5 rules before finding a match or falling through.
-//
-// Expected: ~3,000,000 evals/sec on M2 MacBook Pro.
-// The SHA-256 hash in the percentage rule is the dominant cost.
-func BenchmarkEvaluateFiveRules(b *testing.B) {
-	svc := newBenchService(b, []flags.Flag{
-		{
-			Name:           "five-rule-flag",
-			DefaultEnabled: false,
-			Rules: []flags.Rule{
-				{Type: "user_id", Values: []string{"vip-1", "vip-2", "vip-3"}, Enabled: true},
-				{Type: "email_domain", Values: []string{"@internal.co"}, Enabled: true},
-				{Type: "email_domain", Values: []string{"@beta.co"}, Enabled: true},
-				{Type: "user_id", Values: []string{"blocked-1"}, Enabled: false},
-				{Type: "percentage", Percentage: 20, Enabled: true},
-			},
-		},
-	})
-	ctx := flags.EvalContext{UserID: "bench-user", Email: "bench@external.com"}
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		svc.Evaluate("five-rule-flag", ctx)
-	}
-}
-
-// BenchmarkEvaluateParallel measures throughput under 8-goroutine contention —
-// the production scenario for a shared service instance.
-func BenchmarkEvaluateParallel(b *testing.B) {
-	svc := newBenchService(b, []flags.Flag{
-		{Name: "parallel-flag", DefaultEnabled: true},
-	})
-	b.RunParallel(func(pb *testing.PB) {
-		ctx := flags.EvalContext{UserID: "parallel-user"}
-		for pb.Next() {
-			svc.Evaluate("parallel-flag", ctx)
+// BenchmarkOn is one question in an app: "is it on for this user?" In v1 and v2,
+// no rule before the last one fits, so the seat is worked out too.
+func BenchmarkOn(b *testing.B) {
+	server := httptest.NewServer(flags.Routes(store(b)))
+	defer server.Close()
+	user := flags.User{ID: "user-1", Email: "user-1@example.net"}
+	for _, v := range []struct {
+		name   string
+		decide func(flags.Flag, flags.User) bool
+	}{{"v0-everybody", flags.Everybody}, {"v1-five-rules", flags.For}} {
+		client := flags.NewClient(server.URL, v.decide)
+		if err := client.Refresh(context.Background()); err != nil {
+			b.Fatal(err)
 		}
-	})
+		b.Run(v.name, func(b *testing.B) {
+			for i := 0; i < b.N; i++ {
+				client.On(five.Name, user)
+			}
+		})
+		b.Run(v.name+"-all-cores", func(b *testing.B) {
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					client.On(five.Name, user)
+				}
+			})
+		})
+	}
 }
 
-// BenchmarkPercentageRolloutAccuracy verifies distribution accuracy at 50%.
-// Not a throughput benchmark — this measures correctness.
-func BenchmarkPercentageRolloutAccuracy(b *testing.B) {
-	svc := newBenchService(b, []flags.Flag{
-		{
-			Name:           "accuracy-flag",
-			DefaultEnabled: false,
-			Rules: []flags.Rule{
-				{Type: "percentage", Percentage: 50, Enabled: true},
-			},
-		},
-	})
-
-	const sampleSize = 100_000
-	enabled := 0
-	for i := 0; i < sampleSize; i++ {
-		userID := fmt.Sprintf("user-%d", i)
-		if svc.Evaluate("accuracy-flag", flags.EvalContext{UserID: userID}) {
-			enabled++
-		}
+// BenchmarkChange is one change that goes to many apps. Every app takes it
+// before the next one comes.
+func BenchmarkChange(b *testing.B) {
+	for _, apps := range []int{1, 1000} {
+		b.Run(fmt.Sprintf("apps=%d", apps), func(b *testing.B) {
+			s := store(b)
+			var lines []chan flags.Change
+			for i := 0; i < apps; i++ {
+				_, line := s.Watch()
+				lines = append(lines, line)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := s.Edit(five.Name, "ana", func(f *flags.Flag) { f.On = !f.On }); err != nil {
+					b.Fatal(err)
+				}
+				for _, line := range lines {
+					<-line
+				}
+			}
+		})
 	}
-	pct := float64(enabled) / float64(sampleSize) * 100
-	b.ReportMetric(pct, "pct_enabled")
 }

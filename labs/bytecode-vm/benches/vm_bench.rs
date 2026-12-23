@@ -1,132 +1,52 @@
-use bytecode_vm::{
-    v0,
-    v2::{fib_naive, fib_tco},
-    Value,
-};
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use std::rc::Rc;
+//! How long does a program run on each version?
 
-/// Benchmark raw arithmetic throughput: 1M ADD operations via the v0 VM.
-fn bench_arithmetic_throughput(c: &mut Criterion) {
-    let mut group = c.benchmark_group("arithmetic-throughput");
-    let n = 1_000u64;
-    group.throughput(Throughput::Elements(n));
+use criterion::{criterion_group, criterion_main, Criterion};
+use bytecode_vm::{programs, v0, v1, v2, v3, Machine, Op, Value};
 
-    group.bench_function("v0-add-loop", |b| {
-        b.iter(|| {
-            use v0::Instruction::*;
-            // countdown from n to 0 accumulating the sum
-            // Jump formula: new_ip = P + offset
-            //   JumpIfFalse(2) at P=5: target=7 (body), offset=2
-            //   Jump(10) at P=6: target=16 (exit), offset=10
-            //   Jump(-13) at P=15: target=2 (condition), offset=-13
-            let code = vec![
-                Push(Value::Int(n as i64)), // 0: count
-                Push(Value::Int(0)),         // 1: acc
-                Load(0),                     // 2: count
-                Push(Value::Int(0)),         // 3
-                Eq,                          // 4: count == 0?
-                JumpIfFalse(2),              // 5: body at 7; offset=2
-                Jump(10),                    // 6: exit at 16; offset=10
-                Load(1),                     // 7
-                Load(0),                     // 8
-                Add,                         // 9
-                Store(1),                    // 10
-                Load(0),                     // 11
-                Push(Value::Int(1)),         // 12
-                Sub,                         // 13
-                Store(0),                    // 14
-                Jump(-13),                   // 15: back to 2; offset=-13
-                Load(1),                     // 16
-                Halt,                        // 17
-            ];
-            let mut vm = v0::Vm::new(code);
-            black_box(vm.run().unwrap())
-        });
-    });
+fn run<M: Machine>(program: &[Op]) -> Value {
+    M::new(program.to_vec()).run().unwrap()
+}
 
+/// Only instructions, no calls: 11 of them for each number.
+fn a_loop(c: &mut Criterion) {
+    let program = programs::sum(1000);
+    let mut group = c.benchmark_group("sum-to-1000");
+    group.bench_function("v0", |b| b.iter(|| run::<v0::Vm>(&program)));
+    group.bench_function("v1", |b| b.iter(|| run::<v1::Vm>(&program)));
+    group.bench_function("v2", |b| b.iter(|| run::<v2::Vm>(&program)));
+    group.bench_function("v3", |b| b.iter(|| run::<v3::Vm>(&program)));
     group.finish();
 }
 
-/// Benchmark naive recursive fibonacci vs tail-recursive (loop equivalent).
-fn bench_fibonacci(c: &mut Criterion) {
-    let mut group = c.benchmark_group("fibonacci");
-
-    for n in [10u32, 20, 30] {
-        group.bench_with_input(
-            BenchmarkId::new("naive-recursive", n),
-            &n,
-            |b, &n| {
-                b.iter(|| {
-                    let (result, calls) = fib_naive(black_box(n));
-                    black_box((result, calls))
-                });
-            },
-        );
-
-        group.bench_with_input(
-            BenchmarkId::new("tail-recursive-loop", n),
-            &n,
-            |b, &n| {
-                b.iter(|| {
-                    black_box(fib_tco(black_box(n)))
-                });
-            },
-        );
-    }
-
+/// 21,891 calls. Hardly any of them is a tail call, so v3 can only lose here.
+fn many_calls(c: &mut Criterion) {
+    let program = programs::fib(20);
+    let mut group = c.benchmark_group("fib-20");
+    group.bench_function("v1", |b| b.iter(|| run::<v1::Vm>(&program)));
+    group.bench_function("v2", |b| b.iter(|| run::<v2::Vm>(&program)));
+    group.bench_function("v3", |b| b.iter(|| run::<v3::Vm>(&program)));
     group.finish();
 }
 
-/// Benchmark closure call overhead vs. plain function call.
-fn bench_closure_overhead(c: &mut Criterion) {
-    use bytecode_vm::v1::{self, Instruction::*};
-
-    let mut group = c.benchmark_group("closure-overhead");
-    group.throughput(Throughput::Elements(1));
-
-    // Closure call: invoke a closure that adds two numbers
-    group.bench_function("closure-add-two-ints", |b| {
-        let fn_code = Rc::new(vec![
-            Load(0),
-            Load(1),
-            Add,
-            Return,
-        ]);
-        b.iter(|| {
-            let code = vec![
-                Closure { code: fn_code.clone(), n_upvalues: 0 },
-                Push(Value::Int(black_box(3))),
-                Push(Value::Int(black_box(4))),
-                CallClosure(2),
-                Halt,
-            ];
-            let mut vm = v1::Vm::new(code);
-            black_box(vm.run().unwrap())
-        });
-    });
-
-    // Plain stack add (no call overhead)
-    group.bench_function("plain-stack-add", |b| {
-        b.iter(|| {
-            use v0::Instruction::*;
-            let mut vm = v0::Vm::new(vec![
-                Push(Value::Int(black_box(3))),
-                Push(Value::Int(black_box(4))),
-                Add,
-                Halt,
-            ]);
-            black_box(vm.run().unwrap())
-        });
-    });
-
+/// 201 calls, and all but the first one are tail calls: a frame for each call
+/// (v2), or one frame for all (v3).
+fn tail_calls(c: &mut Criterion) {
+    let program = programs::countdown(200);
+    let mut group = c.benchmark_group("countdown-200");
+    group.bench_function("v2", |b| b.iter(|| run::<v2::Vm>(&program)));
+    group.bench_function("v3", |b| b.iter(|| run::<v3::Vm>(&program)));
     group.finish();
 }
 
-criterion_group!(
-    benches,
-    bench_arithmetic_throughput,
-    bench_fibonacci,
-    bench_closure_overhead
-);
+/// Three calls of a function that took a variable along: a copy (v1), or a box
+/// that is shared (v2).
+fn function_values(c: &mut Criterion) {
+    let program = programs::counter();
+    let mut group = c.benchmark_group("counter-3-calls");
+    group.bench_function("v1", |b| b.iter(|| run::<v1::Vm>(&program)));
+    group.bench_function("v2", |b| b.iter(|| run::<v2::Vm>(&program)));
+    group.finish();
+}
+
+criterion_group!(benches, a_loop, many_calls, tail_calls, function_values);
 criterion_main!(benches);

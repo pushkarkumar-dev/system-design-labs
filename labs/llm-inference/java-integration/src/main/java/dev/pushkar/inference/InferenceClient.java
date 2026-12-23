@@ -1,96 +1,57 @@
 package dev.pushkar.inference;
 
-import org.springframework.http.MediaType;
+import com.fasterxml.jackson.databind.PropertyNamingStrategies.SnakeCaseStrategy;
+import com.fasterxml.jackson.databind.annotation.JsonNaming;
+import org.springframework.ai.chat.client.ChatClient;
 import org.springframework.web.client.RestClient;
-import org.springframework.web.client.RestClientException;
+import reactor.core.publisher.Flux;
+
+import java.time.Duration;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
 
 /**
- * HTTP client for the Python LLM inference engine.
- *
- * <p>Wraps the FastAPI server's {@code POST /generate} and {@code GET /stats}
- * endpoints. Kept under 60 lines of logic — retry and circuit-breaking belong
- * in higher-level services, not here.
- *
- * <p>The Spring AI ChatClient (see {@link InferenceDemoApplication}) provides a
- * higher-level abstraction for interactive use. This client is for cases where
- * you need direct control over the inference strategy or want raw stats.
+ * The texts come through Spring AI, as they would from OpenAI. Only {@link #stats()} is our own.
  */
 public class InferenceClient {
 
+    private final ChatClient chat;
     private final RestClient http;
-    private final InferenceProperties props;
 
-    public InferenceClient(InferenceProperties props) {
-        this.props = props;
-        this.http = RestClient.builder()
-                .baseUrl(props.baseUrl())
-                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
-                .build();
+    public InferenceClient(ChatClient chat, RestClient http) {
+        this.chat = chat;
+        this.http = http;
     }
 
-    /** Generate text using the configured strategy (naive / kv_cache / batched). */
-    public GenerateResponse generate(String prompt) {
-        var body = new GenerateRequest(
-                prompt,
-                props.maxTokens(),
-                props.temperature(),
-                props.strategy()
-        );
-        var resp = http.post()
-                .uri("/generate")
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(body)
-                .retrieve()
-                .body(GenerateResponse.class);
-        if (resp == null) throw new InferenceException("Server returned null on /generate");
-        return resp;
+    /**
+     * The text, piece by piece. Whoever cancels the Flux hangs up, and then the engine stops
+     * writing and gives the memory to the next one. So pass the Flux on, do not collect it first.
+     */
+    public Flux<String> stream(String prompt) {
+        return chat.prompt(prompt).stream().content();
     }
 
-    /** Fetch engine statistics (cache pages, tok/sec, etc.). */
-    public StatsResponse stats() {
-        var resp = http.get().uri("/stats").retrieve().body(StatsResponse.class);
-        if (resp == null) throw new InferenceException("Server returned null on /stats");
-        return resp;
+    /** The whole text, and how long it took until something was to be seen. */
+    public Answer ask(String prompt) {
+        long start = System.nanoTime();
+        var first = new AtomicLong();
+        String text = stream(prompt)
+                .doOnNext(piece -> first.compareAndSet(0, System.nanoTime() - start))
+                .collect(Collectors.joining())
+                .block();
+        return new Answer(text, Duration.ofNanos(first.get()), Duration.ofNanos(System.nanoTime() - start));
     }
 
-    /** Liveness check — returns true if the server is reachable and model loaded. */
-    public boolean isHealthy() {
-        try {
-            var resp = http.get().uri("/health").retrieve().body(HealthResponse.class);
-            return resp != null && resp.modelLoaded();
-        } catch (RestClientException e) {
-            return false;
-        }
+    /** What the engine is doing right now. */
+    public Stats stats() {
+        return http.get().uri("/stats").retrieve().body(Stats.class);
     }
 
-    // ── Request / response records ──────────────────────────────────────────
+    public record Answer(String text, Duration toFirstToken, Duration total) {}
 
-    record GenerateRequest(String prompt, int maxTokens, double temperature, String strategy) {}
-
-    public record GenerateResponse(
-            String text,
-            int promptTokens,
-            int generatedTokens,
-            double tokensPerSec,
-            String strategy,
-            Long kvCacheBytes
-    ) {}
-
-    public record StatsResponse(
-            double uptimeSec,
-            int activeRequests,
-            int pendingRequests,
-            double tokensPerSec,
-            double avgBatchSize,
-            int pagedCachePagesUsed,
-            int pagedCachePagesFree,
-            double pagedCacheFragmentation,
-            long kvCacheFormulaGpt21024Bytes
-    ) {}
-
-    public record HealthResponse(String status, String model, boolean modelLoaded) {}
-
-    public static class InferenceException extends RuntimeException {
-        public InferenceException(String msg) { super(msg); }
-    }
+    /** The server writes {@code tokens_written}. Without the annotation Java reads 0. Blocks: only v3 has them. */
+    @JsonNaming(SnakeCaseStrategy.class)
+    public record Stats(int waiting, int running, int slots, int slotsHeld, int slotsInUse, long passes,
+                        long tokensRead, long tokensWritten, double tokensPerSecond,
+                        Integer blocksFree, Integer preemptions) {}
 }

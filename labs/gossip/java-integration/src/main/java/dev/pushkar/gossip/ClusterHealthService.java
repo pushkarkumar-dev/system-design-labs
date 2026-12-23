@@ -1,106 +1,71 @@
 package dev.pushkar.gossip;
 
+import dev.pushkar.gossip.GossipClient.Member;
+import dev.pushkar.gossip.GossipClient.Status;
 import org.springframework.boot.actuate.health.Health;
 import org.springframework.boot.actuate.health.HealthIndicator;
 import org.springframework.scheduling.annotation.Scheduled;
-import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestClientException;
 
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * Monitors the gossip cluster and exposes its health via Spring Boot Actuator.
+ * Keeps a copy of the member list and says whether the cluster is healthy.
  *
- * <p>Polls the gossip server's {@code /members} endpoint every 30 seconds
- * (configurable via {@code gossip.poll-interval}) and caches the result.
- * The Actuator health endpoint at {@code /actuator/health} reports:
- * <ul>
- *   <li>UP if more than 50% of known members are Alive
- *   <li>DOWN otherwise (majority dead or no members known)
- * </ul>
- *
- * <p>Spring Cloud Consul uses a very similar pattern underneath its
- * {@code DiscoveryClient} implementation — this class makes that explicit.
+ * <p>When the gossip node does not answer, the old list stays: old addresses are
+ * better than none. But {@code /actuator/health} says DOWN then, because nobody
+ * knows any more whether the list is true.
  */
-@Service
 public class ClusterHealthService implements HealthIndicator {
 
     private final GossipClient client;
     private final GossipProperties props;
 
-    // Snapshot updated by the scheduler; reads need no lock (CopyOnWriteArrayList).
-    private volatile List<GossipClient.Member> lastSnapshot = List.of();
+    private volatile List<Member> members = List.of();
+    private volatile String problem = "the gossip node has not been asked yet";
 
     public ClusterHealthService(GossipClient client, GossipProperties props) {
         this.client = client;
         this.props = props;
     }
 
-    // ── Scheduled polling ─────────────────────────────────────────────────────
-
-    /**
-     * Refresh the membership snapshot from the gossip server.
-     * Runs every {@code gossip.poll-interval} (default 30 seconds).
-     */
-    @Scheduled(fixedDelayString = "#{@gossipProperties.pollIntervalMillis()}")
+    /** Runs every {@code gossip.poll-interval}. */
+    @Scheduled(fixedDelayString = "${gossip.poll-interval:PT2S}")
     public void refreshMembers() {
         try {
-            lastSnapshot = client.getMembers();
-        } catch (Exception e) {
-            // Keep the stale snapshot — health() will report DOWN.
+            members = client.getMembers();
+            problem = null;
+        } catch (RestClientException e) {
+            problem = "the gossip node does not answer: " + e.getMessage();
         }
     }
 
-    // ── Member queries ────────────────────────────────────────────────────────
-
-    /** Returns all members currently reported as Alive. */
-    public List<GossipClient.Member> getLiveMembers() {
-        return lastSnapshot.stream()
-                .filter(GossipClient.Member::isAlive)
-                .toList();
+    /** The nodes to send work to. */
+    public List<Member> getLiveMembers() {
+        return members.stream().filter(m -> m.status() == Status.ALIVE).toList();
     }
 
-    /** Returns all members currently in Suspect state. */
-    public List<GossipClient.Member> getSuspectMembers() {
-        return lastSnapshot.stream()
-                .filter(GossipClient.Member::isSuspect)
-                .toList();
+    private long count(Status status) {
+        return members.stream().filter(m -> m.status() == status).count();
     }
-
-    // ── HealthIndicator ───────────────────────────────────────────────────────
 
     /**
-     * Exposes cluster membership counts to {@code /actuator/health}.
-     *
-     * <p>UP when: {@code liveCount / memberCount > minLiveRatio} (default 0.5).
-     * DOWN when: no members known, or live ratio falls below threshold.
+     * UP when more than half of the members are alive. A node that sees fewer
+     * is most likely cut off itself, together with a few others.
      */
     @Override
     public Health health() {
-        var members = lastSnapshot;
-        int memberCount = members.size();
+        long alive = count(Status.ALIVE);
+        boolean enough = alive > members.size() * props.minLiveRatio();
 
-        if (memberCount == 0) {
-            return Health.down()
-                    .withDetail("reason", "no cluster members known")
-                    .withDetail("memberCount", 0)
-                    .build();
+        var health = problem == null && enough ? Health.up() : Health.down();
+        if (problem != null) {
+            health.withDetail("problem", problem);
         }
-
-        long liveCount    = members.stream().filter(GossipClient.Member::isAlive).count();
-        long suspectCount = members.stream().filter(GossipClient.Member::isSuspect).count();
-        long deadCount    = members.stream().filter(GossipClient.Member::isDead).count();
-
-        double liveRatio = (double) liveCount / memberCount;
-        boolean healthy  = liveRatio > props.minLiveRatio();
-
-        var builder = healthy ? Health.up() : Health.down();
-        return builder
-                .withDetail("memberCount",  memberCount)
-                .withDetail("liveCount",    liveCount)
-                .withDetail("suspectCount", suspectCount)
-                .withDetail("deadCount",    deadCount)
-                .withDetail("liveRatio",    String.format("%.0f%%", liveRatio * 100))
+        return health
+                .withDetail("alive", alive)
+                .withDetail("suspect", count(Status.SUSPECT))
+                .withDetail("dead", count(Status.DEAD))
                 .build();
     }
 }

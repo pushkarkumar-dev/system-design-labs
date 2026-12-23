@@ -1,35 +1,18 @@
 package dev.pushkar.lsm;
 
 import org.springframework.http.MediaType;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
-import org.springframework.web.client.RestClientResponseException;
 
+import java.util.List;
 import java.util.Optional;
 
 /**
- * Thin HTTP client for the Rust LSM-Tree KV server.
+ * Thin HTTP client for the Rust LSM server: put, get, delete, health.
  *
- * <p>Four operations mirror the server's REST API:
- * <ul>
- *   <li>{@link #put(String, String)}  — write a key-value pair
- *   <li>{@link #get(String)}          — read a key (Optional.empty if absent)
- *   <li>{@link #delete(String)}       — delete a key (writes a tombstone)
- *   <li>{@link #health()}             — check server liveness and L0/L1 counts
- * </ul>
- *
- * <p>Uses Spring Framework 6.1's {@link RestClient} — the modern, fluent
- * replacement for the deprecated {@code RestTemplate}. {@code RestClient}
- * throws {@link RestClientException} on non-2xx responses automatically.
- *
- * <p>Note on tombstones: the Rust LSM does not delete immediately. It writes
- * a tombstone marker that propagates to disk and is removed only during
- * compaction. From the caller's perspective, {@link #get(String)} returns
- * empty immediately after {@link #delete(String)}, but the disk space is
- * not freed until the next compaction cycle.
- *
- * <p>Hard cap: this class is ≤ 70 lines. Retry, circuit-breaking, and
- * observability belong in {@link LsmService}, not here.
+ * <p>{@link RestClient} throws a {@link RestClientException} on any answer that
+ * is not 2xx. Only "404, there is no such key" is not an error here.
  */
 public class LsmClient {
 
@@ -43,39 +26,36 @@ public class LsmClient {
     }
 
     /**
-     * Write a key-value pair to the LSM store.
-     * Write goes to the memtable — no disk I/O on the hot path.
+     * Returns when the value is on the disk.
+     *
+     * <p>When this throws, the value may be stored or not: the answer can get
+     * lost on the way. Trying again does no harm, the value stays the same.
      */
     public void put(String key, String value) {
         http.post()
                 .uri("/put")
                 .contentType(MediaType.APPLICATION_JSON)
-                .body(new PutRequest(key, value))
+                .body(new Pair(key, value))
                 .retrieve()
                 .toBodilessEntity();
     }
 
-    /**
-     * Look up a key. Returns empty if the key is absent or tombstoned.
-     *
-     * <p>The LSM read path: memtable first, then SSTables newest-first.
-     * With bloom filters (v2), absent keys skip disk I/O.
-     */
+    /** Empty when the key was never written, or when it was deleted. */
     public Optional<String> get(String key) {
         try {
-            var resp = http.get()
+            var pair = http.get()
                     .uri("/get?key={key}", key)
                     .retrieve()
-                    .body(GetResponse.class);
-            return resp != null ? Optional.of(resp.value()) : Optional.empty();
-        } catch (RestClientResponseException e) {
-            if (e.getStatusCode().value() == 404) return Optional.empty();
-            throw e;
+                    .body(Pair.class);
+            return Optional.ofNullable(pair).map(Pair::value);
+        } catch (HttpClientErrorException.NotFound e) {
+            return Optional.empty();
         }
     }
 
     /**
-     * Delete a key. Writes a tombstone; space freed on next compaction.
+     * The store writes a tombstone for the key. The old value takes up space
+     * on the disk until a merge meets both of them.
      */
     public void delete(String key) {
         http.delete()
@@ -84,28 +64,18 @@ public class LsmClient {
                 .toBodilessEntity();
     }
 
-    /** Check server liveness and LSM state. */
+    /** Throws when the store takes no more writes (status 503). */
     public HealthStatus health() {
-        var result = http.get()
+        return http.get()
                 .uri("/health")
                 .retrieve()
                 .body(HealthStatus.class);
-        if (result == null) throw new LsmException("LSM server returned null on health check");
-        return result;
     }
 
-    // ── DTO records (Java 16+) — immutable, no boilerplate ───────────────────
+    // ── What goes over the wire ─────────────────────────────────────────────
 
-    record PutRequest(String key, String value) {}
+    record Pair(String key, String value) {}
 
-    public record GetResponse(String key, String value) {}
-
-    public record HealthStatus(String status, int l0, int l1) {
-        public boolean isHealthy() { return "ok".equals(status); }
-    }
-
-    public static class LsmException extends RuntimeException {
-        public LsmException(String msg)                  { super(msg); }
-        public LsmException(String msg, Throwable cause) { super(msg, cause); }
-    }
+    /** The names of the sorted files, newest first. */
+    public record HealthStatus(String status, List<String> files) {}
 }

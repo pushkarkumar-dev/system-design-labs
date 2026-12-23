@@ -1,98 +1,65 @@
-"""
-Unified Agent class that combines all stages.
-
-Selects the appropriate backend based on the 'mode' parameter:
-  - 'react'     → v0 ReAct string-parsing loop
-  - 'function'  → v1 JSON function calling with cost guard
-  - 'async'     → v2 async parallel sandboxed tools (must be awaited)
-"""
+"""The four versions side by side: the same tools, the same model, another agent."""
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+from dataclasses import dataclass
 from typing import Any, Callable
 
-from src.v0_react import Agent as ReactAgent
-from src.v0_react import make_default_registry as make_react_registry
-from src.v1_function_call import CostGuard
-from src.v1_function_call import FunctionCallAgent
-from src.v1_function_call import StreamingCallback
-from src.v1_function_call import make_default_registry as make_fc_registry
-from src.v2_async import AgentMemory
-from src.v2_async import AsyncAgent
-from src.v2_async import default_summarizer
-from src.v2_async import make_default_async_registry
+from src import v0_react, v1_function_call, v2_async, v3_memory
+from src.meter import Meter, Stopped
+from src.tools import calculator, manual, sales, stock
+from src.v1_function_call import Tool
+
+VERSIONS = {
+    "v0": v0_react.Agent,
+    "v1": v1_function_call.Agent,
+    "v2": v2_async.Agent,
+    "v3": v3_memory.Agent,
+}
 
 
-class Agent:
-    """
-    Unified agent facade.
+def text(*names: str) -> dict[str, Any]:
+    """A JSON Schema for arguments that are all texts, and all required."""
+    return {
+        "type": "object",
+        "properties": {name: {"type": "string"} for name in names},
+        "required": list(names),
+    }
 
-    Usage::
 
-        agent = Agent(mode='react', llm_fn=my_llm)
-        answer = agent.run("What is 2 + 2?")
+SHOP = [
+    Tool(stock, text("item")),
+    Tool(sales, text("item")),
+    Tool(calculator, text("expression")),
+    Tool(manual, text("item")),
+]
 
-        agent = Agent(mode='function', llm_fn=my_llm, max_tokens=2000)
-        answer = agent.run("Search for WAL and summarise it")
 
-        agent = Agent(mode='async', llm_fn=my_llm)
-        answer = asyncio.run(agent.run_async("Search and calculate in parallel"))
-    """
+@dataclass
+class Result:
+    answer: str | None  # None when the run was stopped
+    stopped: str | None  # and why
+    meter: Meter
 
-    def __init__(
-        self,
-        mode: str = "react",
-        llm_fn: Callable[[str], str] | None = None,
-        max_steps: int = 10,
-        max_tokens: int | None = None,
-        callback: StreamingCallback | None = None,
-        memory: bool = False,
-    ) -> None:
-        self.mode = mode
-        dummy_llm: Callable[[str], str] = lambda prompt: "Final Answer: (no LLM configured)"
-        self._llm_fn = llm_fn or dummy_llm
-        self._max_steps = max_steps
-        self._max_tokens = max_tokens
-        self._callback = callback or StreamingCallback()
-        self._memory_enabled = memory
 
-        if mode == "react":
-            self._react_agent = ReactAgent(
-                tools=make_react_registry(),
-                llm_fn=self._llm_fn,
-                max_steps=max_steps,
-            )
-        elif mode == "function":
-            guard = CostGuard(max_tokens=max_tokens) if max_tokens else None
-            self._fc_agent = FunctionCallAgent(
-                tools=make_fc_registry(),
-                llm_fn=self._llm_fn,
-                cost_guard=guard,
-                callback=self._callback,
-                max_steps=max_steps,
-            )
-        elif mode == "async":
-            mem = AgentMemory(summarizer_fn=default_summarizer) if memory else None
-            self._async_agent = AsyncAgent(
-                tools=make_default_async_registry(),
-                llm_fn=self._llm_fn,
-                memory=mem,
-                max_steps=max_steps,
-            )
-        else:
-            raise ValueError(f"Unknown mode '{mode}'. Choose: react, function, async")
-
-    def run(self, query: str) -> str:
-        """Synchronous run — only valid for mode='react' and mode='function'."""
-        if self.mode == "react":
-            return self._react_agent.run(query)
-        elif self.mode == "function":
-            return self._fc_agent.run(query)
-        else:
-            raise RuntimeError("Use run_async() for mode='async'")
-
-    async def run_async(self, query: str) -> str:
-        """Async run — only valid for mode='async'."""
-        if self.mode != "async":
-            raise RuntimeError("run_async() requires mode='async'")
-        return await self._async_agent.run(query)
+def ask(
+    version: str,
+    question: str,
+    model: Callable[[str], str],
+    tools: list[Tool] = SHOP,
+    budget: int | None = None,
+    **limits: Any,
+) -> Result:
+    """Asks one version one question. Limits: max_steps, from v2 on timeout, from v3 on window and keep."""
+    meter = Meter(budget)
+    given = [tool.function for tool in tools] if version == "v0" else tools
+    agent = VERSIONS[version](given, model, meter=meter, **limits)
+    try:
+        answer = agent.run(question)
+        if inspect.isawaitable(answer):
+            answer = asyncio.run(answer)
+    except Stopped as reason:
+        return Result(None, str(reason), meter)
+    return Result(answer, None, meter)

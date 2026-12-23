@@ -1,89 +1,63 @@
-// Benchmarks for the SWIM gossip protocol.
+// What a node has to do, without the network.
 //
-// Run with:
-//
-//	go test -bench=. -benchmem -benchtime=3s ./...
-//
-// Typical results on an M2 MacBook Pro (estimated — run locally for real numbers):
-//
-//	BenchmarkGossipMerge10Nodes-10        5,000,000 ops/sec    ~200 ns/op
-//	BenchmarkGossipMerge100Nodes-10       1,200,000 ops/sec    ~830 ns/op
-//	BenchmarkPickRandomPeers-10          10,000,000 ops/sec     ~90 ns/op
-//	BenchmarkPiggybackPickEvents-10      15,000,000 ops/sec     ~65 ns/op
+//	go test -run '^$' -bench . -benchmem .
 package bench_test
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"testing"
 	"time"
 
 	"dev.pushkar/gossip/pkg/swim"
 )
 
-// findFreePort allocates one UDP port for benchmarks.
-func findFreePort(b *testing.B) string {
-	b.Helper()
-	// Use a unique port derived from the benchmark name hash to avoid conflicts.
-	// In practice, we pick a random high port. For benchmarks we use a fixed
-	// offset to keep it deterministic across runs.
-	return fmt.Sprintf("127.0.0.1:%d", 19000+b.N%1000)
-}
-
-// BenchmarkGossipMerge10Nodes measures the cost of merging a 10-node
-// membership snapshot — the hot path in v0/v1 gossip receive.
-func BenchmarkGossipMerge10Nodes(b *testing.B) {
-	benchmarkMerge(b, 10)
-}
-
-// BenchmarkGossipMerge100Nodes measures merge cost at 100 nodes.
-func BenchmarkGossipMerge100Nodes(b *testing.B) {
-	benchmarkMerge(b, 100)
-}
-
-func benchmarkMerge(b *testing.B, nodeCount int) {
-	b.Helper()
-	// Build a remote membership snapshot using NewMember helper.
-	remote := make(map[string]swim.Member, nodeCount)
-	for i := 0; i < nodeCount; i++ {
-		addr := fmt.Sprintf("10.0.0.%d:7946", i)
-		remote[addr] = swim.NewMember(addr, swim.StatusAlive, 1)
+func list(size int) []swim.Member {
+	members := make([]swim.Member, size)
+	for i := range members {
+		members[i].Addr = fmt.Sprintf("cache.%02d:7946", i)
 	}
+	return members
+}
 
-	// Create a local node (no UDP — we only test the merge path).
-	node, err := swim.NewGossipNode(fmt.Sprintf("127.0.0.1:%d", 19100+nodeCount))
+// newNode makes a node that has heard of all the others.
+func newNode(b *testing.B, version string, members []swim.Member) swim.Node {
+	send := func(string, swim.Message) {}
+	node, err := swim.New(version, "cache.999:7946", send, rand.New(rand.NewPCG(1, 1)))
 	if err != nil {
-		b.Skipf("could not create node: %v", err)
+		b.Fatal(err)
 	}
-	node.Start()
-	b.Cleanup(node.Stop)
+	node.Receive(time.Time{}, swim.Message{From: members[0].Addr, Kind: "list", News: members})
+	return node
+}
 
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for i := 0; i < b.N; i++ {
-		node.MergeMembers(remote)
+// BenchmarkReceiveList takes in the list of another node, with nothing new in it.
+// In v0 to v2 that happens six times a second.
+func BenchmarkReceiveList(b *testing.B) {
+	for _, size := range []int{10, 100, 1000} {
+		b.Run(fmt.Sprintf("v2 with %d nodes", size), func(b *testing.B) {
+			members := list(size)
+			node := newNode(b, "v2", members)
+			message := swim.Message{From: members[0].Addr, Kind: "list", News: members}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				node.Receive(time.Time{}, message)
+			}
+		})
 	}
 }
 
-// BenchmarkPiggybackPickEvents measures the cost of selecting piggybacked events.
-// This runs on every Ping send — the hot path in v2.
-func BenchmarkPiggybackPickEvents(b *testing.B) {
-	node, err := swim.NewPiggybackNode(fmt.Sprintf("127.0.0.1:%d", 19200))
-	if err != nil {
-		b.Skipf("could not create node: %v", err)
-	}
-	node.Start()
-	b.Cleanup(node.Stop)
-
-	// Seed the event queue.
-	for i := 0; i < 8; i++ {
-		node.InjectDead(fmt.Sprintf("10.0.0.%d:7946", i))
-	}
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for i := 0; i < b.N; i++ {
-		node.PickEvents()
+// BenchmarkAnswerPing is what a node of v3 does all the time instead.
+func BenchmarkAnswerPing(b *testing.B) {
+	for _, size := range []int{10, 100, 1000} {
+		b.Run(fmt.Sprintf("v3 with %d nodes", size), func(b *testing.B) {
+			members := list(size)
+			node := newNode(b, "v3", members)
+			ping := swim.Message{From: members[0].Addr, Kind: "ping", Seq: 1}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				node.Receive(time.Time{}, ping)
+			}
+		})
 	}
 }

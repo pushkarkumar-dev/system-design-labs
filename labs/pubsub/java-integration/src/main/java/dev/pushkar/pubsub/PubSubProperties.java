@@ -1,27 +1,16 @@
 package dev.pushkar.pubsub;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
 
 /**
- * Configuration properties for the pubsub broker client.
+ * The settings under {@code pubsub} in {@code application.yml}.
  *
- * <p>Set in {@code application.properties}:
- * <pre>
- *   pubsub.broker-url=http://localhost:8080
- * </pre>
+ * @param brokerUrl   where the Go server listens
+ * @param waitSeconds how long a subscriber waits for a message, 20 at most
  */
-@ConfigurationProperties(prefix = "pubsub")
-public class PubSubProperties {
-
-    /** Base URL of the pubsub Go broker. */
-    private String brokerUrl = "http://localhost:8080";
-
-    /** Default pull timeout in milliseconds (0 = non-blocking). */
-    private int pullTimeoutMs = 0;
-
-    public String getBrokerUrl() { return brokerUrl; }
-    public void setBrokerUrl(String brokerUrl) { this.brokerUrl = brokerUrl; }
-
-    public int getPullTimeoutMs() { return pullTimeoutMs; }
-    public void setPullTimeoutMs(int pullTimeoutMs) { this.pullTimeoutMs = pullTimeoutMs; }
-}
+@ConfigurationProperties("pubsub")
+public record PubSubProperties(
+        @DefaultValue("http://localhost:8080") String brokerUrl,
+        @DefaultValue("1") int waitSeconds
+) {}

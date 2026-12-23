@@ -2,40 +2,22 @@ package dev.pushkar.lock;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
+import java.time.Duration;
+
 /**
- * Configuration properties for the distributed lock client.
+ * The settings under {@code dist-lock.*}.
  *
- * <p>Example {@code application.yml}:
- * <pre>{@code
- * dist-lock:
- *   service-url: http://localhost:8080
- *   default-ttl-ms: 5000
- *   retry-attempts: 3
- *   retry-delay-ms: 100
- * }</pre>
+ * @param serviceUrl    where the Go server is
+ * @param defaultTtl    how long a lock lasts when the caller does not say it
+ * @param retryAttempts how often to ask for a lock that somebody else has
+ * @param retryDelay    how long to wait before asking again
  */
 @ConfigurationProperties(prefix = "dist-lock")
-public class LockProperties {
-
-    /** Base URL of the Go lock server. */
-    private String serviceUrl = "http://localhost:8080";
-
-    /** Default lock TTL in milliseconds (used when the annotation does not specify ttlMs). */
-    private long defaultTtlMs = 5_000L;
-
-    /** Maximum number of acquire attempts before throwing {@link IllegalStateException}. */
-    private int retryAttempts = 3;
-
-    /** Delay between retry attempts in milliseconds. */
-    private long retryDelayMs = 100L;
-
-    public String serviceUrl() { return serviceUrl; }
-    public long defaultTtlMs() { return defaultTtlMs; }
-    public int retryAttempts() { return retryAttempts; }
-    public long retryDelayMs() { return retryDelayMs; }
-
-    public void setServiceUrl(String serviceUrl) { this.serviceUrl = serviceUrl; }
-    public void setDefaultTtlMs(long defaultTtlMs) { this.defaultTtlMs = defaultTtlMs; }
-    public void setRetryAttempts(int retryAttempts) { this.retryAttempts = retryAttempts; }
-    public void setRetryDelayMs(long retryDelayMs) { this.retryDelayMs = retryDelayMs; }
+public record LockProperties(String serviceUrl, Duration defaultTtl, Integer retryAttempts, Duration retryDelay) {
+    public LockProperties {
+        if (serviceUrl == null || serviceUrl.isBlank()) serviceUrl = "http://localhost:8080";
+        if (defaultTtl == null) defaultTtl = Duration.ofSeconds(5);
+        if (retryAttempts == null) retryAttempts = 30;
+        if (retryDelay == null) retryDelay = Duration.ofMillis(200);
+    }
 }

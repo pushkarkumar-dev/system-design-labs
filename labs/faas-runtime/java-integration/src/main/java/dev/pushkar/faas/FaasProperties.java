@@ -1,29 +1,17 @@
 package dev.pushkar.faas;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
+
+import java.time.Duration;
 
 /**
- * Typed configuration for the FaaS client.
- *
- * Bind from application.yml:
- * <pre>
- * faas:
- *   base-url: http://localhost:8080
- *   default-timeout-seconds: 30
- * </pre>
+ * @param baseUrl where this lab's server is
+ * @param timeout how long to wait for an answer. It has to be longer than the
+ *                timeout of the function, or this side gives up first
  */
 @ConfigurationProperties(prefix = "faas")
-public class FaasProperties {
-
-    /** Base URL of the FaaS runtime HTTP server. */
-    private String baseUrl = "http://localhost:8080";
-
-    /** Default invocation timeout in seconds. */
-    private int defaultTimeoutSeconds = 30;
-
-    public String getBaseUrl() { return baseUrl; }
-    public void setBaseUrl(String baseUrl) { this.baseUrl = baseUrl; }
-
-    public int getDefaultTimeoutSeconds() { return defaultTimeoutSeconds; }
-    public void setDefaultTimeoutSeconds(int s) { this.defaultTimeoutSeconds = s; }
-}
+public record FaasProperties(
+        @DefaultValue("http://localhost:8080") String baseUrl,
+        @DefaultValue("5s") Duration timeout
+) {}

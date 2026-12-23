@@ -1,27 +1,24 @@
 package dev.pushkar.inference;
 
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
+import org.springframework.web.client.RestClient;
 
 /**
- * Spring auto-configuration for the LLM inference integration.
- *
- * <p>Creates and wires:
- * <ul>
- *   <li>{@link InferenceClient} — raw HTTP client for the Python FastAPI server
- * </ul>
- *
- * <p>The Spring AI {@code ChatClient} bean is auto-configured by
- * {@code spring-ai-openai-spring-boot-starter} from {@code application.yml}.
- * See {@link InferenceDemoApplication} for how it's used.
+ * An application with this module on the classpath can inject {@link InferenceClient}.
+ * Spring Boot finds this class through the file
+ * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}.
  */
-@Configuration
+@AutoConfiguration
 @EnableConfigurationProperties(InferenceProperties.class)
 public class InferenceAutoConfiguration {
 
     @Bean
-    public InferenceClient inferenceClient(InferenceProperties props) {
-        return new InferenceClient(props);
+    @ConditionalOnMissingBean
+    public InferenceClient inferenceClient(ChatClient.Builder chat, RestClient.Builder http, InferenceProperties props) {
+        return new InferenceClient(chat.build(), http.baseUrl(props.baseUrl()).build());
     }
 }

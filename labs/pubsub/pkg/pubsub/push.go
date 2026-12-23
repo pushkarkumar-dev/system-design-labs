@@ -2,120 +2,59 @@ package pubsub
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
-	"sync/atomic"
-	"time"
 )
 
-// ── Push subscriptions (v2) ───────────────────────────────────────────────────
+// Push is a worker that sends the messages of an inbox somewhere. The status
+// of the answer says what to do next. It is the rule of SNS: after a 5xx or a
+// 429 it is worth another try. A 404 will be a 404 the next time too.
 //
-// A push subscription has the broker deliver messages to the subscriber's HTTP
-// endpoint via POST. The broker expects an HTTP 200 response to acknowledge
-// delivery. Any non-200 response triggers a retry with exponential backoff
-// (same schedule as v1 async retry: 1s, 2s, 4s, max 3 retries).
-//
-// This mirrors Google Cloud Pub/Sub push subscriptions and AWS SNS HTTP
-// endpoints. The trade-off vs. pull:
-//   - Push: lower latency (broker drives delivery), but subscriber must be
-//     reachable over HTTP, and slow subscribers create back-pressure on the
-//     broker's goroutines.
-//   - Pull: subscriber controls rate, works behind NAT, better for batching.
-//
-// Wire format: POST to webhookURL with body:
-//   {"id":"<msgID>","topic":"<topic>","body":"<base64>","attributes":{...},"publishedAt":"<RFC3339>"}
-
-// pushPayload is the JSON body sent to push subscribers.
-type pushPayload struct {
-	ID          string            `json:"id"`
-	Topic       string            `json:"topic"`
-	Body        []byte            `json:"body"` // base64-encoded by json.Marshal
-	Attributes  map[string]string `json:"attributes"`
-	PublishedAt time.Time         `json:"publishedAt"`
-}
-
-// pushLoop is the goroutine that drives push delivery for a Push subscription.
-// It reads from sub.ch (messages are placed there by deliverAsync) and POSTs
-// each message to sub.WebhookURL.
-func (sub *Subscription) pushLoop() {
-	defer sub.wg.Done()
-
-	client := &http.Client{Timeout: 10 * time.Second}
-
+// Two pushes on one inbox are two workers.
+func Push(ctx context.Context, in *Inbox, post func(context.Context, Message) (status int)) {
 	for {
-		select {
-		case <-sub.stopCh:
-			return
-		case msg, ok := <-sub.ch:
-			if !ok {
-				return
-			}
-			sub.pushWithRetry(client, msg)
-		}
-	}
-}
-
-// pushWithRetry attempts to POST msg to the subscriber's webhook URL.
-// On non-200 response, retries with exponential backoff (max 3 retries).
-// After all retries exhausted, publishes to the DLQ topic.
-func (sub *Subscription) pushWithRetry(client *http.Client, msg Message) {
-	payload := pushPayload{
-		ID:          msg.ID,
-		Topic:       msg.Topic,
-		Body:        msg.Body,
-		Attributes:  msg.Attributes,
-		PublishedAt: msg.PublishedAt,
-	}
-
-	data, err := json.Marshal(payload)
-	if err != nil {
-		atomic.AddInt64(&sub.stats.DLQ, 1)
-		return
-	}
-
-	for attempt := 0; attempt <= maxRetries; attempt++ {
-		if attempt > 0 {
-			atomic.AddInt64(&sub.stats.Retried, 1)
-			delay := retryDelays[attempt-1]
-			select {
-			case <-sub.stopCh:
-				return
-			case <-time.After(delay):
-			}
-		}
-
-		if postToWebhook(client, sub.WebhookURL, data) {
-			atomic.AddInt64(&sub.stats.Delivered, 1)
+		m, ok := in.Wait(ctx)
+		if !ok {
 			return
 		}
-	}
-
-	// All retries exhausted.
-	atomic.AddInt64(&sub.stats.DLQ, 1)
-	if sub.broker != nil {
-		dlqTopic := sub.Topic + "-dlq"
-		_, _ = sub.broker.Publish(dlqTopic, msg.Body, msg.Attributes)
+		switch status := post(ctx, m); {
+		case status >= 200 && status <= 299:
+			in.Ack(m)
+		case status >= 500, status == http.StatusTooManyRequests, status == noAnswer:
+			in.Retry(m)
+		default:
+			in.GiveUp(m)
+		}
 	}
 }
 
-// postToWebhook sends a POST request to url with the given JSON body.
-// Returns true on HTTP 200, false on any error or non-200 status.
-func postToWebhook(client *http.Client, url string, body []byte) bool {
-	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
-}
+const noAnswer = 0
 
-// RegisterPushSubscription is a convenience wrapper that creates a push
-// subscription and returns it. The push goroutine is started automatically.
-func (b *Broker) RegisterPushSubscription(topic, webhookURL string, filter MessageFilter) (*Subscription, error) {
-	if webhookURL == "" {
-		return nil, fmt.Errorf("webhookURL must be non-empty for push subscriptions")
+// Webhook posts a message to a web address as JSON. It has to be faster than
+// the time that a worker has for its answer.
+func Webhook(url string) func(context.Context, Message) int {
+	client := &http.Client{
+		Timeout: answerTime / 2,
+		// Following a redirect can turn a POST into a GET, and the message
+		// would be lost with a friendly 200.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	sub := b.SubscribeWithOptions(topic, filter, Drop, Push, webhookURL)
-	return sub, nil
+	return func(ctx context.Context, m Message) int {
+		body, err := json.Marshal(m)
+		if err != nil {
+			return noAnswer
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			return noAnswer
+		}
+		req.Header.Set("Content-Type", "application/json")
+		res, err := client.Do(req)
+		if err != nil {
+			return noAnswer
+		}
+		res.Body.Close()
+		return res.StatusCode
+	}
 }

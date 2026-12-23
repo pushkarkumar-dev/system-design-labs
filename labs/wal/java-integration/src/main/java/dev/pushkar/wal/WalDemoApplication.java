@@ -6,12 +6,12 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
 
 /**
- * Demo Spring Boot application that exercises the WAL integration.
+ * A small application that writes to the log and reads it back.
  *
- * Start the Rust WAL server first:
- *   cargo run --bin wal-server -- --path /tmp/demo.log --port 8080
+ * Start the Rust server first, in labs/wal:
+ *   cargo run --release -- --path demo.log
  *
- * Then run this:
+ * Then run this, in labs/wal/java-integration:
  *   mvn spring-boot:run
  */
 @SpringBootApplication
@@ -24,30 +24,19 @@ public class WalDemoApplication {
     @Bean
     CommandLineRunner demo(WalService wal) {
         return args -> {
-            System.out.println("=== WAL Spring Integration Demo ===\n");
+            System.out.println("health: " + wal.health().getStatus());
 
-            // Health check
-            System.out.println("WAL health: " + (wal.health().getStatus()));
-
-            // Append some entries (simulates an event-sourced order service)
             long o1 = wal.append("order:created:id=1001:user=42:total=149.99");
             long o2 = wal.append("order:paid:id=1001:method=card:ref=txn_abc");
             long o3 = wal.append("order:shipped:id=1001:carrier=UPS:tracking=1Z999");
 
-            System.out.printf("Appended 3 entries at offsets: %d, %d, %d%n", o1, o2, o3);
-            System.out.printf("Cache hit rate: %.1f%%%n%n", wal.cacheHitRate() * 100);
+            System.out.printf("three records, offsets %d, %d, %d%n", o1, o2, o3);
 
-            // Read back (from cache — these were just written)
-            System.out.println("Read back from cache:");
-            System.out.println("  [" + o1 + "] " + wal.get(o1));
-            System.out.println("  [" + o2 + "] " + wal.get(o2));
+            System.out.println("read back " + o2 + ": " + wal.get(o2));
+            System.out.println("reads from the cache: " + wal.cacheHits());
 
-            // Replay from the beginning (simulates crash recovery)
-            System.out.println("\nReplay from offset 0 (crash recovery simulation):");
-            var history = wal.replaySince(0);
-            history.forEach(entry -> System.out.println("  " + entry));
-
-            System.out.printf("%nDone. Cache hit rate after reads: %.1f%%%n", wal.cacheHitRate() * 100);
+            System.out.println("everything in the log:");
+            wal.replaySince(0).forEach(entry -> System.out.println("  " + entry));
         };
     }
 }

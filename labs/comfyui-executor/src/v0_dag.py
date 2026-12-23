@@ -1,232 +1,101 @@
-"""
-v0_dag.py — DAG executor with topological scheduling (Kahn's algorithm).
+"""v0: run the nodes in the right order.
 
-Nodes are pure functions: same inputs always produce same outputs.
-Edges are data channels between node outputs and inputs.
+A workflow is a graph. Every node is a function, and a wire brings an output of
+one node to an input of another one: "model": ["4", 0] is the first output of node
+"4". So a node has to wait until all the nodes before it are done.
+
+What is still wrong: nothing is kept. Change only the seed, and all seven nodes run
+again. The same 6.9 GB come from the disk, and the same text goes through the text
+encoder. v1 solves that.
 """
+
 from __future__ import annotations
 
-import dataclasses
-from collections import defaultdict, deque
-from typing import Any
+from collections import defaultdict
+from inspect import signature
+
+from .gpu import Gpu
+from .nodes import NODES, Model
+
+Workflow = dict[str, dict]
 
 
-# ---------------------------------------------------------------------------
-# Node base class
-# ---------------------------------------------------------------------------
-
-class Node:
-    """Base class for all workflow nodes."""
-
-    def __init__(self, node_id: str, node_type: str, params: dict[str, Any]) -> None:
-        self.node_id = node_id
-        self.node_type = node_type
-        self.params = params
-
-    def execute(self, inputs: dict[str, Any]) -> dict[str, Any]:
-        """Execute the node with the given inputs. Must return a dict of outputs."""
-        raise NotImplementedError(f"{self.__class__.__name__}.execute() not implemented")
-
-    def __repr__(self) -> str:
-        return f"{self.__class__.__name__}(id={self.node_id!r}, type={self.node_type!r})"
+def is_link(value) -> bool:
+    """["4", 0]: a wire from the first output of node "4". All other values are settings."""
+    return isinstance(value, list) and [type(v) for v in value] == [str, int]
 
 
-# ---------------------------------------------------------------------------
-# Edge descriptor
-# ---------------------------------------------------------------------------
-
-@dataclasses.dataclass
-class Edge:
-    """Describes a data channel from one node output to another node input."""
-    src_id: str       # source node id
-    src_key: str      # output key of the source node
-    dst_id: str       # destination node id
-    dst_key: str      # input key of the destination node
+def sources(node: dict) -> set[str]:
+    """The nodes that this node waits for."""
+    return {v[0] for v in node["inputs"].values() if is_link(v)}
 
 
-# ---------------------------------------------------------------------------
-# WorkflowGraph
-# ---------------------------------------------------------------------------
-
-class WorkflowGraph:
-    """Container for nodes and edges; drives execution."""
-
-    def __init__(self) -> None:
-        self._nodes: dict[str, Node] = {}
-        self._edges: list[Edge] = []
-        self.results: dict[str, dict[str, Any]] = {}   # node_id -> output dict
-
-    # -- Graph building ------------------------------------------------------
-
-    def add_node(self, node_id: str, node_type: str, params: dict[str, Any]) -> None:
-        if node_id in self._nodes:
-            raise ValueError(f"Duplicate node id: {node_id!r}")
-        cls = _NODE_REGISTRY.get(node_type)
-        if cls is None:
-            raise ValueError(f"Unknown node_type: {node_type!r}")
-        self._nodes[node_id] = cls(node_id, node_type, params)
-
-    def add_edge(
-        self,
-        src_id: str,
-        src_key: str,
-        dst_id: str,
-        dst_key: str,
-    ) -> None:
-        if src_id not in self._nodes:
-            raise ValueError(f"Source node not found: {src_id!r}")
-        if dst_id not in self._nodes:
-            raise ValueError(f"Destination node not found: {dst_id!r}")
-        self._edges.append(Edge(src_id, src_key, dst_id, dst_key))
-
-    # -- Topological sort (Kahn's algorithm) ---------------------------------
-
-    def topological_order(self) -> list[str]:
-        """Return node ids in a valid execution order (Kahn's algorithm).
-
-        Raises ValueError if the graph contains a cycle.
-        """
-        # Build in-degree and adjacency
-        in_degree: dict[str, int] = {nid: 0 for nid in self._nodes}
-        adj: dict[str, list[str]] = defaultdict(list)
-
-        for edge in self._edges:
-            adj[edge.src_id].append(edge.dst_id)
-            in_degree[edge.dst_id] += 1
-
-        # Start with nodes that have no predecessors
-        queue: deque[str] = deque(
-            nid for nid, deg in in_degree.items() if deg == 0
-        )
-
-        order: list[str] = []
-        while queue:
-            nid = queue.popleft()
-            order.append(nid)
-            for successor in adj[nid]:
-                in_degree[successor] -= 1
-                if in_degree[successor] == 0:
-                    queue.append(successor)
-
-        if len(order) != len(self._nodes):
-            raise ValueError(
-                "WorkflowGraph contains a cycle — topological sort failed. "
-                f"Processed {len(order)}/{len(self._nodes)} nodes."
-            )
-        return order
-
-    # -- Adjacency helpers (used by caching executor) ------------------------
-
-    def successors(self, node_id: str) -> list[str]:
-        """Return ids of all nodes that receive data directly from node_id."""
-        return [e.dst_id for e in self._edges if e.src_id == node_id]
-
-    def get_node(self, node_id: str) -> Node:
-        return self._nodes[node_id]
-
-    def all_node_ids(self) -> list[str]:
-        return list(self._nodes.keys())
+def in_order(workflow: Workflow) -> list[str]:
+    """Kahn's algorithm. A node is ready when nothing is missing any more."""
+    missing, after = {}, defaultdict(list)
+    for node_id, node in workflow.items():
+        missing[node_id] = len(sources(node))
+        for source in sources(node):
+            after[source].append(node_id)
+    ready = [n for n in missing if missing[n] == 0]
+    for node_id in ready:  # the list grows on the way
+        for waiting in after[node_id]:
+            missing[waiting] -= 1
+            if missing[waiting] == 0:
+                ready.append(waiting)
+    if len(ready) < len(workflow):
+        stuck = [n for n in missing if missing[n] > 0]
+        raise ValueError(f"nodes {stuck} never get all their inputs")
+    return ready
 
 
-# ---------------------------------------------------------------------------
-# Executor
-# ---------------------------------------------------------------------------
+class Executor:
+    def __init__(self, vram_mb: int = 12_000) -> None:
+        self.log: list[tuple] = []  # what happened in the last run, in this order
+        self.gpu = Gpu(vram_mb, self.log)
 
-def execute_workflow(graph: WorkflowGraph) -> dict[str, dict[str, Any]]:
-    """Execute all nodes in topological order, passing outputs as inputs downstream.
+    def run(self, workflow: Workflow) -> dict[str, tuple]:
+        """The outputs of every node."""
+        self.log.clear()
+        self.gpu.models.clear()
+        results = {}
+        for node_id in in_order(workflow):
+            node = workflow[node_id]
+            inputs = self.collect(node, results)
+            self.load_models(inputs)
+            results[node_id] = call(node, inputs)
+            self.log.append(("ran", node_id))
+        return results
 
-    Returns the results dict (node_id -> output dict).
-    """
-    order = graph.topological_order()
-    graph.results.clear()
+    def collect(self, node: dict, results: dict[str, tuple]) -> dict:
+        """The settings as they are, and what the wires bring."""
+        inputs = {}
+        for name, value in node["inputs"].items():
+            if is_link(value):
+                source, output = value
+                value = results[source][output]
+            inputs[name] = value
+        return inputs
 
-    for nid in order:
-        node = graph.get_node(nid)
-        # Collect inputs from upstream nodes
-        inputs: dict[str, Any] = {}
-        for edge in graph._edges:
-            if edge.dst_id == nid:
-                upstream_result = graph.results.get(edge.src_id, {})
-                inputs[edge.dst_key] = upstream_result.get(edge.src_key)
-
-        output = node.execute(inputs)
-        graph.results[nid] = output
-
-    return graph.results
-
-
-# ---------------------------------------------------------------------------
-# Concrete node implementations
-# ---------------------------------------------------------------------------
-
-class LoadTextNode(Node):
-    """Loads a text string from params."""
-
-    def execute(self, inputs: dict[str, Any]) -> dict[str, Any]:
-        text = self.params.get("text", "")
-        return {"text": text}
+    def load_models(self, inputs: dict) -> None:
+        """A node can only use a model that is in the memory of the GPU."""
+        for value in inputs.values():
+            if isinstance(value, Model):
+                self.gpu.use(value)
 
 
-class ToUpperCaseNode(Node):
-    """Converts input text to uppercase."""
-
-    def execute(self, inputs: dict[str, Any]) -> dict[str, Any]:
-        text = inputs.get("text", "")
-        return {"text": text.upper()}
+def call(node: dict, inputs: dict) -> tuple:
+    return NODES[node["class_type"]](**inputs)
 
 
-class ConcatTextNode(Node):
-    """Concatenates two text inputs."""
-
-    def execute(self, inputs: dict[str, Any]) -> dict[str, Any]:
-        a = inputs.get("text_a", "")
-        b = inputs.get("text_b", "")
-        separator = self.params.get("separator", " ")
-        return {"text": f"{a}{separator}{b}"}
-
-
-class SaveResultNode(Node):
-    """Terminal node — stores its input as the workflow output."""
-
-    def execute(self, inputs: dict[str, Any]) -> dict[str, Any]:
-        return dict(inputs)  # pass-through; caller reads graph.results[node_id]
-
-
-# ---------------------------------------------------------------------------
-# Node registry
-# ---------------------------------------------------------------------------
-
-_NODE_REGISTRY: dict[str, type[Node]] = {
-    "LoadText": LoadTextNode,
-    "ToUpperCase": ToUpperCaseNode,
-    "ConcatText": ConcatTextNode,
-    "SaveResult": SaveResultNode,
-}
-
-
-def register_node(node_type: str, cls: type[Node]) -> None:
-    """Register a custom node type."""
-    _NODE_REGISTRY[node_type] = cls
-
-
-# ---------------------------------------------------------------------------
-# Quick smoke test
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    g = WorkflowGraph()
-    g.add_node("n0", "LoadText", {"text": "hello"})
-    g.add_node("n1", "LoadText", {"text": "world"})
-    g.add_node("n2", "ConcatText", {"separator": ", "})
-    g.add_node("n3", "ToUpperCase", {})
-    g.add_node("n4", "SaveResult", {})
-
-    g.add_edge("n0", "text", "n2", "text_a")
-    g.add_edge("n1", "text", "n2", "text_b")
-    g.add_edge("n2", "text", "n3", "text")
-    g.add_edge("n3", "text", "n4", "text")
-
-    results = execute_workflow(g)
-    print("Results:", results)
-    assert results["n4"]["text"] == "HELLO, WORLD"
-    print("v0 smoke test passed.")
+def check(workflow: Workflow) -> None:
+    """Find out what is wrong with a workflow before anything runs."""
+    for node_id, node in workflow.items():
+        kind = node["class_type"]
+        if kind not in NODES:
+            raise ValueError(f"node {node_id}: there is no {kind}")
+        try:
+            signature(NODES[kind]).bind(**node["inputs"])
+        except TypeError as error:
+            raise ValueError(f"node {node_id} ({kind}): {error}") from None
+    in_order(workflow)

@@ -1,31 +1,23 @@
 package dev.pushkar.ratelimit;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
+
+import java.time.Duration;
+import java.util.Map;
 
 /**
- * Configuration properties for the rate limiter integration.
+ * The settings under {@code rate-limiter} in {@code application.yml}.
  *
- * <p>Bound from {@code application.yml} under the {@code rate-limiter} prefix:
- * <pre>
- * rate-limiter:
- *   service-url: http://localhost:8080
- *   default-tier: free
- *   enabled: true
- * </pre>
- *
- * <p>Setting {@code enabled: false} is useful for local development where
- * the Go rate limiter service is not running. When disabled, the interceptor
- * always passes requests through.
+ * @param serviceUrl where the Go server is
+ * @param timeout    how long a request waits for its answer
+ * @param apiKeys    the API keys that we gave out, and the tier of each one
+ * @param enabled    false switches the limiter off
  */
 @ConfigurationProperties("rate-limiter")
 public record RateLimiterProperties(
-    String serviceUrl,
-    String defaultTier,
-    boolean enabled
-) {
-    /** Defaults: point at the Go demo server, free tier, enabled. */
-    public RateLimiterProperties {
-        if (serviceUrl == null) serviceUrl = "http://localhost:8080";
-        if (defaultTier == null) defaultTier = "free";
-    }
-}
+        @DefaultValue("http://localhost:8080") String serviceUrl,
+        @DefaultValue("200ms") Duration timeout,
+        @DefaultValue Map<String, String> apiKeys,
+        @DefaultValue("true") boolean enabled
+) {}

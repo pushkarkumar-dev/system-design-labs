@@ -1,167 +1,116 @@
-# server.py — FastAPI server for speculative decoding.
-#
-# Exposes:
-#   POST /generate  — generate tokens using speculative decoding
-#   GET  /stats     — aggregate speedup statistics
-#   GET  /health    — liveness check
-#
-# The server maintains a global BatchedSpeculativeDecoder and AcceptanceMetrics
-# so statistics accumulate across requests.
+"""POST /generate, GET /stats, GET /health.
+
+The models are the small tables of models.py. So `time` and `speedup` are
+counted (calls, and what a call costs), not measured with a clock.
+
+Start it in labs/speculative-decoding:  uvicorn src.server:app --port 8000
+"""
 
 from __future__ import annotations
 
-import time
-from contextlib import asynccontextmanager
-from typing import Literal, Optional
+from threading import Lock
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from .models import MockSkewedModel, MockHighAcceptanceModel, VOCAB_SIZE
-from .v0_basic import AcceptanceRate
-from .v1_batched import BatchedSpeculativeDecoder, SpeedupStats
-from .v2_tree import AcceptanceMetrics
+from .decoder import write
+from .models import END, WORDS, Dice, at_temperature, big_model, decode, encode, small_model
+from .speedup import Costs
 
-# ---------------------------------------------------------------------------
-# Global state
-# ---------------------------------------------------------------------------
+app = FastAPI(title="Speculative decoding")
 
-_decoder: Optional[BatchedSpeculativeDecoder] = None
-_global_stats = SpeedupStats()
-_metrics = AcceptanceMetrics()
-_start_time: float = 0.0
+BIG = big_model()
 
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    global _decoder, _start_time
-    target = MockSkewedModel(concentration=0.3, seed=42)
-    draft = MockHighAcceptanceModel(target, epsilon=0.18)
-    _decoder = BatchedSpeculativeDecoder(
-        draft_model=draft, target_model=target, K=5, batch_size=4
-    )
-    _start_time = time.time()
-    yield
-
-
-app = FastAPI(
-    title="Speculative Decoding Lab",
-    description="Lab #57 — Build Your Own Speculative Decoding",
-    version="0.1.0",
-    lifespan=lifespan,
-)
-
-
-# ---------------------------------------------------------------------------
-# Request / response schemas
-# ---------------------------------------------------------------------------
+# FastAPI runs requests in several threads, and all of them add to these.
+_lock = Lock()
+_totals = {"requests": 0, "tokens": 0, "target_calls": 0, "draft_calls": 0, "guessed": 0, "kept": 0}
 
 
 class GenerateRequest(BaseModel):
-    prompt_tokens: list[int] = Field(
-        default=[1, 2, 3, 4, 5],
-        description="Token IDs to use as the prompt (from a 0-255 vocabulary).",
-    )
-    max_tokens: int = Field(default=20, ge=1, le=200)
-    K: int = Field(default=5, ge=1, le=20, description="Speculation width")
+    prompt: str = "the cat"
+    version: Literal["v0", "v1", "v2", "v3"] = "v2"
+    max_tokens: int = Field(default=40, ge=1, le=500)
+    seed: int = 0
+    temperature: float = Field(default=1.0, ge=0, le=2)
+    K: int = Field(default=5, ge=0, le=20, description="guesses per call, v1 only")
+    knows: float = Field(default=0.7, ge=0, le=1, description="1: the draft is a perfect copy")
+    draft_cost: float = Field(default=0.2, ge=0, le=2, description="one call, the target is 1")
+    batch: int = Field(default=1, ge=1, le=10_000, description="requests served together")
 
 
 class GenerateResponse(BaseModel):
-    generated_tokens: list[int]
-    tokens_generated: int
+    text: str
+    tokens: int
     target_calls: int
-    acceptance_rate: float
-    speedup_vs_standard: float
-    time_sec: float
+    draft_calls: int
+    guessed: int
+    kept: int
+    time: float
+    speedup: float
 
 
 class StatsResponse(BaseModel):
-    uptime_sec: float
-    total_tokens_generated: int
-    total_draft_tokens_proposed: int
-    total_target_calls: int
-    acceptance_rate: float
-    speedup_vs_standard: float
-    mean_accepted_per_step: float
-    p95_accepted_per_step: float
-    target_calls_per_1k_tokens: float
+    requests: int
+    tokens: int
+    target_calls: int
+    draft_calls: int
+    guessed: int
+    kept: int
+    tokens_per_call: float
 
 
 class HealthResponse(BaseModel):
     status: str
-    model_loaded: bool
-    vocab_size: int
+    words: list[str]
 
 
-# ---------------------------------------------------------------------------
-# Endpoints
-# ---------------------------------------------------------------------------
+@app.post("/generate")
+def generate(request: GenerateRequest) -> GenerateResponse:
+    try:
+        prompt = encode(request.prompt)
+        run = write(
+            request.version,
+            prompt,
+            draft=at_temperature(small_model(BIG, request.knows), request.temperature),
+            target=at_temperature(BIG, request.temperature),
+            dice=Dice(request.seed),
+            K=request.K,
+            costs=Costs(draft=request.draft_cost, batch=request.batch),
+            length=request.max_tokens,
+            end=END,
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
-
-@app.post("/generate", response_model=GenerateResponse)
-async def generate(req: GenerateRequest) -> GenerateResponse:
-    global _global_stats, _metrics
-
-    if _decoder is None:
-        raise HTTPException(status_code=503, detail="Decoder not initialized")
-
-    for token in req.prompt_tokens:
-        if token < 0 or token >= VOCAB_SIZE:
-            raise HTTPException(
-                status_code=422,
-                detail=f"Token {token} out of range [0, {VOCAB_SIZE})",
-            )
-
-    _decoder.K = req.K
-    generated, step_stats = _decoder.decode_single(
-        req.prompt_tokens, max_tokens=req.max_tokens
-    )
-
-    # Accumulate global stats
-    _global_stats = SpeedupStats(
-        tokens_generated=_global_stats.tokens_generated + step_stats.tokens_generated,
-        draft_tokens_proposed=_global_stats.draft_tokens_proposed + step_stats.draft_tokens_proposed,
-        draft_tokens_accepted=_global_stats.draft_tokens_accepted + step_stats.draft_tokens_accepted,
-        target_calls=_global_stats.target_calls + step_stats.target_calls,
-        sequence_steps=_global_stats.sequence_steps + step_stats.sequence_steps,
-        total_time_sec=_global_stats.total_time_sec + step_stats.total_time_sec,
-    )
-
-    # Update acceptance metrics per step
-    # Approximate: track the overall step-level average
-    if step_stats.target_calls > 0:
-        avg_accepted = step_stats.draft_tokens_accepted / step_stats.target_calls
-        _metrics.record_step(int(avg_accepted))
+    with _lock:
+        _totals["requests"] += 1
+        _totals["tokens"] += len(run.tokens)
+        _totals["target_calls"] += run.target_calls
+        _totals["draft_calls"] += run.draft_calls
+        _totals["guessed"] += run.guessed
+        _totals["kept"] += run.kept
 
     return GenerateResponse(
-        generated_tokens=generated,
-        tokens_generated=len(generated),
-        target_calls=step_stats.target_calls,
-        acceptance_rate=step_stats.acceptance_rate,
-        speedup_vs_standard=step_stats.speedup_vs_standard,
-        time_sec=step_stats.total_time_sec,
+        text=decode(run.tokens),
+        tokens=len(run.tokens),
+        target_calls=run.target_calls,
+        draft_calls=run.draft_calls,
+        guessed=run.guessed,
+        kept=run.kept,
+        time=run.time,
+        speedup=run.speedup,
     )
 
 
-@app.get("/stats", response_model=StatsResponse)
-async def stats() -> StatsResponse:
-    return StatsResponse(
-        uptime_sec=time.time() - _start_time,
-        total_tokens_generated=_global_stats.tokens_generated,
-        total_draft_tokens_proposed=_global_stats.draft_tokens_proposed,
-        total_target_calls=_global_stats.target_calls,
-        acceptance_rate=_global_stats.acceptance_rate,
-        speedup_vs_standard=_global_stats.speedup_vs_standard,
-        mean_accepted_per_step=_metrics.mean_accepted,
-        p95_accepted_per_step=_metrics.p95_accepted,
-        target_calls_per_1k_tokens=_metrics.target_calls_per_1k_tokens,
-    )
+@app.get("/stats")
+def stats() -> StatsResponse:
+    with _lock:
+        totals = dict(_totals)
+    calls = totals["target_calls"]
+    return StatsResponse(**totals, tokens_per_call=totals["tokens"] / calls if calls else 0.0)
 
 
-@app.get("/health", response_model=HealthResponse)
-async def health() -> HealthResponse:
-    return HealthResponse(
-        status="ok",
-        model_loaded=_decoder is not None,
-        vocab_size=VOCAB_SIZE,
-    )
+@app.get("/health")
+def health() -> HealthResponse:
+    return HealthResponse(status="ok", words=WORDS)

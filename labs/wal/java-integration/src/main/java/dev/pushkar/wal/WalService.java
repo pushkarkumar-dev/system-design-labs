@@ -6,7 +6,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.actuate.health.Health;
 import org.springframework.boot.actuate.health.HealthIndicator;
-import org.springframework.stereotype.Service;
 
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -16,23 +15,16 @@ import java.util.List;
  *
  * <p>Wraps {@link WalClient} with:
  * <ul>
- *   <li>String-level convenience methods (append/get/replay as text)
- *   <li>Caffeine write-through cache — read-after-write hits the cache,
- *       not the WAL server (important: WAL replay is O(n) from the start)
- *   <li>Spring Actuator health indicator — /actuator/health surfaces WAL
- *       liveness alongside JVM and disk health
+ *   <li>methods that take and return text
+ *   <li>a cache of the last appends: a record you just wrote is read back
+ *       from memory. The server has no index, so on a miss it reads the log
+ *       file from the start
+ *   <li>a health check: /actuator/health shows whether the log takes writes
  * </ul>
  *
- * <p>The cache stores <em>offset → raw bytes</em> for the N most recent
- * appends. On a cache miss we fall back to WAL replay, which reads the file
- * from disk — correct but slow. For high-throughput consumers, tune
- * {@code wal.cache.max-entries} accordingly.
- *
- * <p>Why Caffeine and not Redis? This service is colocated with the WAL —
- * an in-process cache avoids a network hop. Redis would add ~500μs per
- * read-after-write on a local network, which is comparable to a WAL fsync.
+ * <p>Why Caffeine and not Redis? The cache lives in this process, so a read
+ * needs no trip over the network. And it only repeats what the log has.
  */
-@Service
 public class WalService implements HealthIndicator {
 
     private static final Logger log = LoggerFactory.getLogger(WalService.class);
@@ -45,14 +37,14 @@ public class WalService implements HealthIndicator {
         this.recentAppends = Caffeine.newBuilder()
                 .maximumSize(props.cache().maxEntries())
                 .expireAfterWrite(props.cache().ttl())
-                .recordStats()  // enables cache hit-rate metrics
+                .recordStats()
                 .build();
     }
 
     /**
-     * Append a UTF-8 string to the WAL.
+     * Append text to the WAL. Returns when it is on the disk.
      *
-     * @return the durable offset — store this as a recovery checkpoint
+     * @return the offset of this record
      */
     public long append(String entry) {
         var bytes = entry.getBytes(StandardCharsets.UTF_8);
@@ -65,8 +57,7 @@ public class WalService implements HealthIndicator {
     /**
      * Retrieve the entry at {@code offset}.
      *
-     * <p>Cache-first: if the entry was written recently it returns immediately.
-     * Otherwise falls back to WAL replay (reads from disk).
+     * <p>From the cache when it was written a moment ago, from the log if not.
      */
     public String get(long offset) {
         var cached = recentAppends.getIfPresent(offset);
@@ -82,11 +73,10 @@ public class WalService implements HealthIndicator {
     }
 
     /**
-     * Replay all entries from {@code checkpoint} onward.
+     * All entries from {@code checkpoint} on.
      *
-     * <p>Use this on application startup to rebuild in-memory state from the
-     * last durable checkpoint. Store the last processed offset as your
-     * checkpoint so restarts are incremental.
+     * <p>Call this when the application starts. Save the offset up to which
+     * your own data is safe: that is the next checkpoint.
      */
     public List<String> replaySince(long checkpoint) {
         return client.replay(checkpoint).stream()
@@ -94,21 +84,22 @@ public class WalService implements HealthIndicator {
                 .toList();
     }
 
-    /** Cache hit-rate — useful for tuning {@code wal.cache.max-entries}. */
-    public double cacheHitRate() {
-        return recentAppends.stats().hitRate();
+    /** Reads from the cache and reads in total. Two counts, because Caffeine calls "no reads yet" a hit rate of 100%. */
+    public String cacheHits() {
+        var stats = recentAppends.stats();
+        return stats.hitCount() + " of " + stats.requestCount();
     }
 
     // ── Spring Actuator health indicator ────────────────────────────────────
-    // Surfaces at GET /actuator/health as "walServer": { "status": "UP" }
+    // GET /actuator/health shows it as "walService"
 
     @Override
     public Health health() {
         try {
-            var status = client.health();
+            var status = client.health();   // throws when the log has failed
             return Health.up()
                     .withDetail("nextOffset", status.nextOffset())
-                    .withDetail("cacheHitRate", String.format("%.1f%%", cacheHitRate() * 100))
+                    .withDetail("readsFromCache", cacheHits())
                     .build();
         } catch (Exception e) {
             return Health.down()

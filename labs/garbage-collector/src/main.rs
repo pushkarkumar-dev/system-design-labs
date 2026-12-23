@@ -1,146 +1,134 @@
-//! Garbage Collector demo — builds a tree of objects, runs all three GC
-//! algorithms, and shows collection statistics.
+//! The three versions, one after the other, and then the same day in a shop
+//! on all of them.
+//! Run with: cargo run
 
-use garbage_collector::{
-    v0, v1, v2,
-    GcValue,
-};
+use garbage_collector::{v0, v1, v2, Handle, Memory};
 
 fn main() {
-    println!("=== Garbage Collector Lab — Full Demo ===\n");
-
-    demo_v0_mark_sweep();
-    demo_v1_generational();
-    demo_v2_incremental();
+    mark_and_sweep();
+    generations();
+    small_steps();
+    a_day_in_the_shop();
 }
 
-// ── v0: stop-the-world mark-sweep ──────────────────────────────────────────
+/// How many objects are left, and how many looks the last stop took.
+fn show(heap: &impl Memory, what: &str) {
+    let last = heap.pauses().last().unwrap();
+    println!("  {what:<44} objects {:>2}, last stop {last:>2} looks", heap.count());
+}
 
-fn demo_v0_mark_sweep() {
-    println!("--- v0: Stop-the-World Mark-Sweep ---");
-
+fn mark_and_sweep() {
+    println!("v0  mark and sweep");
     let mut heap = v0::Heap::new();
+    let shop = heap.alloc("shop");
+    let cart = heap.alloc("cart");
+    let book = heap.alloc("book");
+    heap.add_root(shop);
+    heap.link(shop, cart);
+    heap.link(cart, book);
+    heap.link(book, cart); // these two point to each other
 
-    // Build a small object tree: root -> (a, b) -> c
-    let c = heap.alloc(GcValue::new(b"leaf-c".to_vec()));
-    let a = heap.alloc(GcValue::with_refs(b"node-a".to_vec(), vec![c]));
-    let b = heap.alloc(GcValue::new(b"node-b".to_vec()));
-    let root = heap.alloc(GcValue::with_refs(b"root".to_vec(), vec![a, b]));
-
-    // Two garbage objects with no root.
-    let _g1 = heap.alloc(GcValue::new(b"garbage-1".to_vec()));
-    let _g2 = heap.alloc(GcValue::new(b"garbage-2".to_vec()));
-
-    println!("  Before GC: {} objects", heap.live_count());
-
-    heap.add_root(root);
     heap.collect();
-
-    println!("  After GC:  {} objects", heap.live_count());
-    println!("  Freed:     {}", heap.stats.freed);
-    println!("  root alive: {}", heap.get(root).is_some());
-    println!("  c alive:    {}", heap.get(c).is_some());
-    println!("  garbage-1:  {}", heap.get(_g1).is_none());
-    println!();
+    show(&heap, "shop -> cart <-> book");
+    heap.unlink(shop, cart);
+    heap.collect();
+    show(&heap, "the arrow from the shop is gone");
 }
 
-// ── v1: generational GC ────────────────────────────────────────────────────
-
-fn demo_v1_generational() {
-    println!("--- v1: Generational GC (nursery + tenured) ---");
-
-    let mut heap = v1::GenerationalHeap::new();
-
-    // Long-lived object: allocate in tenured directly.
-    let long_lived = heap.alloc_tenured(GcValue::new(b"long-lived".to_vec()));
-    heap.add_tenured_root(long_lived);
-
-    // Short-lived objects in nursery.
-    let survivor = heap.alloc(GcValue::new(b"survivor".to_vec()));
-    let _dead1 = heap.alloc(GcValue::new(b"dead-1".to_vec()));
-    let _dead2 = heap.alloc(GcValue::new(b"dead-2".to_vec()));
-    heap.add_nursery_root(survivor);
-
-    println!("  Initial: nursery={} tenured={}", heap.nursery_live(), heap.tenured_live());
-
-    heap.minor_gc();
-    println!("  After minor GC 1: nursery={} tenured={}", heap.nursery_live(), heap.tenured_live());
-
-    heap.minor_gc();
-    println!("  After minor GC 2 (promotion): nursery={} tenured={}", heap.nursery_live(), heap.tenured_live());
-
-    // Write barrier demo: tenured object points to new nursery object.
-    let nursery_obj = heap.alloc(GcValue::new(b"nursery-via-barrier".to_vec()));
-    heap.write_barrier_tenured_to_nursery(long_lived, nursery_obj);
-    println!("  Remembered set size: {}", heap.remembered_set.len());
-
-    heap.major_gc();
-    println!("  After major GC: nursery={} tenured={}", heap.nursery_live(), heap.tenured_live());
-    println!("  Minor collections: {}", heap.minor_collections);
-    println!("  Major collections: {}", heap.major_collections);
-    println!();
+fn generations() {
+    println!("v1  generations");
+    let mut heap = v1::Heap::new();
+    let shop = heap.alloc("shop");
+    heap.add_root(shop);
+    heap.collect_young();
+    heap.collect_young();
+    show(&heap, "the shop survived twice, so it is old");
+    let cart = heap.alloc("cart");
+    heap.link(shop, cart);
+    heap.alloc("text of one answer");
+    heap.collect_young();
+    show(&heap, "the only arrow to the cart is an old one's");
+    heap.unlink(shop, cart);
+    heap.collect_all();
+    show(&heap, "a full collection");
 }
 
-// ── v2: tri-color incremental ──────────────────────────────────────────────
+fn small_steps() {
+    println!("v2  small steps");
+    let mut heap = v2::Heap::new();
+    let shop = heap.alloc("shop");
+    let cart = heap.alloc("cart");
+    let book = heap.alloc("book");
+    heap.add_root(shop);
+    heap.link(shop, cart);
+    heap.link(cart, book);
 
-fn demo_v2_incremental() {
-    println!("--- v2: Tri-Color Incremental Marking ---");
+    heap.step(1);
+    let colors = |heap: &v2::Heap| {
+        [(shop, "shop"), (cart, "cart"), (book, "book")]
+            .map(|(h, name)| format!("{name} {:?}", heap.color(h).unwrap()))
+            .join(", ")
+    };
+    println!("  after one step:         {}", colors(&heap));
+    heap.link(shop, book);
+    heap.unlink(cart, book);
+    println!("  the book moves:         {}", colors(&heap));
+    while heap.step(1) {}
+    show(&heap, "the round is over");
+}
 
-    let mut gc = v2::IncrementalGc::new();
-
-    // Build a graph: root -> (a, b), a -> c, b -> c (shared reference).
-    let c = gc.alloc(GcValue::new(b"shared-c".to_vec()));
-    let a = gc.alloc(GcValue::new(b"node-a".to_vec()));
-    let b = gc.alloc(GcValue::new(b"node-b".to_vec()));
-    let root = gc.alloc(GcValue::new(b"root".to_vec()));
-    gc.add_root(root);
-
-    gc.write_ref(root, a);
-    gc.write_ref(root, b);
-    gc.write_ref(a, c);
-    gc.write_ref(b, c);
-
-    // Dead objects.
-    for _ in 0..6 {
-        gc.alloc(GcValue::new(b"dead".to_vec()));
+/// 1,000 objects that stay, and 500 customers. Each needs five new objects
+/// for a moment, and one customer in ten opens a cart that stays.
+fn serve(heap: &mut impl Memory, shop: Handle, customer: usize) {
+    let request = heap.alloc("request");
+    heap.add_root(request);
+    for _ in 0..4 {
+        let part = heap.alloc("part of the answer");
+        heap.link(request, part);
     }
+    if customer % 10 == 0 {
+        let cart = heap.alloc("cart");
+        heap.link(shop, cart);
+    }
+    heap.remove_root(request);
+}
 
-    println!("  Before GC: {} objects", gc.live_count());
+fn day<H: Memory>(name: &str, mut heap: H, mut collect: impl FnMut(&mut H, usize)) {
+    let shop = heap.alloc("shop");
+    heap.add_root(shop);
+    for _ in 0..1000 {
+        let item = heap.alloc("catalog");
+        heap.link(shop, item);
+    }
+    for customer in 1..=500 {
+        serve(&mut heap, shop, customer);
+        collect(&mut heap, customer);
+    }
+    let pauses = heap.pauses();
+    println!(
+        "  {name:<34}{:>6}{:>14}{:>12}",
+        pauses.len(),
+        pauses.iter().max().unwrap(),
+        pauses.iter().sum::<usize>()
+    );
+}
 
-    // Incremental marking: begin, step in chunks, finish.
-    gc.begin();
-    let mut steps = 0;
-    loop {
-        let remaining = gc.step(2);
-        steps += 1;
-        if remaining == 0 {
-            break;
+fn a_day_in_the_shop() {
+    println!("The same 500 customers on every version");
+    println!("  {:<34}{:>6}{:>14}{:>12}", "", "stops", "longest stop", "all looks");
+    day("v0, all of it every 20 customers", v0::Heap::new(), |heap, customer| {
+        if customer % 20 == 0 {
+            heap.collect();
         }
-    }
-    let freed = gc.finish();
-
-    println!("  After GC:  {} objects", gc.live_count());
-    println!("  Freed:     {}", freed);
-    println!("  Steps:     {} (2 objects per step)", steps);
-    println!("  root alive: {}", gc.get(root).is_some());
-    println!("  c alive:    {}", gc.get(c).is_some());
-
-    // Demo write barrier: allocate a new object mid-GC.
-    let live_root = gc.alloc(GcValue::new(b"new-root".to_vec()));
-    gc.add_root(live_root);
-    gc.begin();
-    gc.step(5); // root is now black.
-    let late = gc.alloc(GcValue::new(b"late-alloc".to_vec()));
-    gc.write_ref(live_root, late); // barrier fires if live_root is black.
-    loop {
-        if gc.step(10) == 0 { break; }
-    }
-    gc.finish();
-
-    println!("\n  Write barrier stats:");
-    println!("  Barrier checks: {}", gc.barrier_checks);
-    println!("  Barrier fires:  {} (actual shading events)", gc.barrier_fires);
-    println!("  Completed GC cycles: {}", gc.cycles);
-    println!("  Total freed: {}", gc.total_freed);
-    println!();
+    });
+    day("v1, every fifth one is full", v1::Heap::new(), |heap, customer| {
+        if customer % 100 == 0 {
+            heap.collect_all();
+        } else if customer % 20 == 0 {
+            heap.collect_young();
+        }
+    });
+    day("v2, 60 looks after each customer", v2::Heap::new(), |heap, _| {
+        heap.step(60);
+    });
 }

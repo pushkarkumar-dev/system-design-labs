@@ -1,128 +1,73 @@
 """
-FastAPI server for the agent framework.
+The agent behind HTTP.
 
-Endpoints:
-  POST /run          — run the agent with a query
-  GET  /tools        — list available tools
-
-Start with:
     uvicorn src.server:app --port 8001
 
-The server uses v1 function-calling mode by default (no real LLM; the mock LLM
-always returns a Final Answer so the server is testable without an API key).
+  POST /run      ask one of the four versions a question
+  GET  /tools    the tools it can use
+  GET  /health
+
+There is no language model here. src/script.py plays its part, so it runs without a key.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from fastapi import FastAPI
+from pydantic import BaseModel, Field
 
-from src.v0_react import Tool, ToolRegistry, make_default_registry as make_react_registry
-from src.v1_function_call import StreamingCallback, make_default_registry as make_fc_registry
+from src.agent import SHOP, ask
+from src.script import demo_model
 
-
-app = FastAPI(
-    title="Agent Framework",
-    description="Build Your Own Agent Framework — ReAct, function calling, sandboxed tools",
-    version="0.1.0",
-)
+app = FastAPI(title="Agent framework")
 
 
-# ---------------------------------------------------------------------------
-# Mock LLM — always returns Final Answer (no API key needed for demo)
-# ---------------------------------------------------------------------------
-
-
-def _mock_llm(prompt: str) -> str:
-    """
-    Minimal mock LLM for demo/testing.
-
-    Detects 'calculator' or 'search' in the prompt and returns a function call,
-    otherwise returns a Final Answer.
-    """
-    if "calculator" in prompt.lower() and "Action:" not in prompt and "Final Answer:" not in prompt:
-        return (
-            'Thought: I should use the calculator.\n'
-            '{"type":"function","function":{"name":"calculator","arguments":"{\\"expression\\":\\"2+2\\"}"}}\n'
-        )
-    if "search" in prompt.lower() and "Action:" not in prompt and "Final Answer:" not in prompt:
-        return (
-            'Thought: I should search for this.\n'
-            '{"type":"function","function":{"name":"search","arguments":"{\\"query\\":\\"agent framework\\"}"}}\n'
-        )
-    return "Final Answer: I processed your request. (Mock LLM — no API key configured.)"
-
-
-# ---------------------------------------------------------------------------
-# Request / response models
-# ---------------------------------------------------------------------------
-
-
-class RunRequest(BaseModel):
+class Question(BaseModel):
     query: str
-    mode: str = "function"  # react | function
-    max_steps: int = 10
-    max_tokens: int | None = None
+    version: Literal["v0", "v1", "v2", "v3"] = "v3"
+    max_steps: int = Field(10, ge=1, le=50)
+    max_tokens: int | None = Field(None, ge=1)
 
 
-class RunResponse(BaseModel):
-    answer: str
-    mode: str
-    steps_taken: int | None = None
+class Answer(BaseModel):
+    answer: str | None  # None: the run was stopped
+    stopped: str | None
+    version: str
+    model_calls: int
+    tokens_sent: int
 
 
 class ToolInfo(BaseModel):
     name: str
     description: str
+    parameters: dict[str, Any]
 
 
-# ---------------------------------------------------------------------------
-# Endpoints
-# ---------------------------------------------------------------------------
+# A plain def: FastAPI runs it in a thread, so a slow agent does not hold up the others.
+@app.post("/run")
+def run(question: Question) -> Answer:
+    result = ask(
+        question.version,
+        question.query,
+        demo_model,
+        budget=question.max_tokens,
+        max_steps=question.max_steps,
+    )
+    return Answer(
+        answer=result.answer,
+        stopped=result.stopped,
+        version=question.version,
+        model_calls=len(result.meter.prompts),
+        tokens_sent=result.meter.sent,
+    )
 
 
-@app.post("/run", response_model=RunResponse)
-def run_agent(req: RunRequest) -> RunResponse:
-    """Run the agent with a natural language query."""
-    if req.mode not in ("react", "function"):
-        raise HTTPException(status_code=400, detail="mode must be 'react' or 'function'")
-
-    try:
-        if req.mode == "react":
-            from src.v0_react import Agent as ReactAgent
-            registry = make_react_registry()
-            agent = ReactAgent(tools=registry, llm_fn=_mock_llm, max_steps=req.max_steps)
-            answer = agent.run(req.query)
-        else:
-            from src.v1_function_call import CostGuard, FunctionCallAgent
-            guard = CostGuard(max_tokens=req.max_tokens) if req.max_tokens else None
-            registry_fc = make_fc_registry()
-            agent_fc = FunctionCallAgent(
-                tools=registry_fc,
-                llm_fn=_mock_llm,
-                cost_guard=guard,
-                callback=StreamingCallback(),
-                max_steps=req.max_steps,
-            )
-            answer = agent_fc.run(req.query)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    return RunResponse(answer=answer, mode=req.mode)
-
-
-@app.get("/tools", response_model=list[ToolInfo])
-def list_tools() -> list[ToolInfo]:
-    """List all available tools."""
-    registry = make_fc_registry()
-    return [
-        ToolInfo(name=t.name, description=t.description)
-        for t in registry.tools.values()
-    ]
+@app.get("/tools")
+def tools() -> list[ToolInfo]:
+    return [ToolInfo(name=t.name, description=t.function.__doc__, parameters=t.parameters) for t in SHOP]
 
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    return {"status": "ok", "version": "agent-framework-v1"}
+    return {"status": "ok"}

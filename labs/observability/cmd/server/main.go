@@ -1,17 +1,25 @@
-// cmd/server is a demo HTTP server that instruments every request with
-// metrics, distributed tracing, and correlated structured logging.
+// cmd/server runs the shop, watched by one of the four versions.
 //
-// Endpoints:
+//	go run ./cmd/server -version 3
 //
-//	GET /         — hello world (instrumented)
-//	GET /metrics  — Prometheus text format scrape endpoint
-//	GET /spans    — last 100 finished spans as JSON
-//	GET /health   — returns {"status":"ok"}
+//	curl -X POST 'localhost:8765/buy?customer=ana&item=bread'
+//	curl -X POST 'localhost:8765/buy?customer=fay&item=cake'
+//	curl 'localhost:8765/bars?service=gateway'    the bars, with a trace in each (v1, v3)
+//	curl 'localhost:8765/traces/<trace>'          one request through all services (v3)
+//	curl 'localhost:8765/log?customer=fay'        lines (v2, v3)
+//	curl 'localhost:8765/metrics'                 the numbers, for Prometheus (v0, v1, v3)
+//
+// POST /spans takes a piece of a trace from another program (v3). The Java
+// service in java-integration uses it.
+//
+// It listens on this computer only: there is no login.
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"flag"
 	"log"
 	"net/http"
 	"os"
@@ -20,131 +28,163 @@ import (
 	"time"
 
 	"github.com/pushkar1005/system-design-labs/labs/observability/pkg/obs"
+	"github.com/pushkar1005/system-design-labs/labs/observability/pkg/shop"
 )
 
 func main() {
-	// ── Observability primitives ──────────────────────────────────────────
-	registry := obs.NewMetricsRegistry()
-	tracer := obs.NewTracer()
-	logger := obs.NewLogger(os.Stdout, obs.LevelInfo)
+	version := flag.Int("version", 3, "who watches: 0 average, 1 bars, 2 lines, 3 traces")
+	address := flag.String("addr", "127.0.0.1:8765", "where to listen")
+	flag.Parse()
 
-	// Metrics
-	reqTotal := obs.NewCounter("Total HTTP requests handled", map[string]string{"app": "obs-demo"})
-	reqDuration := obs.NewHistogram("HTTP request duration in seconds", nil, nil)
-	activeConns := obs.NewGauge("Active connections", nil)
-	registry.Register("http_requests_total", reqTotal)
-	registry.Register("http_request_duration_seconds", reqDuration)
-	registry.Register("http_active_connections", activeConns)
+	watcher := choose(*version)
+	store, err := shop.Open(watcher, obs.WallClock{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer store.Close()
 
-	// ── Mux ──────────────────────────────────────────────────────────────
-	mux := http.NewServeMux()
-
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
-	})
-
-	mux.HandleFunc("/metrics", obs.MetricsHandler(registry))
-
-	mux.HandleFunc("/spans", func(w http.ResponseWriter, r *http.Request) {
-		all := tracer.Store().All()
-		// Return last 100.
-		if len(all) > 100 {
-			all = all[len(all)-100:]
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(all)
-	})
-
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		span := obs.SpanFromContext(r.Context())
-		ctx := r.Context()
-
-		// Create a child span for the "business logic".
-		child := tracer.StartSpan("hello.logic", span)
-		defer child.Finish()
-
-		logger.Info(obs.ContextWithSpan(ctx, child), "handling request",
-			map[string]any{"path": r.URL.Path})
-
-		time.Sleep(1 * time.Millisecond) // simulate work
-		child.SetTag("result", "ok")
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{
-			"message":  "Hello from obs-demo",
-			"trace_id": span.TraceID,
-		})
-	})
-
-	// ── Middleware stack ──────────────────────────────────────────────────
-	// Wrap mux: tracing → metrics → mux
-	var handler http.Handler = mux
-	handler = metricsMiddleware(reqTotal, reqDuration, activeConns)(handler)
-	handler = obs.TracingMiddleware(tracer)(handler)
-
-	// ── Server ────────────────────────────────────────────────────────────
-	addr := ":8765"
-	srv := &http.Server{Addr: addr, Handler: handler}
-
-	// Periodic alert evaluation.
+	server := &http.Server{Addr: *address, Handler: routes(watcher, store.Gateway)}
 	go func() {
-		alerts := []obs.Alert{
-			{
-				Name: "HighRequestRate",
-				Expr: "http_requests_total > 10000",
-				Annotations: map[string]string{
-					"summary": "Request rate is very high",
-				},
-			},
-		}
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			firing := obs.EvaluateAlerts(registry, alerts)
-			if len(firing) > 0 {
-				logger.Warn(context.Background(), "alerts firing",
-					map[string]any{"count": len(firing), "first": firing[0].Name})
-			}
+		log.Printf("v%d watches the shop on http://%s", *version, *address)
+		if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
 		}
 	}()
+	go ring(watcher)
 
-	log.Printf("obs-demo listening on %s", addr)
-	log.Printf("  GET /         — instrumented hello world")
-	log.Printf("  GET /metrics  — Prometheus scrape endpoint")
-	log.Printf("  GET /spans    — last 100 finished spans")
-	log.Printf("  GET /health   — health check")
-
-	go func() {
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("server: %v", err)
-		}
-	}()
-
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	stop, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	_ = srv.Shutdown(ctx)
-	log.Println("server stopped")
+	<-stop.Done()
+	_ = server.Close()
 }
 
-// metricsMiddleware records request count, duration, and active connections.
-func metricsMiddleware(
-	reqTotal *obs.Counter,
-	reqDuration *obs.Histogram,
-	activeConns *obs.Gauge,
-) func(http.Handler) http.Handler {
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			activeConns.Inc()
-			start := time.Now()
-			next.ServeHTTP(w, r)
-			reqDuration.Observe(time.Since(start).Seconds())
-			reqTotal.Inc()
-			activeConns.Dec()
+func choose(version int) obs.Version {
+	lines := obs.NewLog(os.Stdout, 10_000)
+	bars := obs.NewHistogram(obs.Borders)
+	switch version {
+	case 0:
+		return obs.NewAverage()
+	case 1:
+		return bars
+	case 2:
+		return lines
+	case 3:
+		return obs.NewTracing(bars, lines, obs.RandomID)
+	}
+	log.Fatalf("there is no version %d", version)
+	return nil
+}
+
+// routes puts the gateway next to the pages for the people who run the shop.
+// Only the gateway is watched: a scrape or a health check is not a customer,
+// and counting it would make every average look better.
+func routes(v obs.Version, gateway http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("POST /buy", gateway)
+	mux.HandleFunc("GET /metrics", obs.Metrics(v))
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		answer(w, map[string]string{"status": "ok"})
+	})
+
+	var bars *obs.Histogram
+	var lines *obs.Log
+	switch v := v.(type) {
+	case *obs.Histogram:
+		bars = v
+	case *obs.Log:
+		lines = v
+	case *obs.Tracing:
+		bars, lines = v.Bars, v.Log
+		mux.HandleFunc("GET /traces/{id}", func(w http.ResponseWriter, r *http.Request) {
+			answer(w, pieces(v.Trace(r.PathValue("id"))))
+		})
+		mux.HandleFunc("POST /spans", func(w http.ResponseWriter, r *http.Request) {
+			var piece obs.Request
+			err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 10_000)).Decode(&piece)
+			if err == nil {
+				err = v.Take(piece)
+			}
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
 		})
 	}
+	if bars != nil {
+		mux.HandleFunc("GET /bars", func(w http.ResponseWriter, r *http.Request) {
+			answer(w, row(v, bars, r.URL.Query().Get("service")))
+		})
+	}
+	if lines != nil {
+		mux.HandleFunc("GET /log", func(w http.ResponseWriter, r *http.Request) {
+			customer := r.URL.Query().Get("customer")
+			answer(w, lines.Find(func(line obs.Request) bool {
+				return customer == "" || line.Customer == customer
+			}))
+		})
+	}
+	return mux
+}
+
+// piece is a line of a trace, with the time that the service spent itself.
+type piece struct {
+	obs.Request
+	Own float64 `json:"own_ms"`
+}
+
+func pieces(spans []obs.Request) []piece {
+	out := []piece{}
+	for _, r := range spans {
+		out = append(out, piece{r, obs.Own(spans, r)})
+	}
+	return out
+}
+
+// bar is one bar, with the last trace that raised it (v3).
+type bar struct {
+	Upto  float64 `json:"up_to_ms,omitempty"` // the last bar has no border
+	Count int     `json:"count"`
+	Trace string  `json:"trace,omitempty"`
+}
+
+func row(v obs.Version, bars *obs.Histogram, service string) []bar {
+	out := []bar{}
+	for i, n := range bars.Bars(service) {
+		b := bar{Count: n}
+		if i < len(obs.Borders) {
+			b.Upto = obs.Borders[i]
+		}
+		if t, ok := v.(*obs.Tracing); ok {
+			last, _ := t.Example(service, i)
+			b.Trace = last.Trace
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+// ring looks at the gateway every ten seconds. v0 has no bars to look at.
+func ring(v obs.Version) {
+	bars, ok := v.(*obs.Histogram)
+	if t, traced := v.(*obs.Tracing); traced {
+		bars, ok = t.Bars, true
+	}
+	if !ok {
+		return
+	}
+	alarm, err := obs.NewAlarm(bars, "gateway", 1000, 0.01)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for range time.Tick(10 * time.Second) {
+		if alarm.Look() {
+			log.Print("ALARM: in the last ten seconds, one in a hundred or more waited longer than a second")
+		}
+	}
+}
+
+func answer(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
 }

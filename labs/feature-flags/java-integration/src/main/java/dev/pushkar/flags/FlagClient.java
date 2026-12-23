@@ -1,86 +1,81 @@
 package dev.pushkar.flags;
 
-import org.springframework.core.ParameterizedTypeReference;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
-import org.springframework.web.client.RestClientException;
 
-import java.util.List;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
-/**
- * Thin HTTP client for the Go feature flag server.
- *
- * <p>Wraps three routes:
- * <ul>
- *   <li>{@link #evaluate} — evaluate a named flag for a user context
- *   <li>{@link #listFlags} — retrieve all flags
- *   <li>{@link #updateFlag} — create or update a flag configuration
- * </ul>
- *
- * <p>Uses Spring Framework 6.1's {@link RestClient} — the fluent, type-safe
- * replacement for the deprecated {@code RestTemplate}. Non-2xx responses throw
- * {@link RestClientException} automatically.
- *
- * <p>Hard cap: this class is kept under 60 lines of non-comment code.
- * Retry, circuit-breaking, and reactive variants belong in {@link FlagCache}.
- */
+/** Answers "is it on for this user?" from a copy of all flags. The copy changes when the server says so. */
 public class FlagClient {
 
-    private final RestClient http;
+    private record Change(String name, @JsonProperty("new") Flag flag) {}
 
-    public FlagClient(String baseUrl) {
-        this.http = RestClient.builder()
-                .baseUrl(baseUrl)
-                .build();
+    private final ObjectMapper json;
+    private final RestClient calls;
+    private final RestClient line;
+    private volatile Map<String, Flag> copy;   // null: the server has not answered yet
+
+    public FlagClient(String url, ObjectMapper json) {
+        this.json = json;
+        calls = RestClient.builder().baseUrl(url).requestFactory(new JdkClientHttpRequestFactory()).build();
+        var patient = new SimpleClientHttpRequestFactory();
+        patient.setReadTimeout(45_000);   // the server says something every 15 seconds, or the line is dead
+        line = RestClient.builder().baseUrl(url).requestFactory(patient).build();
     }
 
-    /**
-     * Evaluate a flag for the given user context.
-     *
-     * @return {@code true} if the flag is enabled for this user
-     */
-    public boolean evaluate(String flagName, String userId, String email) {
-        String uri = "/flags/{name}/evaluate?user_id={uid}&email={email}";
-        var resp = http.get()
-                .uri(uri, flagName, userId != null ? userId : "", email != null ? email : "")
-                .retrieve()
-                .body(EvaluateResponse.class);
-        return resp != null && resp.enabled();
+    /** A flag that nobody knows is off. */
+    public boolean on(String name, User user) {
+        var flag = copy == null ? null : copy.get(name);
+        return flag != null && flag.on(user);
     }
 
-    /** Returns all flags currently configured in the service. */
-    public List<FlagInfo> listFlags() {
-        var result = http.get()
-                .uri("/flags")
-                .retrieve()
-                .body(new ParameterizedTypeReference<List<FlagInfo>>() {});
-        return result != null ? result : List.of();
+    /** Changes a part of a flag, for example {@code Map.of("on", false)}. The rest stays as it is. */
+    public Flag edit(String name, String who, Map<String, ?> change) {
+        return calls.patch().uri("/flags/{name}", name).headers(h -> h.setBasicAuth(who, "")).body(change).retrieve().body(Flag.class);
     }
 
-    /**
-     * Create or replace a flag by name.
-     *
-     * @param name    flag identifier
-     * @param enabled the new default_enabled state
-     */
-    public void updateFlag(String name, boolean enabled) {
-        http.put()
-                .uri("/flags/{name}", name)
-                .body(Map.of("name", name, "default_enabled", enabled))
-                .retrieve()
-                .toBodilessEntity();
+    boolean ready() {
+        return copy != null;
     }
 
-    // ── Response record types ────────────────────────────────────────────────
+    /** Takes messages until the line breaks. The first one has all flags, so nothing that we missed is lost. */
+    void hear() {
+        line.get().uri("/flags/stream").exchange((request, response) -> {
+            if (!response.getStatusCode().is2xxSuccessful()) {
+                throw new IOException("the server says " + response.getStatusCode());
+            }
+            var lines = new BufferedReader(new InputStreamReader(response.getBody(), StandardCharsets.UTF_8));
+            var event = "";
+            for (var text = lines.readLine(); text != null; text = lines.readLine()) {
+                if (text.startsWith("event: ")) {
+                    event = text.substring(7);
+                } else if (text.startsWith("data: ")) {
+                    take(event, text.substring(6));
+                }
+            }
+            return null;
+        });
+    }
 
-    record EvaluateResponse(String flag, boolean enabled, boolean exists) {}
-
-    /** Lightweight representation of a flag as returned by GET /flags. */
-    public record FlagInfo(String name, boolean default_enabled, String description) {}
-
-    /** Thrown when a flag service call fails and no fallback is applicable. */
-    public static class FlagServiceException extends RuntimeException {
-        public FlagServiceException(String msg)              { super(msg); }
-        public FlagServiceException(String msg, Throwable c) { super(msg, c); }
+    private void take(String event, String data) throws IOException {
+        if (event.equals("all")) {
+            copy = Arrays.stream(json.readValue(data, Flag[].class)).collect(Collectors.toMap(Flag::name, Function.identity()));
+        } else if (event.equals("change")) {
+            var change = json.readValue(data, Change.class);
+            var next = new HashMap<>(copy);
+            next.compute(change.name(), (name, old) -> change.flag());   // null: it was deleted
+            copy = next;
+        }
     }
 }

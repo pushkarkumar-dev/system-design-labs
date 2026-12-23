@@ -1,18 +1,27 @@
 package dev.pushkar.ws;
 
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
-import org.springframework.context.annotation.Configuration;
+import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.context.annotation.Bean;
 
 /**
- * Auto-configuration for the WebSocket gateway client.
+ * Makes an application one phone in the gateway. It joins a room, and whatever
+ * happens there arrives at every method with
+ * {@code @EventListener void on(WsGatewayClient.Event event)}.
  *
- * <p>Enables {@link WsGatewayProperties} so that {@code ws-gateway.*} keys
- * in {@code application.properties} are bound automatically.
+ * <p>Spring Boot finds this class through the file
+ * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports},
+ * and hangs up when the application ends.
  */
-@Configuration
+@AutoConfiguration
 @EnableConfigurationProperties(WsGatewayProperties.class)
 public class WsGatewayAutoConfiguration {
-    // WsGatewayClient is constructed manually in the demo to allow
-    // per-connection user IDs. A production auto-configuration would expose
-    // a primary WsGatewayClient bean here.
+
+    @Bean
+    @ConditionalOnMissingBean
+    public WsGatewayClient wsGatewayClient(WsGatewayProperties gateway, ApplicationEventPublisher events) {
+        return new WsGatewayClient(gateway, events::publishEvent);
+    }
 }

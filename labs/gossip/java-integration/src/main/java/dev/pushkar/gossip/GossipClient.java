@@ -1,5 +1,6 @@
 package dev.pushkar.gossip;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.web.client.RestClient;
@@ -9,20 +10,14 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Thin HTTP client for the Go SWIM gossip server.
+ * Thin HTTP client for one gossip node, written in Go.
  *
- * <p>Three operations mirror the server's REST API:
- * <ul>
- *   <li>{@link #getMembers()} — list all cluster members with their status
- *   <li>{@link #joinCluster(String)} — register a new peer address
- *   <li>{@link #getStats()} — retrieve gossip round and message counters
- * </ul>
+ * <p>The node runs next to this application, on the same machine. So the
+ * application does not take part in the gossip itself. It only asks its
+ * neighbour: who is in the cluster?
  *
- * <p>Uses Spring Framework 6.1's {@link RestClient} (not the deprecated RestTemplate).
- * Throws {@link RestClientException} on non-2xx responses.
- *
- * <p>Hard cap: this class is under 60 lines by design. Retry, circuit-breaking,
- * and reactive variants belong in {@link ClusterHealthService}, not here.
+ * <p>{@link RestClient} throws a {@link RestClientException} on any answer that
+ * is not 2xx, so there is no status to check by hand.
  */
 public class GossipClient {
 
@@ -35,16 +30,16 @@ public class GossipClient {
                 .build();
     }
 
-    /** List all known cluster members with their current status. */
+    /** The list of the node: everybody that it has ever heard of. */
     public List<Member> getMembers() {
-        var result = http.get()
+        var members = http.get()
                 .uri("/members")
                 .retrieve()
                 .body(new ParameterizedTypeReference<List<Member>>() {});
-        return result != null ? result : List.of();
+        return members != null ? members : List.of();
     }
 
-    /** Ask the gossip node to add a peer address to its membership list. */
+    /** Tell the node about another one. That is enough to connect two clusters. */
     public void joinCluster(String addr) {
         http.post()
                 .uri("/join")
@@ -54,43 +49,33 @@ public class GossipClient {
                 .toBodilessEntity();
     }
 
-    /** Retrieve current gossip metrics: round count, messages sent, member count. */
+    /** What the node has sent so far. */
     public ClusterStats getStats() {
-        var stats = http.get()
+        return http.get()
                 .uri("/stats")
                 .retrieve()
                 .body(ClusterStats.class);
-        if (stats == null) throw new GossipException("Gossip server returned null stats");
-        return stats;
     }
 
-    // ── Response record types ─────────────────────────────────────────────────
+    // ── What the node answers ───────────────────────────────────────────────
 
-    /**
-     * A single cluster member as returned by GET /members.
-     *
-     * @param addr     UDP address of the member (host:port)
-     * @param status   "alive", "suspect", or "dead"
-     * @param lastSeen epoch-millis of the last observed heartbeat
-     */
-    public record Member(String addr, String status, long lastSeen) {
-        public boolean isAlive()   { return "alive".equals(status); }
-        public boolean isSuspect() { return "suspect".equals(status); }
-        public boolean isDead()    { return "dead".equals(status); }
+    public enum Status {
+        @JsonProperty("alive") ALIVE,
+        /** Does not answer, but may still object. */
+        @JsonProperty("suspect") SUSPECT,
+        @JsonProperty("dead") DEAD
     }
 
     /**
-     * Gossip cluster metrics from GET /stats.
-     *
-     * @param roundCount    total gossip rounds run since node startup
-     * @param messagesSent  total UDP gossip messages sent
-     * @param memberCount   total known members (alive + suspect + dead)
+     * @param addr        UDP address of the member, also its name
+     * @param incarnation how often the member has objected to being called dead
      */
-    public record ClusterStats(int roundCount, int messagesSent, int memberCount) {}
+    public record Member(String addr, Status status, long incarnation) {}
 
-    /** Unchecked exception for gossip client errors. */
-    public static class GossipException extends RuntimeException {
-        public GossipException(String msg)                  { super(msg); }
-        public GossipException(String msg, Throwable cause) { super(msg, cause); }
-    }
+    /**
+     * @param sendErrors messages that the system refused. In a big cluster that
+     *                   happens in v0 to v2: the list is too long for a packet
+     */
+    public record ClusterStats(String selfAddr, String version, long messagesSent,
+                               long bytesSent, long sendErrors, int memberCount) {}
 }

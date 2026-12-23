@@ -1,87 +1,85 @@
-// Command edge runs a CDN edge node as an HTTP server.
+// The machines of a content delivery network, to try them out by hand.
 //
-// Usage:
+//	go run ./cmd/origin                       a slow website, on port 9000
+//	go run ./cmd/edge -version 1 -cities 2    two machines, on ports 8080 and 8081
+//	curl -i http://localhost:8080/news
 //
-//	ORIGIN=http://localhost:9000 PORT=8080 ./edge
+// Two paths belong to the machine itself, the others to the website:
 //
-// Environment variables:
+//	DELETE /edge/purge?url=/news    forget this page, in all cities
+//	GET    /edge/stats              how the visitors of this city got their pages
 //
-//	ORIGIN      — upstream origin server URL (required)
-//	PORT        — listening port (default: 8080)
-//	CACHE_SIZE  — LRU cache capacity in entries (default: 1000)
-//	MODE        — "v0", "v1", or "v2" (default: "v2")
+// It listens on this computer only: there is no login, and nobody else should
+// be able to empty the cache.
 package main
 
 import (
 	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
-	"os"
-	"strconv"
+	"net/url"
+	"sync"
 
 	"github.com/pushkar1005/system-design-labs/labs/cdn-edge/pkg/cdn"
 )
 
 func main() {
-	origin := os.Getenv("ORIGIN")
-	if origin == "" {
-		log.Fatal("ORIGIN environment variable is required (e.g., http://localhost:9000)")
+	version := flag.Int("version", 1, "0 plain, 1 coalescing, 2 tiered")
+	cities := flag.Int("cities", 1, "how many machines")
+	port := flag.Int("port", 8080, "port of the first machine, the others get the next ones")
+	room := flag.Int("room", 100, "room for copies in each machine, in megabytes")
+	website := flag.String("origin", "http://localhost:9000", "the website behind the machines")
+	flag.Parse()
+
+	origin, err := url.Parse(*website)
+	if err != nil || origin.Host == "" {
+		log.Fatalf("%q is not the address of a website", *website)
+	}
+	if *version < 0 || *version > 2 || *cities < 1 || *room < 1 {
+		log.Fatal("versions are 0 to 2, and there is at least one city and one megabyte")
 	}
 
-	port := getenv("PORT", "8080")
-	mode := getenv("MODE", "v2")
-	cacheSize := intEnv("CACHE_SIZE", cdn.DefaultCacheSize)
+	network := cdn.NewNetwork(*version, *cities, *room<<20, http.DefaultTransport)
+	for i, city := range network.Cities {
+		addr := fmt.Sprintf("127.0.0.1:%d", *port+i)
+		log.Printf("v%d, city %d: http://%s, in front of %s", *version, i, addr, origin)
+		go func() { log.Fatal(http.ListenAndServe(addr, newServer(network, city, origin))) }()
+	}
+	select {}
+}
 
-	addr := ":" + port
-	log.Printf("CDN edge node starting on %s  origin=%s  mode=%s  cache_size=%d",
-		addr, origin, mode, cacheSize)
+func newServer(network *cdn.Network, city *cdn.Edge, origin *url.URL) http.Handler {
+	var mu sync.Mutex
+	stats := map[string]int{}
+	visitors := cdn.Handler(city, origin)
 
 	mux := http.NewServeMux()
-
-	switch mode {
-	case "v0":
-		proxy := cdn.NewEdgeProxy(origin, cacheSize, cdn.DefaultMaxBytes)
-		mux.Handle("/", proxy)
-		log.Printf("v0: EdgeProxy with LRU cache")
-
-	case "v1":
-		proxy := cdn.NewCoalescingProxy(origin, cacheSize, cdn.DefaultMaxBytes)
-		mux.Handle("/", proxy)
-		log.Printf("v1: CoalescingProxy with stale-while-revalidate + coalescing")
-
-	case "v2":
-		proxy := cdn.NewTieredProxy(origin, cdn.DefaultMaxBytes)
-		mux.Handle("/", proxy)
-		mux.HandleFunc("/edge/stats", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			snap := proxy.Stats().Snapshot()
-			_ = json.NewEncoder(w).Encode(snap)
-		})
-		log.Printf("v2: TieredProxy with L1/L2 + prefetching  GET /edge/stats for metrics")
-
-	default:
-		log.Fatalf("unknown MODE %q — valid values: v0, v1, v2", mode)
-	}
-
-	if err := http.ListenAndServe(addr, mux); err != nil {
-		log.Fatal(err)
-	}
-}
-
-func getenv(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return def
-}
-
-func intEnv(key string, def int) int {
-	if v := os.Getenv(key); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			return n
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		visitors.ServeHTTP(w, r)
+		how := w.Header().Get("X-Cache")
+		if how == "" {
+			how = "ERROR"
 		}
-		fmt.Fprintf(os.Stderr, "warning: invalid %s=%q, using default %d\n", key, v, def)
-	}
-	return def
+		mu.Lock()
+		defer mu.Unlock()
+		stats[how]++
+	})
+	mux.HandleFunc("DELETE /edge/purge", func(w http.ResponseWriter, r *http.Request) {
+		page := r.URL.Query().Get("url")
+		if page == "" {
+			http.Error(w, "which page? Say ?url=/news", http.StatusBadRequest)
+			return
+		}
+		network.Purge(page)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /edge/stats", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(stats)
+	})
+	return mux
 }

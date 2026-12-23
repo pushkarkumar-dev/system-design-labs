@@ -1,153 +1,120 @@
-"""
-server.py — FastAPI server exposing the ComfyUI-compatible HTTP API.
+"""The executor behind the same HTTP paths as ComfyUI.
 
-Endpoints:
-  POST /prompt         Submit a workflow for execution
-  GET  /history/{id}  Poll execution status and results
-  GET  /queue          Queue depth
-  GET  /health         Liveness check
+    uvicorn src.server:app
 
-The workflow runs in a background thread so the HTTP thread never blocks.
+    POST /prompt         takes a workflow and gives back a prompt_id at once
+    GET  /prompt         how many workflows are not done yet
+    GET  /history/{id}   {} until it is done, then the names of the pictures
+    GET  /view           a picture as a PNG file
+
+One worker runs the workflows one after the other, as ComfyUI does. If every request
+ran its own workflow, all of them would put their models into the memory of the same
+GPU at the same moment.
 """
+
 from __future__ import annotations
 
+import queue
 import threading
 import uuid
-from typing import Any
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
-# Import v1/v2 modules to register all node types
-import sys
-import os
-sys.path.insert(0, os.path.dirname(__file__))
+from .nodes import SavedImage, png
+from .v0_dag import check
+from .v2_offload import OffloadingExecutor
 
-import v1_cached  # noqa: F401 — registers CheckpointLoader, CLIPTextEncode, EmptyLatentImage
-import v2_offload  # noqa: F401 — registers KSampler, VAEDecode, SaveImage
-
-from v1_cached import CachingExecutor, CacheStore
-from v2_offload import ModelRegistry, OffloadingExecutor
-from workflow import parse_comfyui_json
-
-# ---------------------------------------------------------------------------
-# App + shared state
-# ---------------------------------------------------------------------------
-
-app = FastAPI(title="ComfyUI Executor", version="0.1.0")
-
-# Shared cache and model registry across all requests
-_cache = CacheStore()
-_registry = ModelRegistry(max_gpu_slots=2)
-
-_prompt_store: dict[str, dict[str, Any]] = {}   # prompt_id -> state
-_queue_lock = threading.Lock()
-_queue: list[str] = []   # list of pending prompt_ids (FIFO)
+VRAM_MB = 12_000
+HISTORY_SIZE = 100  # finished workflows whose pictures can still be fetched
 
 
-# ---------------------------------------------------------------------------
-# Request / response models
-# ---------------------------------------------------------------------------
+class Worker(threading.Thread):
+    """The only one who touches the executor and its GPU."""
+
+    def __init__(self, executor: OffloadingExecutor) -> None:
+        super().__init__(daemon=True)
+        self.executor = executor
+        self.waiting: queue.Queue = queue.Queue()
+        self.history: dict[str, dict] = {}  # prompt_id -> what GET /history shows
+        self.pictures: dict[str, dict[str, bytes]] = {}  # prompt_id -> file name -> PNG
+
+    def run(self) -> None:
+        while (job := self.waiting.get()) is not None:
+            self.work(*job)
+            self.waiting.task_done()
+
+    def work(self, prompt_id: str, workflow: dict) -> None:
+        try:
+            results = self.executor.run(workflow)
+        except Exception as error:  # a broken workflow must not stop the worker
+            message = {"exception_type": type(error).__name__, "exception_message": str(error)}
+            self.finish(prompt_id, "error", ["execution_error", message], {}, {})
+            return
+        outputs, pictures = {}, {}
+        for node_id, result in results.items():
+            saved = [value for value in result if isinstance(value, SavedImage)]
+            if saved:
+                images = [{"filename": s.filename, "subfolder": "", "type": "output"} for s in saved]
+                outputs[node_id] = {"images": images}
+                pictures.update({s.filename: png(s.pixels) for s in saved})
+        cached = [node_id for what, node_id in self.executor.log if what == "cached"]
+        self.finish(prompt_id, "success", ["execution_cached", {"nodes": cached}], outputs, pictures)
+
+    def finish(self, prompt_id: str, status: str, message: list, outputs: dict, pictures: dict) -> None:
+        while len(self.history) >= HISTORY_SIZE:
+            oldest = next(iter(self.history))
+            del self.history[oldest], self.pictures[oldest]
+        self.pictures[prompt_id] = pictures
+        self.history[prompt_id] = {
+            "outputs": outputs,
+            "status": {"status_str": status, "completed": status == "success", "messages": [message]},
+        }
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.worker = Worker(OffloadingExecutor(VRAM_MB))
+    app.state.worker.start()
+    yield
+    app.state.worker.waiting.put(None)
+
+
+app = FastAPI(title="Node executor", lifespan=lifespan)
+
 
 class PromptRequest(BaseModel):
-    prompt: dict[str, Any]
+    prompt: dict[str, dict]
 
 
-class PromptResponse(BaseModel):
-    prompt_id: str
-
-
-class HistoryResponse(BaseModel):
-    status: str   # "pending" | "running" | "complete" | "error"
-    outputs: dict[str, Any] | None = None
-    error: str | None = None
-
-
-class QueueResponse(BaseModel):
-    queue_remaining: int
-
-
-class HealthResponse(BaseModel):
-    status: str
-
-
-# ---------------------------------------------------------------------------
-# Background worker
-# ---------------------------------------------------------------------------
-
-def _run_workflow(prompt_id: str, workflow_data: dict[str, Any]) -> None:
-    """Execute a workflow in a background thread."""
-    with _queue_lock:
-        if prompt_id in _queue:
-            _queue.remove(prompt_id)
-
-    _prompt_store[prompt_id]["status"] = "running"
-
+@app.post("/prompt")
+def submit(request: PromptRequest):
     try:
-        graph = parse_comfyui_json(workflow_data)
-        executor = OffloadingExecutor(registry=_registry, cache=_cache)
-        results = executor.run(graph)
-
-        _prompt_store[prompt_id]["status"] = "complete"
-        _prompt_store[prompt_id]["outputs"] = {
-            nid: result for nid, result in results.items()
-        }
-    except Exception as exc:
-        _prompt_store[prompt_id]["status"] = "error"
-        _prompt_store[prompt_id]["error"] = str(exc)
-
-
-# ---------------------------------------------------------------------------
-# Endpoints
-# ---------------------------------------------------------------------------
-
-@app.post("/prompt", response_model=PromptResponse)
-async def submit_prompt(req: PromptRequest) -> PromptResponse:
-    """Submit a ComfyUI workflow for execution. Returns a prompt_id."""
+        check(request.prompt)
+    except (KeyError, ValueError) as error:
+        problem = {"type": "invalid_prompt", "message": str(error), "details": "", "extra_info": {}}
+        return JSONResponse({"error": problem, "node_errors": {}}, status_code=400)
     prompt_id = str(uuid.uuid4())
-    _prompt_store[prompt_id] = {"status": "pending", "outputs": None, "error": None}
-
-    with _queue_lock:
-        _queue.append(prompt_id)
-
-    thread = threading.Thread(
-        target=_run_workflow,
-        args=(prompt_id, req.prompt),
-        daemon=True,
-    )
-    thread.start()
-    return PromptResponse(prompt_id=prompt_id)
+    app.state.worker.waiting.put((prompt_id, request.prompt))
+    return {"prompt_id": prompt_id, "node_errors": {}}
 
 
-@app.get("/history/{prompt_id}", response_model=HistoryResponse)
-async def get_history(prompt_id: str) -> HistoryResponse:
-    """Poll the status of a submitted workflow."""
-    state = _prompt_store.get(prompt_id)
-    if state is None:
-        raise HTTPException(status_code=404, detail=f"Unknown prompt_id: {prompt_id}")
-    return HistoryResponse(
-        status=state["status"],
-        outputs=state.get("outputs"),
-        error=state.get("error"),
-    )
+@app.get("/prompt")
+def queue_length():
+    return {"exec_info": {"queue_remaining": app.state.worker.waiting.unfinished_tasks}}
 
 
-@app.get("/queue", response_model=QueueResponse)
-async def get_queue() -> QueueResponse:
-    """Return the number of workflows waiting to execute."""
-    with _queue_lock:
-        return QueueResponse(queue_remaining=len(_queue))
+@app.get("/history/{prompt_id}")
+def history(prompt_id: str):
+    done = app.state.worker.history.get(prompt_id)
+    return {prompt_id: done} if done else {}
 
 
-@app.get("/health", response_model=HealthResponse)
-async def health() -> HealthResponse:
-    return HealthResponse(status="ok")
-
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+@app.get("/view")
+def view(filename: str):
+    for pictures in list(app.state.worker.pictures.values()):
+        if filename in pictures:
+            return Response(pictures[filename], media_type="image/png")
+    raise HTTPException(404, f"there is no picture {filename}")

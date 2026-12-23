@@ -1,193 +1,100 @@
-//! # v1 — BM25 ranking
+//! v1: count the words.
 //!
-//! v0 returns matching documents but doesn't rank them. When 10,000 docs
-//! contain the word "database", which 10 does the user actually want?
+//! Each entry of a list also says how often the word is in the document. The
+//! points of a document are the counts of all words of the question together.
 //!
-//! ## Why not just TF-IDF?
-//!
-//! Term Frequency × Inverse Document Frequency is the classic answer. A term
-//! that appears often in a document (high TF) and rarely in the corpus (high
-//! IDF) gets a high score. But vanilla TF-IDF has two failure modes:
-//!
-//! 1. **Term stuffing**: a document that says "database database database ..."
-//!    500 times scores higher than a focused 50-word document. Raw TF grows
-//!    linearly, so repetition is rewarded without bound.
-//!
-//! 2. **Long-document bias**: a 10,000-word document is *likely* to contain
-//!    any given word just by accident. Its TF is inflated by length.
-//!
-//! ## BM25
-//!
-//! BM25 (Best Match 25, Okapi 1994) solves both with two modifications:
-//!
-//! ```text
-//! score(q, d) = sum over query terms t of:
-//!   IDF(t) * (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * dl/avgdl))
-//! ```
-//!
-//! - **k1 = 1.5** caps TF saturation: the denominator grows with tf, so the
-//!   100th occurrence of a term adds almost nothing to the score.
-//! - **b = 0.75** controls length normalization: `dl/avgdl` is the ratio of
-//!   this document's length to the average. Long documents are penalized.
-//! - **IDF** = log((N - df + 0.5) / (df + 0.5) + 1) where N = total docs,
-//!   df = docs containing the term. Rare terms get higher weight.
-//!
-//! The constants k1=1.5 and b=0.75 are empirically tuned defaults that work
-//! well across a wide variety of corpora. Elasticsearch uses them unchanged.
+//! What goes wrong: who writes a word 20 times wins. And a word that is
+//! everywhere, like "the", counts as much as the one that matters.
 
 use std::collections::HashMap;
 
-use crate::{tokenize, DocId};
+use crate::{best, question, v0, words, Hit};
 
-const K1: f64 = 1.5;
-const B: f64 = 0.75;
-
-/// A scored search result.
-#[derive(Debug, Clone)]
-pub struct ScoredDoc {
-    pub doc_id: DocId,
-    pub score: f64,
+/// The word is `count` times in document `doc`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Entry {
+    pub doc: u32,
+    pub count: u32,
 }
 
-/// Per-document metadata stored alongside the posting list.
-#[derive(Debug, Clone)]
-struct DocEntry {
-    tf: u32,   // how many times this term appears in the document
+/// word → the documents that have it, the smallest number first
+#[derive(Default)]
+pub struct Lists {
+    pub of: HashMap<String, Vec<Entry>>,
 }
 
-/// Inverted index with BM25 ranking.
+#[derive(Default)]
 pub struct Index {
-    /// term → Vec<(doc_id, tf)>
-    postings: HashMap<String, Vec<(DocId, u32)>>,
-    /// doc_id → document length (number of tokens)
-    doc_lengths: HashMap<DocId, u32>,
-    /// total tokens across all documents (for computing avgdl)
-    total_tokens: u64,
-    /// number of indexed documents
-    doc_count: u64,
+    lists: Lists,
 }
 
 impl Index {
-    pub fn new() -> Self {
-        Self {
-            postings: HashMap::new(),
-            doc_lengths: HashMap::new(),
-            total_tokens: 0,
-            doc_count: 0,
-        }
+    pub fn add(&mut self, doc: u32, text: &str) {
+        self.lists.remove(doc);
+        self.lists.add(doc, &words(text));
     }
 
-    /// Index a document. Tokenize text, compute per-term TF, update postings.
-    pub fn index(&mut self, doc_id: DocId, text: &str) {
-        let tokens = tokenize(text);
-        let doc_length = tokens.len() as u32;
+    pub fn remove(&mut self, doc: u32) {
+        self.lists.remove(doc);
+    }
 
-        // Compute term frequencies for this document
-        let mut tf_map: HashMap<String, u32> = HashMap::new();
-        for token in &tokens {
-            *tf_map.entry(token.clone()).or_insert(0) += 1;
-        }
-
-        // Update the inverted index
-        for (term, tf) in tf_map {
-            let list = self.postings.entry(term).or_default();
-            // Maintain sorted order by doc_id
-            let pos = list.partition_point(|(id, _)| *id < doc_id);
-            if pos < list.len() && list[pos].0 == doc_id {
-                list[pos].1 = tf; // update existing entry
-            } else {
-                list.insert(pos, (doc_id, tf));
+    pub fn search(&self, query: &str, k: usize) -> Vec<Hit> {
+        let words = question(query);
+        let mut hits = Vec::new();
+        for doc in self.lists.with_all(&words) {
+            let mut score = 0.0;
+            for word in &words {
+                score += self.lists.count(word, doc);
             }
+            hits.push(Hit { doc, score });
         }
-
-        self.doc_lengths.insert(doc_id, doc_length);
-        self.total_tokens += doc_length as u64;
-        self.doc_count += 1;
+        best(hits, k)
     }
 
-    /// BM25 search. Returns the top-k documents by BM25 score.
-    ///
-    /// Documents that contain none of the query terms are excluded.
-    /// Documents are scored as the sum of per-term BM25 contributions.
-    pub fn search(&self, query: &str, top_k: usize) -> Vec<ScoredDoc> {
-        let terms = tokenize(query);
-        if terms.is_empty() || self.doc_count == 0 {
-            return Vec::new();
-        }
-
-        let avgdl = self.total_tokens as f64 / self.doc_count as f64;
-        let n = self.doc_count as f64;
-
-        // Accumulate BM25 scores per document.
-        let mut scores: HashMap<DocId, f64> = HashMap::new();
-
-        for term in &terms {
-            let list = match self.postings.get(term) {
-                Some(l) => l,
-                None => continue,
-            };
-
-            let df = list.len() as f64;
-            // Robertson-Sparck Jones IDF with smoothing (+1 inside log avoids
-            // negative values when df > N/2)
-            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
-
-            for &(doc_id, tf) in list {
-                let dl = *self.doc_lengths.get(&doc_id).unwrap_or(&0) as f64;
-                let tf_f = tf as f64;
-
-                // BM25 TF component with saturation (k1) and length norm (b)
-                let tf_norm = (tf_f * (K1 + 1.0))
-                    / (tf_f + K1 * (1.0 - B + B * dl / avgdl));
-
-                *scores.entry(doc_id).or_insert(0.0) += idf * tf_norm;
-            }
-        }
-
-        // Sort by score descending, take top_k
-        let mut result: Vec<ScoredDoc> = scores
-            .into_iter()
-            .map(|(doc_id, score)| ScoredDoc { doc_id, score })
-            .collect();
-
-        result.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        result.truncate(top_k);
-        result
-    }
-
-    /// Remove a document from the index.
-    pub fn delete(&mut self, doc_id: DocId) {
-        for list in self.postings.values_mut() {
-            if let Ok(pos) = list.binary_search_by_key(&doc_id, |(id, _)| *id) {
-                list.remove(pos);
-            }
-        }
-        if let Some(len) = self.doc_lengths.remove(&doc_id) {
-            self.total_tokens = self.total_tokens.saturating_sub(len as u64);
-            self.doc_count = self.doc_count.saturating_sub(1);
-        }
-    }
-
-    pub fn doc_count(&self) -> u64 {
-        self.doc_count
-    }
-
-    pub fn term_count(&self) -> usize {
-        self.postings.len()
-    }
-
-    pub fn avg_doc_length(&self) -> f64 {
-        if self.doc_count == 0 {
-            0.0
-        } else {
-            self.total_tokens as f64 / self.doc_count as f64
-        }
+    /// Bytes of all lists: 4 for the document, 4 for the count.
+    pub fn bytes(&self) -> usize {
+        self.lists.of.values().map(|list| list.len() * 8).sum()
     }
 }
 
-impl Default for Index {
-    fn default() -> Self {
-        Self::new()
+impl Lists {
+    pub fn add(&mut self, doc: u32, words: &[String]) {
+        for word in words {
+            let list = self.of.entry(word.clone()).or_default();
+            match list.binary_search_by_key(&doc, |entry| entry.doc) {
+                Ok(at) => list[at].count += 1,
+                Err(at) => list.insert(at, Entry { doc, count: 1 }),
+            }
+        }
+    }
+
+    pub fn remove(&mut self, doc: u32) {
+        for list in self.of.values_mut() {
+            list.retain(|entry| entry.doc != doc);
+        }
+        self.of.retain(|_, list| !list.is_empty());
+    }
+
+    /// The documents that have all these words: the two fingers of v0.
+    pub fn with_all(&self, words: &[String]) -> Vec<u32> {
+        let docs = |word: &String| -> Vec<u32> {
+            self.of.get(word).into_iter().flatten().map(|entry| entry.doc).collect()
+        };
+        let mut lists: Vec<_> = words.iter().map(docs).collect();
+        lists.sort_by_key(Vec::len);
+        lists.into_iter().reduce(|a, b| v0::both(&a, &b).0).unwrap_or_default()
+    }
+
+    /// How often the word is in this document.
+    pub fn count(&self, word: &str, doc: u32) -> f64 {
+        let Some(list) = self.of.get(word) else { return 0.0 };
+        let at = list.binary_search_by_key(&doc, |entry| entry.doc);
+        at.map_or(0.0, |at| f64::from(list[at].count))
+    }
+
+    /// How many documents have the word.
+    pub fn documents_with(&self, word: &str) -> f64 {
+        self.of.get(word).map_or(0.0, |list| list.len() as f64)
     }
 }
 
@@ -195,77 +102,35 @@ impl Default for Index {
 mod tests {
     use super::*;
 
-    fn build_index() -> Index {
-        let mut idx = Index::new();
-        // Short focused doc: "database" appears in 10 words
-        idx.index(1, "database index performance query optimization database");
-        // Long spammy doc: "database" repeated many times in 50 words
-        idx.index(
-            2,
-            "database database database database database database database \
-             database database database database database database database \
-             database database database unrelated filler words here and there \
-             and more words and even more filler content stuffed into this document",
-        );
-        // Slightly relevant doc
-        idx.index(3, "relational database design normalization schema");
-        idx
+    #[test]
+    fn the_document_with_the_most_counts_is_first() {
+        let mut index = Index::default();
+        index.add(1, "apple pie");
+        index.add(2, "apple apple pie");
+        index.add(3, "pie");
+        assert_eq!(index.search("apple pie", 5), [Hit { doc: 2, score: 3.0 }, Hit { doc: 1, score: 2.0 }]);
     }
 
     #[test]
-    fn focused_doc_beats_stuffed_doc() {
-        let idx = build_index();
-        let results = idx.search("database", 10);
-        assert!(!results.is_empty());
-
-        // Doc 1 (focused) should score higher than doc 2 (stuffed)
-        // BM25's length normalization penalizes doc 2's inflated length
-        let score1 = results.iter().find(|r| r.doc_id == 1).map(|r| r.score).unwrap_or(0.0);
-        let score2 = results.iter().find(|r| r.doc_id == 2).map(|r| r.score).unwrap_or(0.0);
-        assert!(
-            score1 > score2,
-            "focused doc (score={score1:.3}) should beat stuffed doc (score={score2:.3})"
-        );
-    }
-
-    #[test]
-    fn results_are_sorted_by_score_descending() {
-        let idx = build_index();
-        let results = idx.search("database index", 10);
-        for window in results.windows(2) {
-            assert!(
-                window[0].score >= window[1].score,
-                "results not sorted: {} < {}",
-                window[0].score,
-                window[1].score
-            );
+    fn it_finds_the_same_documents_as_v0() {
+        let (mut index, mut plain) = (Index::default(), v0::Index::default());
+        for (doc, text) in [(4, "a b c"), (2, "b c d"), (9, "c d a b"), (1, "a a"), (2, "a c")] {
+            index.add(doc, text);
+            plain.add(doc, text);
+        }
+        for query in ["a", "a c", "c b", "d a b", "x", "a x", ""] {
+            let mut docs: Vec<_> = index.search(query, 10).iter().map(|h| h.doc).collect();
+            docs.sort();
+            assert_eq!(docs, plain.search(query).docs, "{query:?}");
         }
     }
 
     #[test]
-    fn top_k_limits_results() {
-        let idx = build_index();
-        let results = idx.search("database", 2);
-        assert!(results.len() <= 2);
-    }
-
-    #[test]
-    fn unknown_term_returns_empty() {
-        let idx = build_index();
-        assert!(idx.search("unicorn", 10).is_empty());
-    }
-
-    #[test]
-    fn empty_query_returns_empty() {
-        let idx = build_index();
-        assert!(idx.search("", 10).is_empty());
-    }
-
-    #[test]
-    fn delete_removes_doc_from_results() {
-        let mut idx = build_index();
-        idx.delete(1);
-        let results = idx.search("database index", 10);
-        assert!(!results.iter().any(|r| r.doc_id == 1));
+    fn a_removed_document_is_gone() {
+        let mut index = Index::default();
+        index.add(1, "apple pie");
+        index.remove(1);
+        assert!(index.search("apple", 5).is_empty());
+        assert_eq!(index.bytes(), 0);
     }
 }

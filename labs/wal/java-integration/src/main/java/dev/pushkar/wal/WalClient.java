@@ -1,5 +1,6 @@
 package dev.pushkar.wal;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.web.client.RestClient;
@@ -9,21 +10,10 @@ import java.util.Base64;
 import java.util.List;
 
 /**
- * Thin HTTP client for the Rust WAL server.
+ * Thin HTTP client for the Rust WAL server: append, replay, health.
  *
- * <p>Three operations mirror the server's REST API:
- * <ul>
- *   <li>{@link #append(byte[])} — write a record, get back its durable offset
- *   <li>{@link #replay(long)}   — read all records from a given offset
- *   <li>{@link #health()}       — check server liveness
- * </ul>
- *
- * <p>Uses Spring Framework 6.1's {@link RestClient} (not the deprecated RestTemplate).
- * {@code RestClient} is fluent, type-safe, and throws {@link RestClientException}
- * on non-2xx responses — no manual status checking needed.
- *
- * <p>Hard caps: this class is ≤ 60 lines by design. Retry, circuit-breaking,
- * and reactive variants belong in {@link WalService}, not here.
+ * <p>{@link RestClient} throws a {@link RestClientException} on any answer that
+ * is not 2xx, so there is no status to check by hand.
  */
 public class WalClient {
 
@@ -37,10 +27,13 @@ public class WalClient {
     }
 
     /**
-     * Append raw bytes to the WAL.
+     * Append raw bytes to the WAL. Returns when the record is on the disk.
      *
-     * @return the WAL offset assigned to this record (monotonically increasing,
-     *         never reused — safe to use as an idempotency key)
+     * <p>When this throws, the record may be in the log or not: the answer can
+     * get lost after the fsync. A retry can then store it twice, so put an id
+     * of your own into the data and skip the ones you have seen on replay.
+     *
+     * @return the offset of this record
      */
     public long append(byte[] data) {
         var response = http.post()
@@ -55,10 +48,8 @@ public class WalClient {
     }
 
     /**
-     * Replay all records from {@code fromOffset} (inclusive).
-     *
-     * <p>The WAL guarantees records are returned in offset order.
-     * Use this after a restart to rebuild in-memory state.
+     * All records from {@code fromOffset} on, in order.
+     * Use this after a restart to rebuild the state in memory.
      */
     public List<WalRecord> replay(long fromOffset) {
         var result = http.get()
@@ -76,7 +67,7 @@ public class WalClient {
                 .body(HealthStatus.class);
     }
 
-    // ── Response record types (Java 16+ records = concise, immutable DTOs) ─
+    // ── What the server answers ─────────────────────────────────────────────
 
     record AppendResponse(long offset) {}
 
@@ -92,7 +83,8 @@ public class WalClient {
         }
     }
 
-    public record HealthStatus(String status, long nextOffset) {
+    /** The server writes {@code next_offset}. Without the annotation Java reads 0. */
+    public record HealthStatus(String status, @JsonProperty("next_offset") long nextOffset) {
         public boolean isHealthy() { return "ok".equals(status); }
     }
 

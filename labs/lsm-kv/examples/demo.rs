@@ -1,78 +1,50 @@
-//! Demo: shows v0 (in-memory), v1 (SSTable flush), and restart+recovery.
-//! Run with: cargo run --example demo
+//! The same input for all four versions, and how much work each of them has.
+//! Run with: cargo run --release --example demo
 
-use std::path::Path;
-use lsm_kv::{v0, v1};
+use std::io;
 
-fn main() {
-    println!("=== v0 — in-memory memtable ===");
-    {
-        let mut lsm = v0::Lsm::new();
-        lsm.put("user:1", "alice");
-        lsm.put("user:2", "bob");
-        lsm.put("user:3", "carol");
+use lsm_kv::{open, Options, Store};
 
-        println!("put user:1=alice, user:2=bob, user:3=carol");
-        println!("get user:1 = {:?}", lsm.get(b"user:1").map(String::from_utf8_lossy));
-        println!("get user:2 = {:?}", lsm.get(b"user:2").map(String::from_utf8_lossy));
+const KEYS: usize = 1200;
+const GETS: usize = 200;
 
-        lsm.delete(b"user:2");
-        println!("delete user:2");
-        println!("get user:2 (deleted) = {:?}", lsm.get(b"user:2"));
-
-        println!("iter (sorted, tombstones included):");
-        for entry in lsm.iter() {
-            let key = String::from_utf8_lossy(&entry.key);
-            let val = match &entry.value {
-                lsm_kv::Value::Live(v) => format!("\"{}\"", String::from_utf8_lossy(v)),
-                lsm_kv::Value::Tombstone => "(tombstone)".to_string(),
-            };
-            println!("  {key} => {val}");
-        }
-        println!("(nothing survives restart — that's v0's design)");
+/// What one get costs, on average.
+fn cost(store: &dyn Store, key: impl Fn(usize) -> String) -> io::Result<String> {
+    let before = store.work();
+    for i in 0..GETS {
+        store.get(key(i).as_bytes())?;
     }
+    let work = store.work();
+    let each = |now: u64, before: u64| (now - before) as f64 / GETS as f64;
+    Ok(format!(
+        "{:>7.2} files {:>8.1} records",
+        each(work.files_opened, before.files_opened),
+        each(work.records_read, before.records_read)
+    ))
+}
 
-    println!("\n=== v1 — SSTable flush and recovery ===");
-    {
-        let dir = Path::new("/tmp/lsm-demo-v1");
-        let _ = std::fs::remove_dir_all(dir); // clean slate for the demo
+fn main() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("lsm-demo-{}", std::process::id()));
+    // Nothing waits for the disk here: this counts the work, not the time.
+    let options = Options { memtable_keys: 50, sync: false, ..Options::default() };
 
-        // First run: write and flush
-        {
-            let mut lsm = v1::Lsm::open(dir).expect("open");
-            println!("opened fresh store at {:?}", dir);
-
-            lsm.put("product:sku:101", "Widget A — $9.99").expect("put");
-            lsm.put("product:sku:102", "Gadget B — $24.99").expect("put");
-            lsm.put("order:1001", "user=42,sku=101,qty=3").expect("put");
-            println!("wrote 3 keys to memtable");
-
-            lsm.flush().expect("flush");
-            println!("flushed memtable → {} SSTable(s) on disk", lsm.sstable_count());
-
-            let v = lsm.get(b"product:sku:101").expect("get").unwrap();
-            println!("get product:sku:101 = \"{}\"", String::from_utf8_lossy(&v));
+    println!("{KEYS} keys, written twice. The memtable holds {} keys.", options.memtable_keys);
+    for version in 0..=3 {
+        let folder = dir.join(format!("v{version}"));
+        let mut store = open(version, &folder, options)?;
+        for i in 0..2 * KEYS {
+            let key = format!("user:{:04}", i * 7 % KEYS);
+            store.put(key.as_bytes(), format!("value {i}").as_bytes())?;
         }
+        println!("\nv{version}  {} sorted files {:?}", store.files().len(), &store.files()[..store.files().len().min(3)]);
+        println!("  a key that is there:     {}", cost(&*store, |i| format!("user:{:04}", i * 5))?);
+        println!("  a key that is not there: {}", cost(&*store, |i| format!("user:{:04}x", i * 5))?);
+        println!("  written into sorted files: {} records for {} puts", store.work().records_written, 2 * KEYS);
 
-        // Second run: recovery from SSTable
-        {
-            let lsm = v1::Lsm::open(dir).expect("reopen");
-            println!(
-                "\nreopened store — recovered {} SSTable(s)",
-                lsm.sstable_count()
-            );
-
-            for key in &[b"product:sku:101", b"product:sku:102", b"order:1001"] {
-                let v = lsm.get(*key).expect("get");
-                let key_str = String::from_utf8_lossy(*key);
-                match v {
-                    Some(bytes) => println!("  {key_str} = \"{}\"", String::from_utf8_lossy(&bytes)),
-                    None => println!("  {key_str} = (not found)"),
-                }
-            }
-        }
-
-        // Cleanup
-        let _ = std::fs::remove_dir_all(dir);
+        store.delete(b"user:0007")?;
+        drop(store);
+        let store = open(version, &folder, options)?;
+        println!("  after a restart, the deleted key is {:?}", store.get(b"user:0007")?);
     }
+    std::fs::remove_dir_all(&dir)
 }

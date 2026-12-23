@@ -1,216 +1,181 @@
-# server.py — FastAPI inference server.
-#
-# Endpoints:
-#   POST /generate   — generate text (model + strategy configurable)
-#   GET  /stats      — engine stats (active requests, tok/sec, cache usage)
-#   GET  /health     — liveness check
-#
-# Start:
-#   uvicorn src.server:app --port 8000
+"""The engine behind HTTP, on the route of OpenAI's API, so that ready-made clients can use it.
+
+    python -m src.server --version 3 --port 8000
+
+    POST /v1/chat/completions   {"messages": [...], "max_tokens": 50, "stream": true}
+    GET  /stats                 what the engine is doing
+    GET  /health
+
+One thread owns the engine, and nobody else touches it. What the others want goes into its
+inbox, and it looks there between two passes.
+
+GPT-2 is not a chat model. It goes on with the text it gets, so do not expect answers.
+"""
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import json
+import queue
 import threading
 import time
-from typing import Literal, Optional
+from collections.abc import AsyncIterator, Callable
+from concurrent.futures import Future
+from contextlib import aclosing
+from uuid import uuid4
 
-import torch
-import uvicorn
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from fastapi import Request as Http
+from fastapi.responses import StreamingResponse
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-from .v0_naive import generate_naive
-from .v1_kv_cache import generate_with_kv_cache, kv_cache_size_formula
-from .v2_batched import BatchedEngine, InferenceRequest, PagedKVCache
-
-# ---------------------------------------------------------------------------
-# App setup
-# ---------------------------------------------------------------------------
-
-app = FastAPI(
-    title="LLM Inference Engine",
-    description="Toy LLM inference server with naive, KV-cache, and batched strategies.",
-    version="0.2.0",
-)
-
-# Global state: model loaded once at startup
-_model = None
-_tokenizer = None
-_engine: Optional[BatchedEngine] = None
-_engine_lock = threading.Lock()
-_start_time = time.perf_counter()
+from . import build
+from .engine import Engine, Request
 
 
-@app.on_event("startup")
-async def startup():
-    global _model, _tokenizer, _engine
-    model_name = "gpt2"
-    print(f"Loading {model_name}...")
-    _tokenizer = AutoTokenizer.from_pretrained(model_name)
-    _model = AutoModelForCausalLM.from_pretrained(model_name)
-    _model.eval()
-    _engine = BatchedEngine(_model, _tokenizer, max_batch_size=4)
-    print("Model loaded.")
+class Message(BaseModel):
+    role: str
+    content: str
 
 
-# ---------------------------------------------------------------------------
-# Request / response schemas
-# ---------------------------------------------------------------------------
+class Ask(BaseModel):
+    """The part of OpenAI's request that this engine knows. Any other field is refused: a
+    misspelled max_tokens should not pass in silence."""
 
-class GenerateRequest(BaseModel):
-    prompt: str = Field(..., description="Input text to continue")
-    max_tokens: int = Field(100, ge=1, le=512)
-    temperature: float = Field(1.0, ge=0.0, le=2.0)
-    strategy: Literal["naive", "kv_cache", "batched"] = Field(
-        "kv_cache",
-        description="Inference strategy: naive (no cache), kv_cache, or batched",
-    )
+    model_config = ConfigDict(extra="forbid")
 
-
-class GenerateResponse(BaseModel):
-    text: str
-    prompt_tokens: int
-    generated_tokens: int
-    tokens_per_sec: float
-    strategy: str
-    kv_cache_bytes: Optional[int] = None
+    model: str = "gpt2"
+    messages: list[Message]
+    max_tokens: int = Field(100, validation_alias=AliasChoices("max_tokens", "max_completion_tokens"))
+    temperature: float = Field(0.0, ge=0)
+    seed: int = 0
+    stream: bool = False
 
 
-class StatsResponse(BaseModel):
-    uptime_sec: float
-    active_requests: int
-    pending_requests: int
-    tokens_per_sec: float
-    avg_batch_size: float
-    paged_cache_pages_used: int
-    paged_cache_pages_free: int
-    paged_cache_fragmentation: float
-    kv_cache_formula_gpt2_1024_bytes: int
+class Worker(threading.Thread):
+    """The only thread that touches the engine."""
+
+    def __init__(self, engine: Engine) -> None:
+        super().__init__(daemon=True)
+        self.engine = engine
+        self.inbox: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+
+    def run(self) -> None:
+        try:
+            while True:
+                if not self.engine.step():
+                    self.inbox.get()()  # nothing to do, so sleep until somebody comes
+                while not self.inbox.empty():
+                    self.inbox.get()()
+        finally:  # only an error gets here, and then nobody should wait any longer
+            for request in [*self.engine.running, *self.engine.waiting]:
+                if not request.ended:
+                    request.end("error", self.engine.clock())
 
 
-# ---------------------------------------------------------------------------
-# Endpoints
-# ---------------------------------------------------------------------------
+def create_app(engine: Engine, tokenizer, name: str = "gpt2") -> FastAPI:
+    app = FastAPI(title="llm-inference")
+    worker = Worker(engine)
+    worker.start()
 
-@app.post("/generate", response_model=GenerateResponse)
-async def generate(req: GenerateRequest):
-    """
-    Generate text from a prompt using the specified strategy.
+    def check_worker() -> None:
+        if not worker.is_alive():
+            raise HTTPException(503, "the engine has stopped")
 
-    Strategies:
-    - naive:    no KV cache, O(n^2) per token (slowest, for comparison)
-    - kv_cache: HuggingFace past_key_values (3-5x faster than naive for long seqs)
-    - batched:  submit to BatchedEngine queue, block until complete
-    """
-    if _model is None or _tokenizer is None:
-        raise HTTPException(status_code=503, detail="Model not loaded")
+    async def pieces(request: Request) -> AsyncIterator[str]:
+        """The answer, piece by piece, as the engine writes it."""
+        tokens: asyncio.Queue[int | None] = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        request.on_token = lambda token: loop.call_soon_threadsafe(tokens.put_nowait, token)
+        worker.inbox.put(lambda: engine.submit(request))
+        answer, text, sent = [], "", 0
+        try:
+            while (token := await tokens.get()) is not None:
+                answer.append(token)
+                text = tokenizer.decode(answer, skip_special_tokens=True)
+                if not text.endswith("\ufffd"):  # else it is half a letter, the rest is still to come
+                    yield text[sent:]
+                    sent = len(text)
+            yield text[sent:]
+        finally:  # also when the reader has gone: then nobody needs the rest
+            worker.inbox.put(lambda: engine.cancel(request))
+        if request.ended == "error":
+            raise HTTPException(500, "the engine has stopped")
 
-    loop = asyncio.get_event_loop()
+    async def events(request: Request, head: dict) -> AsyncIterator[str]:
+        """The same as server-sent events: a line of JSON for each piece."""
 
-    if req.strategy == "naive":
-        result = await loop.run_in_executor(
-            None,
-            lambda: generate_naive(
-                _model, _tokenizer, req.prompt,
-                max_tokens=req.max_tokens,
-                temperature=req.temperature,
-            ),
-        )
-        return GenerateResponse(
-            text=result.text,
-            prompt_tokens=result.prompt_tokens,
-            generated_tokens=result.generated_tokens,
-            tokens_per_sec=result.tokens_per_sec,
-            strategy="naive",
-        )
+        def event(delta: dict, reason: str | None = None) -> str:
+            choices = [{"index": 0, "delta": delta, "finish_reason": reason}]
+            return f"data: {json.dumps(head | {'object': 'chat.completion.chunk', 'choices': choices})}\n\n"
 
-    elif req.strategy == "kv_cache":
-        result = await loop.run_in_executor(
-            None,
-            lambda: generate_with_kv_cache(
-                _model, _tokenizer, req.prompt,
-                max_tokens=req.max_tokens,
-                temperature=req.temperature,
-            ),
-        )
-        return GenerateResponse(
-            text=result.text,
-            prompt_tokens=result.prompt_tokens,
-            generated_tokens=result.generated_tokens,
-            tokens_per_sec=result.tokens_per_sec,
-            strategy="kv_cache",
-            kv_cache_bytes=result.kv_cache_bytes,
-        )
+        async with aclosing(pieces(request)) as answer:
+            async for piece in answer:
+                if piece:
+                    yield event({"role": "assistant", "content": piece})
+        yield event({}, request.ended)
+        yield "data: [DONE]\n\n"
 
-    elif req.strategy == "batched":
-        # Submit to BatchedEngine and wait for callback
-        done_event = asyncio.Event()
-        output_text: list = []
+    @app.post("/v1/chat/completions")
+    async def complete(ask: Ask, http: Http):
+        check_worker()
+        prompt = tokenizer.encode("\n".join(message.content for message in ask.messages))
+        stop = frozenset([tokenizer.eos_token_id])
+        request = Request(prompt, ask.max_tokens, stop, ask.temperature, ask.seed)
+        try:
+            engine.check(request)
+        except ValueError as problem:
+            raise HTTPException(400, str(problem)) from None
 
-        def on_complete(text: str) -> None:
-            output_text.append(text)
-            loop.call_soon_threadsafe(done_event.set)
+        head = {"id": f"chatcmpl-{uuid4().hex}", "created": int(time.time()), "model": name}
+        if ask.stream:
+            return StreamingResponse(events(request, head), media_type="text/event-stream")
 
-        import uuid
-        inference_req = InferenceRequest(
-            request_id=str(uuid.uuid4()),
-            prompt=req.prompt,
-            max_tokens=req.max_tokens,
-            temperature=req.temperature,
-            priority=0,
-            callback=on_complete,
-        )
-        inference_req.prompt_token_ids = _tokenizer.encode(req.prompt)
+        text = ""
+        async with aclosing(pieces(request)) as answer:
+            async for piece in answer:
+                text += piece
+                if await http.is_disconnected():
+                    break
+        message = {"role": "assistant", "content": text}
+        read, written = len(request.prompt), len(request.answer)
+        return head | {
+            "object": "chat.completion",
+            "choices": [{"index": 0, "message": message, "finish_reason": request.ended}],
+            "usage": {"prompt_tokens": read, "completion_tokens": written, "total_tokens": read + written},
+        }
 
-        with _engine_lock:
-            _engine.submit(inference_req)
+    @app.get("/stats")
+    async def stats() -> dict:
+        check_worker()
+        answer: Future[dict] = Future()
+        worker.inbox.put(lambda: answer.set_result(engine.stats()))
+        return await asyncio.wrap_future(answer)
 
-        # Step the engine in a thread until this request completes
-        async def run_engine():
-            while not done_event.is_set():
-                with _engine_lock:
-                    _engine.scheduler_step()
-                await asyncio.sleep(0.001)
+    @app.get("/health")
+    async def health() -> dict:
+        check_worker()
+        return {"status": "ok", "model": name}
 
-        await asyncio.wait_for(run_engine(), timeout=120.0)
-        text = output_text[0] if output_text else ""
-
-        return GenerateResponse(
-            text=req.prompt + " " + text,
-            prompt_tokens=len(inference_req.prompt_token_ids or []),
-            generated_tokens=len(inference_req.generated_token_ids),
-            tokens_per_sec=_engine.stats().tokens_per_sec,
-            strategy="batched",
-        )
-
-    raise HTTPException(status_code=400, detail=f"Unknown strategy: {req.strategy}")
+    return app
 
 
-@app.get("/stats", response_model=StatsResponse)
-async def stats():
-    """Return engine statistics."""
-    if _engine is None:
-        raise HTTPException(status_code=503, detail="Engine not initialized")
-    s = _engine.stats()
-    return StatsResponse(
-        uptime_sec=time.perf_counter() - _start_time,
-        active_requests=s.active_requests,
-        pending_requests=s.pending_requests,
-        tokens_per_sec=s.tokens_per_sec,
-        avg_batch_size=s.avg_batch_size,
-        paged_cache_pages_used=s.paged_cache["used_pages"],
-        paged_cache_pages_free=s.paged_cache["free_pages"],
-        paged_cache_fragmentation=s.paged_cache["fragmentation_rate"],
-        kv_cache_formula_gpt2_1024_bytes=kv_cache_size_formula(seq_len=1024),
-    )
+def main() -> None:
+    import uvicorn
 
+    from .model import load
 
-@app.get("/health")
-async def health():
-    return {"status": "ok", "model": "gpt2", "model_loaded": _model is not None}
+    parser = argparse.ArgumentParser(description="Serve GPT-2 with one of the four engines.")
+    parser.add_argument("--version", type=int, default=3, choices=range(4))
+    parser.add_argument("--seats", type=int, default=8, help="how many are served together (v2 and v3)")
+    parser.add_argument("--slots", type=int, default=1024, help="the memory, in tokens")
+    parser.add_argument("--device", default="cpu", help="cpu, cuda or mps")
+    parser.add_argument("--port", type=int, default=8000)
+    args = parser.parse_args()
+    model, tokenizer = load(slots=args.slots, device=args.device)
+    uvicorn.run(create_app(build(args.version, model, args.seats), tokenizer), port=args.port)
 
 
 if __name__ == "__main__":
-    uvicorn.run("src.server:app", host="0.0.0.0", port=8000, reload=False)
+    main()

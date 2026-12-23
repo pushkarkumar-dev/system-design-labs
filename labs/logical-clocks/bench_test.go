@@ -1,135 +1,81 @@
-// Benchmarks for the logical clocks library.
+// How long a stamp takes, for one clock with 5 and with 100 machines.
 //
-// Run with:
-//
-//	go test -bench=. -benchmem -benchtime=3s ./...
-//
-// Typical results on an M2 MacBook Pro (estimated — run locally for real numbers):
-//
-//	BenchmarkLamportTick-10           45,000,000 ops/sec    ~22 ns/op
-//	BenchmarkVectorTick5Nodes-10       8,000,000 ops/sec   ~125 ns/op
-//	BenchmarkHLCNow-10                12,000,000 ops/sec    ~83 ns/op
-//	BenchmarkHappensBefore5Nodes-10   80,000,000 ops/sec    ~12 ns/op
-package bench_test
+//	go test -run '^$' -bench . -benchmem
+package clocks_test
 
 import (
 	"fmt"
 	"testing"
+	"time"
 
-	"dev.pushkar/logical-clocks/pkg/clocks"
+	"dev.pushkar/logical-clocks/pkg/v0"
+	"dev.pushkar/logical-clocks/pkg/v1"
+	"dev.pushkar/logical-clocks/pkg/v2"
+	"dev.pushkar/logical-clocks/pkg/v3"
 )
 
-// BenchmarkLamportTick measures pure Lamport increment throughput.
-// This is essentially an atomic increment — the fastest logical clock.
-func BenchmarkLamportTick(b *testing.B) {
-	c := clocks.NewLamport()
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_ = c.Tick()
+func wall() int64 { return time.Now().UnixMilli() }
+
+// a vector clock that knows this many machines
+func vectorOf(name string, machines int) *v2.Clock {
+	c := v2.New(name)
+	for i := 1; i < machines; i++ {
+		c.Receive(v2.New(fmt.Sprint("machine ", i)).Event())
 	}
+	return c
 }
 
-// BenchmarkLamportSendReceive measures a full send+receive cycle.
-func BenchmarkLamportSendReceive(b *testing.B) {
-	sender := clocks.NewLamport()
-	receiver := clocks.NewLamport()
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		ts := sender.Send()
-		receiver.Receive(ts)
+func BenchmarkEvent(b *testing.B) {
+	b.Run("v0", func(b *testing.B) {
+		c := v0.New("ana", wall)
+		for i := 0; i < b.N; i++ {
+			c.Event()
+		}
+	})
+	b.Run("v1", func(b *testing.B) {
+		c := v1.New("ana")
+		for i := 0; i < b.N; i++ {
+			c.Event()
+		}
+	})
+	for _, machines := range []int{5, 100} {
+		b.Run(fmt.Sprintf("v2_%d_machines", machines), func(b *testing.B) {
+			c := vectorOf("ana", machines)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				c.Event()
+			}
+		})
 	}
+	b.Run("v3", func(b *testing.B) {
+		c := v3.New("ana", wall)
+		for i := 0; i < b.N; i++ {
+			c.Event()
+		}
+	})
 }
 
-// BenchmarkVectorTick5Nodes measures vector clock tick with 5 nodes.
-// The map copy on Send() is the dominant cost.
-func BenchmarkVectorTick5Nodes(b *testing.B) {
-	v := clocks.NewVector("node-1")
-	// Pre-populate with 5 nodes (typical distributed system)
-	for i := 2; i <= 5; i++ {
-		other := clocks.NewVector(fmt.Sprintf("node-%d", i))
-		v.Receive(other.Send())
+// Compare two stamps, as the sort of a log does.
+func BenchmarkCompare(b *testing.B) {
+	b.Run("v1", func(b *testing.B) {
+		x, y := v1.New("ana").Event(), v1.New("ben").Event()
+		for i := 0; i < b.N; i++ {
+			x.Compare(y)
+		}
+	})
+	for _, machines := range []int{5, 100} {
+		b.Run(fmt.Sprintf("v2_%d_machines", machines), func(b *testing.B) {
+			x, y := vectorOf("ana", machines).Event(), vectorOf("ben", machines).Event()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				x.Compare(y)
+			}
+		})
 	}
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		v.Tick()
-	}
-}
-
-// BenchmarkVectorSend5Nodes measures vector send (tick + copy) with 5 nodes.
-func BenchmarkVectorSend5Nodes(b *testing.B) {
-	v := clocks.NewVector("node-1")
-	for i := 2; i <= 5; i++ {
-		other := clocks.NewVector(fmt.Sprintf("node-%d", i))
-		v.Receive(other.Send())
-	}
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_ = v.Send()
-	}
-}
-
-// BenchmarkHLCNow measures HLC timestamp generation throughput.
-// Includes mutex lock, wall clock read, and potential counter increment.
-func BenchmarkHLCNow(b *testing.B) {
-	h := clocks.NewHLC()
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_ = h.Now()
-	}
-}
-
-// BenchmarkHappensBefore5Nodes measures the happens-before comparison on
-// 5-element vector clocks. This is a pure computation — no locks.
-func BenchmarkHappensBefore5Nodes(b *testing.B) {
-	// Construct two vector clocks that have a happens-before relationship
-	a := clocks.NewVector("A")
-	c := clocks.NewVector("C")
-
-	// Simulate a 5-node system
-	for _, id := range []string{"B", "D", "E"} {
-		n := clocks.NewVector(id)
-		vec := n.Send()
-		a.Receive(vec)
-	}
-	a.Tick()
-	vecA := a.Send()
-	c.Receive(vecA)
-	vecC := c.Vector()
-
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_ = clocks.HappensBefore(vecA, vecC)
-	}
-}
-
-// BenchmarkConcurrentDetection5Nodes measures concurrent event detection.
-// Two nodes that have never communicated — their clocks are concurrent.
-func BenchmarkConcurrentDetection5Nodes(b *testing.B) {
-	a := clocks.NewVector("A")
-	c := clocks.NewVector("C")
-
-	// Each knows about 5 nodes total but has not communicated with the other
-	for _, id := range []string{"B", "D", "E"} {
-		n := clocks.NewVector(id)
-		vec := n.Send()
-		a.Receive(vec)
-		c.Receive(vec)
-	}
-	a.Tick()
-	c.Tick()
-
-	vecA := a.Vector()
-	vecC := c.Vector()
-
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		_ = clocks.Concurrent(vecA, vecC)
-	}
+	b.Run("v3", func(b *testing.B) {
+		x, y := v3.New("ana", wall).Event(), v3.New("ben", wall).Event()
+		for i := 0; i < b.N; i++ {
+			x.Compare(y)
+		}
+	})
 }

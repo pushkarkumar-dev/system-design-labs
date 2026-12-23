@@ -17,23 +17,32 @@
 //!
 //! On open, we read records sequentially. We stop at:
 //!   1. Unexpected EOF — the last write was interrupted; safe to stop here.
-//!   2. Bad MAGIC byte — file pointer is misaligned; corruption.
-//!   3. CRC mismatch  — the write completed partially; stop before this record.
+//!   2. Bad MAGIC byte — no record starts here.
+//!   3. CRC mismatch  — the bytes are not the bytes that were written.
 //!
-//! Records before the stop point are good. Records at or after it are lost.
-//! This is correct: WAL only guarantees durability of fsynced records.
+//! Records before the stop point are good, everything from it on is cut off.
+//! After a power cut that is right: only the last record can be torn, and
+//! nobody got an OK for it. It is wrong when a disk damages an old record in
+//! the middle: good records behind it are cut off too. v1 cannot tell the two
+//! apart (v3 can, in its closed segments).
 //!
 //! Before reopening for append, `open()` truncates the file to the end of the
-//! last valid record (`set_len` + fsync). Without this, the next append would
-//! land *after* the torn bytes, and the following recovery would stop at the
-//! torn record and never reach it: an acknowledged write would be lost.
+//! last valid record (`set_len`). Without this, the next append would land
+//! *after* the torn bytes, and the following recovery would stop at the torn
+//! record and never reach it: an acknowledged write would be lost.
 //!
 //! ## Durability
 //!
-//! `append()` calls `sync_all()` (fsync) before returning. This is expensive
-//! (~3,000 appends/sec on NVMe) but gives the strongest durability guarantee:
-//! once `append()` returns, the record will survive a power failure.
-//! v2 trades some of this guarantee for throughput via group commit.
+//! `append()` calls `sync_all()` (fsync) before returning, so once it returns
+//! Ok, the record survives a power failure. The price: every record waits for
+//! an fsync of its own. v2 keeps the promise and shares the fsync.
+//!
+//! ## After an error
+//!
+//! When a write or an fsync fails, nobody knows how much of the record is in
+//! the file. The log refuses to go on until it is opened again: opening reads
+//! what is really there. Without this, the next record gets an offset that
+//! another record already has on the disk.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -50,6 +59,7 @@ pub struct Wal {
     writer: BufWriter<File>,
     path: PathBuf,
     next_offset: u64,
+    failed: bool,
 }
 
 impl Wal {
@@ -66,17 +76,16 @@ impl Wal {
 
         // Append mode: every write goes to the current end of file, which is
         // now the end of the last valid record.
-
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        // A new file is only safe when its name is on the disk too.
+        crate::sync_parent(path)?;
 
         Ok((
             Self {
                 writer: BufWriter::new(file),
                 path: path.to_path_buf(),
                 next_offset,
+                failed: false,
             },
             recovered,
         ))
@@ -84,33 +93,42 @@ impl Wal {
 
     /// Append a record and fsync before returning.
     ///
-    /// The fsync is the expensive part. On a modern NVMe SSD this takes
-    /// ~300–500μs, which caps throughput at ~3,000 writes/sec regardless of
-    /// how small the record is. This is the problem v2 solves with group commit.
+    /// The fsync is the expensive part, and a small record waits as long as a
+    /// big one. This is the problem v2 solves with group commit.
     pub fn append(&mut self, data: &[u8]) -> io::Result<u64> {
-        let offset = self.next_offset;
+        let len = u32::try_from(data.len()).map_err(io::Error::other)?;
+        self.begin()?;
 
+        let offset = self.next_offset;
         let crc = checksum(data);
 
-        // Write header + data
+        // Header, then data: all of it lands in the program's own buffer.
         self.writer.write_all(&[MAGIC])?;
         self.writer.write_all(&crc.to_le_bytes())?;
-        self.writer.write_all(&(data.len() as u32).to_le_bytes())?;
+        self.writer.write_all(&len.to_le_bytes())?;
         self.writer.write_all(data)?;
 
-        // Flush the BufWriter (kernel buffer), then fsync (storage device).
-        // Both steps are required for true durability.
+        // flush: from the program to the operating system.
+        // sync_all: from the operating system to the disk. Both are needed.
         self.writer.flush()?;
         self.writer.get_ref().sync_all()?;
 
+        self.failed = false;
         self.next_offset += 1;
         Ok(offset)
     }
 
+    /// Marks the log as failed until the write is through: any `?` in
+    /// `append` that returns early leaves the mark, and the next call stops here.
+    fn begin(&mut self) -> io::Result<()> {
+        if std::mem::replace(&mut self.failed, true) {
+            return Err(crate::failed_before());
+        }
+        Ok(())
+    }
+
     pub fn replay(&self, from_offset: u64) -> io::Result<Vec<LogRecord>> {
-        let (mut records, _) = recover(&self.path)?;
-        records.retain(|r| r.offset >= from_offset);
-        Ok(records)
+        read_from(&self.path, from_offset)
     }
 
     pub fn next_offset(&self) -> u64 {
@@ -124,11 +142,23 @@ fn checksum(data: &[u8]) -> u32 {
     h.finalize()
 }
 
+/// The good records of a log file from `from_offset` on. Changes nothing.
+pub fn read_from(path: &Path, from_offset: u64) -> io::Result<Vec<LogRecord>> {
+    let (mut records, _) = recover(path)?;
+    records.retain(|r| r.offset >= from_offset);
+    Ok(records)
+}
+
 /// Recover all valid records, then cut off any torn tail so the next append
-/// starts exactly where the last valid record ends. Shared with v2.
+/// starts exactly where the last valid record ends. Shared with v2 and v3.
+///
+/// The fsync at the end also covers records that are not torn: after a killed
+/// program they may be in the memory of the operating system only. We are about
+/// to hand them out as facts, so they have to be on the disk first.
 pub(crate) fn recover_and_truncate(path: &Path) -> io::Result<Vec<LogRecord>> {
     let (records, valid_len) = recover(path)?;
-    let file_len = std::fs::metadata(path)?.len();
+    let file = OpenOptions::new().write(true).open(path)?;
+    let file_len = file.metadata()?.len();
     if file_len > valid_len {
         tracing::warn!(
             "truncating torn tail: {} garbage bytes after offset {} (byte {})",
@@ -136,16 +166,15 @@ pub(crate) fn recover_and_truncate(path: &Path) -> io::Result<Vec<LogRecord>> {
             records.len(),
             valid_len
         );
-        let file = OpenOptions::new().write(true).open(path)?;
         file.set_len(valid_len)?;
-        file.sync_all()?;
     }
+    file.sync_all()?;
     Ok(records)
 }
 
 /// Scan the file and return the valid records plus the byte length of the
 /// valid prefix (the end of the last good record).
-fn recover(path: &Path) -> io::Result<(Vec<LogRecord>, u64)> {
+pub(crate) fn recover(path: &Path) -> io::Result<(Vec<LogRecord>, u64)> {
     let file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut reader = BufReader::new(file);
@@ -193,7 +222,7 @@ fn recover(path: &Path) -> io::Result<(Vec<LogRecord>, u64)> {
         if checksum(&data) != stored_crc {
             tracing::warn!(
                 offset = records.len(),
-                "CRC mismatch — stopping recovery (partial write at crash boundary)"
+                "CRC mismatch — stopping recovery"
             );
             break;
         }

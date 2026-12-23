@@ -1,181 +1,92 @@
-// Benchmarks for the kafka-lite broker.
+// Benchmarks for the versions of the log. Run them from the root of the repo:
 //
-// Run with:
+//	node tools/bench-run.mjs kafka-lite --machine <name>
 //
-//	go test -bench=. -benchmem -benchtime=3s ./...
-//
-// Typical estimated results on an M2 MacBook Pro:
-//
-//	BenchmarkMemBrokerProduce-10       1,800,000 ops/sec   ~556 ns/op
-//	BenchmarkDiskBrokerProduce-10        380,000 ops/sec  ~2631 ns/op  (batch fsync)
-//	BenchmarkDiskBrokerConsume-10        850,000 ops/sec  ~1176 ns/op  (sequential scan)
-//	BenchmarkIndexLookup-10            5,000,000 ops/sec   ~200 ns/op  (binary search)
+// The numbers belong to one machine and its disk, so there are none here.
 package bench_test
 
 import (
 	"fmt"
-	"os"
+	"path/filepath"
 	"testing"
 
 	"dev.pushkar/kafka-lite/pkg/broker"
 )
 
-// BenchmarkMemBrokerProduce measures in-memory log append throughput.
-// Target: ≥ 1,000,000 msg/sec (limited only by memory allocation and mutex).
-func BenchmarkMemBrokerProduce(b *testing.B) {
-	br := broker.NewMemBroker()
-	payload := make([]byte, 1024) // 1 KB
-	b.ResetTimer()
-	b.ReportAllocs()
-	b.SetBytes(int64(len(payload)))
-
-	for i := 0; i < b.N; i++ {
-		br.Produce("bench", payload)
-	}
-}
-
-// BenchmarkMemBrokerConsume measures sequential read throughput from an in-memory log.
-func BenchmarkMemBrokerConsume(b *testing.B) {
-	br := broker.NewMemBroker()
-	payload := make([]byte, 1024)
-	const preload = 10_000
-	for i := 0; i < preload; i++ {
-		br.Produce("bench", payload)
-	}
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for i := 0; i < b.N; i++ {
-		msgs := br.Consume("bench", 0, 100)
-		_ = msgs
-	}
-}
-
-// BenchmarkDiskBrokerProduce measures disk-backed log append throughput with batch fsync.
-// Key metric: measures the cost of batched (not per-message) fsync.
-func BenchmarkDiskBrokerProduce(b *testing.B) {
-	dir, err := os.MkdirTemp("", "kafka-bench-*")
+func check(b *testing.B, err error) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer os.RemoveAll(dir)
+}
 
-	br, err := broker.NewDiskBroker(dir)
-	if err != nil {
-		b.Fatal(err)
+func appendAll(b *testing.B, log broker.Log, bytes int) {
+	payload := make([]byte, bytes)
+	b.SetBytes(int64(bytes))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, err := log.Append(payload)
+		check(b, err)
 	}
+}
+
+func BenchmarkAppendV0(b *testing.B) {
+	appendAll(b, broker.NewMemLog(), 1024)
+}
+
+// One flush for each message, for 8 and for 64: this is what waiting is for.
+func BenchmarkAppendV1(b *testing.B) {
+	for _, every := range []int64{1, 8, 64} {
+		b.Run(fmt.Sprintf("flush-every-%d", every), func(b *testing.B) {
+			log, err := broker.OpenFileLog(filepath.Join(b.TempDir(), "log"), every)
+			check(b, err)
+			defer log.Close()
+			appendAll(b, log, 1024)
+		})
+	}
+}
+
+// One message near the end of 10,000. v1 steps over all messages before it,
+// v2 looks into its index.
+func BenchmarkReadOne(b *testing.B) {
+	const messages = 10_000
+	v1, err := broker.OpenFileLog(filepath.Join(b.TempDir(), "log"), messages)
+	check(b, err)
+	v2, err := broker.OpenSegmentLog(b.TempDir(), broker.Sizes{
+		FlushEvery: messages, SegmentBytes: 1 << 20, IndexEvery: 4,
+	})
+	check(b, err)
+	for _, v := range []struct {
+		name string
+		log  broker.Log
+	}{{"v1", v1}, {"v2", v2}} {
+		defer v.log.Close()
+		for i := 0; i < messages; i++ {
+			_, err := v.log.Append(make([]byte, 256))
+			check(b, err)
+		}
+		b.Run(v.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				_, err := v.log.Read(messages-100, 1)
+				check(b, err)
+			}
+		})
+	}
+}
+
+// Saving a place is one flush.
+func BenchmarkCommitOffset(b *testing.B) {
+	br, err := broker.OpenBroker(b.TempDir(), broker.DefaultConfig())
+	check(b, err)
 	defer br.Close()
-
-	payload := make([]byte, 1024) // 1 KB messages
+	_, err = br.Produce("orders", 0, []byte("x"))
+	check(b, err)
+	id, err := br.JoinGroup("mail", "bench")
+	check(b, err)
 	b.ResetTimer()
-	b.ReportAllocs()
-	b.SetBytes(int64(len(payload)))
-
 	for i := 0; i < b.N; i++ {
-		if _, err := br.Produce("bench", 0, payload); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// BenchmarkDiskBrokerConsume measures sequential consume throughput from the disk log.
-// This exercises the index lookup + forward scan path.
-func BenchmarkDiskBrokerConsume(b *testing.B) {
-	dir, err := os.MkdirTemp("", "kafka-bench-consume-*")
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-
-	br, err := broker.NewDiskBroker(dir)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer br.Close()
-
-	payload := make([]byte, 256)
-	const preload = 10_000
-	for i := 0; i < preload; i++ {
-		if _, err := br.Produce("bench", 0, payload); err != nil {
-			b.Fatal(err)
-		}
-	}
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for i := 0; i < b.N; i++ {
-		// Read 100 messages starting from offset 0.
-		msgs, err := br.Consume("bench", 0, 0, 100)
-		if err != nil {
-			b.Fatal(err)
-		}
-		_ = msgs
-	}
-}
-
-// BenchmarkIndexLookup measures how quickly we can seek to an arbitrary offset
-// using the sparse index (binary search on the index file + short linear scan).
-func BenchmarkIndexLookup(b *testing.B) {
-	dir, err := os.MkdirTemp("", "kafka-bench-idx-*")
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-
-	br, err := broker.NewDiskBroker(dir)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer br.Close()
-
-	payload := make([]byte, 128)
-	const preload = 1000 // sufficient to build a multi-entry index
-	for i := 0; i < preload; i++ {
-		if _, err := br.Produce("idx-bench", 0, []byte(fmt.Sprintf("msg-%04d", i))); err != nil {
-			b.Fatal(err)
-		}
-	}
-
-	b.ResetTimer()
-	b.ReportAllocs()
-	b.SetBytes(int64(len(payload)))
-
-	for i := 0; i < b.N; i++ {
-		// Seek to a message in the middle of the log — exercises binary search.
-		msgs, err := br.Consume("idx-bench", 0, int64(i%preload), 1)
-		if err != nil {
-			b.Fatal(err)
-		}
-		_ = msgs
-	}
-}
-
-// BenchmarkConsumerGroupCommit measures the latency of committing a group offset.
-// This writes a record to the __consumer_offsets topic, so it reflects disk write latency.
-func BenchmarkConsumerGroupCommit(b *testing.B) {
-	dir, err := os.MkdirTemp("", "kafka-bench-cg-*")
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-
-	br, err := broker.NewDiskBroker(dir)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer br.Close()
-
-	memberID, _ := br.JoinGroup("bench-group", "bench-consumer")
-	br.Heartbeat("bench-group", memberID)
-
-	b.ResetTimer()
-	b.ReportAllocs()
-
-	for i := 0; i < b.N; i++ {
-		if err := br.CommitOffset("bench-group", "bench-topic", 0, int64(i)); err != nil {
-			b.Fatal(err)
-		}
+		check(b, br.Heartbeat("mail", id))
+		check(b, br.CommitOffset(id, broker.Place{Group: "mail", Topic: "orders", Offset: int64(i % 2)}))
 	}
 }

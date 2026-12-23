@@ -1,114 +1,100 @@
 package dev.pushkar.raft;
 
-import org.springframework.web.client.RestClient;
+import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.web.client.RestClient;
 
+import java.net.http.HttpClient;
+import java.time.Duration;
 import java.util.List;
-import java.util.Optional;
+import java.util.Map;
 
 /**
- * HTTP client for a single Raft node.
+ * One node of the cluster, over HTTP. It wraps the routes of
+ * {@code labs/raft/cmd/server/main.go}.
  *
- * <p>Every node in the cluster runs the same HTTP API. This class wraps
- * the four routes exposed by {@code labs/raft/cmd/server/main.go}:
- * <ul>
- *   <li>GET /state  — node identity, role, and commit index</li>
- *   <li>GET /log    — raw log entries (for verification)</li>
- *   <li>POST /command — submit a command; returns 503 if not the leader</li>
- *   <li>GET /health — liveness check</li>
- * </ul>
- *
- * <p>Callers should not use this class directly for writes.  Use
- * {@link RaftClusterService} instead, which handles the leader-redirect loop.
+ * <p>For writes use {@link RaftClusterService}: it finds the node that leads.
  */
 public class RaftClient {
 
-    /** Immutable description of a node's current state. */
+    /** What a node says about itself. {@code leader} is 0 when it knows of none. */
     public record NodeState(
             int id,
             String state,
             int term,
+            int leader,
             int commitIndex,
+            int lastIndex,
             int logLen,
             boolean isLeader) {}
 
-    /** A single entry in the replicated log. */
-    public record LogEntry(int term, String command) {}
+    public record LogEntry(int index, int term, String command) {}
 
-    /** Result of submitting a command to a node. */
-    public record CommandResult(boolean accepted, int nodeId, String error) {}
-
-    /** Liveness response. */
-    public record HealthStatus(String status, int nodeId, boolean isLeader) {}
-
-    // ── Fields ────────────────────────────────────────────────────────────────
+    /**
+     * The answer to a command. There are three kinds:
+     * <ul>
+     *   <li>{@code committed}: most nodes have it. It will not go away.</li>
+     *   <li>{@link #refused()}: nothing has happened. Ask another node.</li>
+     *   <li>anything else: unknown. It may still be carried out, or never.</li>
+     * </ul>
+     */
+    public record CommandResult(boolean committed, int nodeId, String value, int leader, String error) {
+        public boolean refused() {
+            return "not the leader".equals(error) || "this node is off".equals(error);
+        }
+    }
 
     private final RestClient http;
     private final String baseUrl;
 
-    // ── Construction ──────────────────────────────────────────────────────────
-
-    public RaftClient(String baseUrl) {
+    /** @param timeout how long to wait for an answer, at most */
+    public RaftClient(String baseUrl, Duration timeout) {
         this.baseUrl = baseUrl;
-        this.http = RestClient.builder()
-                .baseUrl(baseUrl)
-                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
-                .build();
+        // The HTTP client of the JDK: when the connection breaks, or the answer
+        // stops in the middle, that comes as a ResourceAccessException.
+        var requests = new JdkClientHttpRequestFactory(
+                HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build());
+        requests.setReadTimeout(timeout);
+        this.http = RestClient.builder().baseUrl(baseUrl).requestFactory(requests).build();
     }
 
     public String baseUrl() { return baseUrl; }
 
-    // ── API methods ───────────────────────────────────────────────────────────
-
-    /** Returns the node's current state (role, term, commitIndex). */
     public NodeState getState() {
-        return http.get()
-                .uri("/state")
-                .retrieve()
-                .body(NodeState.class);
+        return http.get().uri("/state").retrieve().body(NodeState.class);
     }
 
-    /** Returns all log entries currently stored on this node. */
+    /** The entries that this node keeps after its last snapshot. */
     public List<LogEntry> getLog() {
-        return http.get()
-                .uri("/log")
-                .retrieve()
-                .body(new org.springframework.core.ParameterizedTypeReference<>() {});
+        return http.get().uri("/log").retrieve().body(new ParameterizedTypeReference<>() {});
     }
 
     /**
-     * Submits a command to this node.
+     * Gives a command to this node and waits until most nodes have it.
      *
-     * <p>Returns a {@link CommandResult} with {@code accepted=false} and
-     * {@code error="not the leader"} (HTTP 503) when this node is not the leader.
-     * The caller must detect this and retry against the actual leader.
+     * <p>An error status is not an exception here. The server always says in
+     * the body what has happened, and the caller has to look at it.
      */
-    public CommandResult submitCommand(String cmd) {
-        record Req(String cmd) {}
-        try {
-            return http.post()
-                    .uri("/command")
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .body(new Req(cmd))
-                    .retrieve()
-                    .body(CommandResult.class);
-        } catch (org.springframework.web.client.HttpClientErrorException |
-                 org.springframework.web.client.HttpServerErrorException ex) {
-            // Parse the JSON body even for 503 responses.
-            try {
-                var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-                return mapper.readValue(ex.getResponseBodyAsString(), CommandResult.class);
-            } catch (Exception ignored) {
-                return new CommandResult(false, -1, ex.getMessage());
-            }
-        }
+    public CommandResult submitCommand(String command) {
+        return http.post()
+                .uri("/command")
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(Map.of("cmd", command))
+                .retrieve()
+                .onStatus(HttpStatusCode::isError, (request, response) -> {})
+                .body(CommandResult.class);
     }
 
-    /** Returns a simple liveness status. */
-    public HealthStatus health() {
-        return http.get()
-                .uri("/health")
-                .retrieve()
-                .body(HealthStatus.class);
+    // ── Only the server of this lab can do these ──────────────────────────────
+
+    /** Switches the node off. Its memory is gone, its disk stays. */
+    public void stop() {
+        http.post().uri("/stop").retrieve().toBodilessEntity();
+    }
+
+    public void start() {
+        http.post().uri("/start").retrieve().toBodilessEntity();
     }
 }

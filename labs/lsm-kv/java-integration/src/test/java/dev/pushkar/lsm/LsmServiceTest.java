@@ -5,20 +5,18 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.web.client.ResourceAccessException;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
-/**
- * Unit tests for {@link LsmService}.
- *
- * <p>Uses Mockito to stub {@link LsmClient} so no Rust server is needed.
- * Tests verify the caching behavior — the critical correctness property
- * of the write-through cache.
- */
+/** The cache in front of the store, with a mocked client: no Rust server needed. */
 @ExtendWith(MockitoExtension.class)
 class LsmServiceTest {
 
@@ -36,116 +34,75 @@ class LsmServiceTest {
         service = new LsmService(client, props);
     }
 
-    // ── put ───────────────────────────────────────────────────────────────────
-
     @Test
-    void put_calls_lsm_client() {
-        service.put("k", "v");
-        verify(client).put("k", "v");
-    }
-
-    @Test
-    void put_populates_cache() {
-        service.put("cached-key", "cached-value");
-
-        // get() should NOT call the client — the cache has it.
-        when(client.get(any())).thenReturn(Optional.of("wrong-value"));
-        var result = service.get("cached-key");
-
-        assertThat(result).contains("cached-value");
-        verify(client, never()).get("cached-key");
-    }
-
-    // ── get ───────────────────────────────────────────────────────────────────
-
-    @Test
-    void get_returns_empty_when_key_absent() {
-        when(client.get("missing")).thenReturn(Optional.empty());
-        assertThat(service.get("missing")).isEmpty();
-    }
-
-    @Test
-    void get_cache_miss_falls_back_to_client() {
-        when(client.get("k")).thenReturn(Optional.of("value-from-lsm"));
-        var result = service.get("k");
-
-        assertThat(result).contains("value-from-lsm");
-        verify(client).get("k");
-    }
-
-    @Test
-    void get_second_call_hits_cache_not_client() {
-        when(client.get("k")).thenReturn(Optional.of("v"));
-        service.get("k"); // miss — populates cache
-        service.get("k"); // hit — no client call
-
-        verify(client, times(1)).get("k"); // client called exactly once
-    }
-
-    // ── delete ────────────────────────────────────────────────────────────────
-
-    @Test
-    void delete_invalidates_cache() {
-        service.put("del", "old-value");    // populates cache
-        service.delete("del");               // invalidates cache + sends tombstone
-
-        when(client.get("del")).thenReturn(Optional.empty()); // LSM has tombstone
-        var result = service.get("del");
-
-        assertThat(result).isEmpty();
-        verify(client).delete("del");
-        verify(client).get("del"); // cache miss → fell back to client
-    }
-
-    @Test
-    void delete_calls_lsm_client() {
-        service.delete("any-key");
-        verify(client).delete("any-key");
-    }
-
-    // ── write-through sequence ─────────────────────────────────────────────
-
-    @Test
-    void put_overwrite_updates_cache() {
+    void a_value_that_was_just_written_comes_from_the_cache() {
         service.put("k", "v1");
-        service.put("k", "v2"); // overwrite
+        service.put("k", "v2");
 
-        // Cache should have latest value, no client.get needed.
-        var result = service.get("k");
-        assertThat(result).contains("v2");
-        verify(client, never()).get("k");
-    }
-
-    // ── health ────────────────────────────────────────────────────────────────
-
-    @Test
-    void health_up_when_client_responds() {
-        var status = new LsmClient.HealthStatus("ok", 0, 1);
-        when(client.health()).thenReturn(status);
-
-        var health = service.health();
-        assertThat(health.getStatus().getCode()).isEqualTo("UP");
-        assertThat(health.getDetails()).containsKey("l0SstableCount");
-        assertThat(health.getDetails()).containsKey("l1SstableCount");
+        assertThat(service.get("k")).contains("v2");
+        verify(client).put("k", "v1");
+        verify(client).put("k", "v2");
+        verify(client, never()).get(any());
     }
 
     @Test
-    void health_down_when_client_throws() {
-        when(client.health()).thenThrow(new RuntimeException("connection refused"));
-
-        var health = service.health();
-        assertThat(health.getStatus().getCode()).isEqualTo("DOWN");
-    }
-
-    // ── cache stats ───────────────────────────────────────────────────────────
-
-    @Test
-    void cache_hit_rate_increases_after_read_hits() {
+    void only_the_first_read_asks_the_store() {
         when(client.get("k")).thenReturn(Optional.of("v"));
-        service.get("k"); // miss
-        service.get("k"); // hit
 
-        // Hit rate should be > 0 after a cache hit.
-        assertThat(service.cacheHitRate()).isGreaterThan(0.0);
+        assertThat(service.get("k")).contains("v");
+        assertThat(service.get("k")).contains("v");
+
+        verify(client, times(1)).get("k");
+        assertThat(service.cacheHits()).isEqualTo("1 of 2");
+    }
+
+    @Test
+    void a_missing_key_is_empty_and_is_not_cached() {
+        when(client.get("missing")).thenReturn(Optional.empty(), Optional.of("written by somebody else"));
+
+        assertThat(service.get("missing")).isEmpty();
+        assertThat(service.get("missing")).contains("written by somebody else");
+    }
+
+    @Test
+    void after_a_delete_the_cache_does_not_answer() {
+        service.put("k", "v");
+        service.delete("k");
+        when(client.get("k")).thenReturn(Optional.empty());
+
+        assertThat(service.get("k")).isEmpty();
+        verify(client).delete("k");
+    }
+
+    @Test
+    void after_a_put_that_failed_the_store_is_asked() {
+        service.put("k", "old");
+        doThrow(new ResourceAccessException("the answer got lost")).when(client).put("k", "new");
+        assertThatThrownBy(() -> service.put("k", "new")).isInstanceOf(ResourceAccessException.class);
+
+        when(client.get("k")).thenReturn(Optional.of("new"));
+        assertThat(service.get("k")).contains("new");
+    }
+
+    @Test
+    void after_a_delete_that_failed_the_store_is_asked() {
+        service.put("k", "v");
+        doThrow(new ResourceAccessException("the answer got lost")).when(client).delete("k");
+        assertThatThrownBy(() -> service.delete("k")).isInstanceOf(ResourceAccessException.class);
+
+        when(client.get("k")).thenReturn(Optional.empty());
+        assertThat(service.get("k")).isEmpty();
+    }
+
+    @Test
+    void health_shows_the_files_and_is_down_without_a_server() {
+        when(client.health())
+                .thenReturn(new LsmClient.HealthStatus("ok", List.of("5-5.sst", "1-4.sst")))
+                .thenThrow(new ResourceAccessException("connection refused"));
+
+        var up = service.health();
+        assertThat(up.getStatus().getCode()).isEqualTo("UP");
+        assertThat(up.getDetails()).containsEntry("files", List.of("5-5.sst", "1-4.sst"));
+        assertThat(service.health().getStatus().getCode()).isEqualTo("DOWN");
     }
 }

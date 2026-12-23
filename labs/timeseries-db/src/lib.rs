@@ -1,25 +1,25 @@
-//! # Time-Series Database
+//! A time series database in four versions. The points are the same for all of
+//! them: a time and a value, again and again.
 //!
-//! Three staged implementations:
+//! - [`v0`]: 16 bytes for every point.
+//! - [`v1`]: the time as "how much did the step change". On time costs 1 bit.
+//! - [`v2`]: also the value as "which bits changed" (both from the Gorilla paper).
+//! - [`v3`]: points in packed pieces, and a summary for every minute and hour, so
+//!   that old points can be deleted.
 //!
-//! - `v0` — in-memory TSDB using BTreeMap for free range scans.
-//! - `v1` — Gorilla-style compression: delta-delta timestamps + XOR floats.
-//! - `v2` — Downsampling and retention tiers via Tokio background task.
+//! v0, v1 and v2 are the same two functions: `pack` turns points into bytes,
+//! `unpack` turns the bytes into exactly the same points again.
 
+pub mod bits;
 pub mod v0;
 pub mod v1;
 pub mod v2;
+pub mod v3;
 
-/// A single time-series data point.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
-pub struct DataPoint {
-    /// Unix timestamp in milliseconds.
-    pub timestamp: i64,
+/// One measurement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    /// Milliseconds since 1970.
+    pub time: i64,
     pub value: f64,
-}
-
-impl DataPoint {
-    pub fn new(timestamp: i64, value: f64) -> Self {
-        Self { timestamp, value }
-    }
 }

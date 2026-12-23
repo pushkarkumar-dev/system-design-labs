@@ -6,7 +6,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Vector Clock — Java port of the Go v1 implementation.
+ * One number for every machine, as in {@code pkg/v2} of the Go code.
  *
  * <p>Each node maintains a counter for every other node it has communicated with.
  * On send, the full vector is attached to the message. On receive, the element-wise
@@ -18,8 +18,8 @@ import java.util.concurrent.ConcurrentHashMap;
  *   <li>Concurrent: neither A happened-before B nor B happened-before A</li>
  * </ul>
  *
- * <p>This is how DynamoDB detects write conflicts, how Riak handles siblings,
- * and how CRDTs determine whether two replicas have seen each other's state.
+ * <p>The Dynamo paper (2007) and Riak use this to notice that two copies of a
+ * value were changed at the same time.
  *
  * <p>Implementation note: we use {@code ConcurrentHashMap} here but still
  * synchronize on {@code this} for compound operations (read-modify-write on
@@ -104,15 +104,18 @@ public class VectorClock {
     }
 
     /**
-     * Returns true if neither a happened-before b nor b happened-before a.
-     * Concurrent events represent genuine parallelism.
+     * Returns true if neither a happened-before b nor b happened-before a:
+     * each of them knows something that the other one does not.
      *
-     * @param a first vector clock snapshot
-     * @param b second vector clock snapshot
-     * @return true if a and b are concurrent
+     * <p>Two equal vectors are the same event, and an event is not concurrent
+     * with itself.
      */
     public static boolean isConcurrent(Map<String, Long> a, Map<String, Long> b) {
-        return !happensBefore(a, b) && !happensBefore(b, a);
+        return knowsMore(a, b) && knowsMore(b, a);
+    }
+
+    private static boolean knowsMore(Map<String, Long> a, Map<String, Long> b) {
+        return a.entrySet().stream().anyMatch(e -> e.getValue() > b.getOrDefault(e.getKey(), 0L));
     }
 
     public String getNodeId() {

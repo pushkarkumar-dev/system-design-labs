@@ -8,12 +8,13 @@ import org.springframework.context.annotation.Bean;
 /**
  * Spring Boot auto-configuration for the WAL integration.
  *
- * <p>Any Spring Boot application that has this module on the classpath and
- * sets {@code wal.base-url} in {@code application.yml} gets a ready-to-inject
- * {@link WalService} bean with zero extra setup.
+ * <p>An application with this module on the classpath can inject {@link WalService}.
+ * Spring Boot finds this class through the file
+ * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}.
+ * Without that file the application does not start.
  *
- * <p>{@code @ConditionalOnMissingBean} means the app can override either bean
- * by declaring its own — standard Spring Boot customization contract.
+ * <p>{@code @ConditionalOnMissingBean} means the app can replace either bean
+ * by declaring its own.
  */
 @AutoConfiguration
 @EnableConfigurationProperties(WalProperties.class)

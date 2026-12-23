@@ -1,66 +1,80 @@
-package bench_test
+// One message to a hundred phones, and what a phone costs that says nothing.
+//
+//	go test -bench . -run '^$'
+package gateway_test
 
 import (
-	"bytes"
+	"net"
+	"net/http/httptest"
+	"sync"
 	"testing"
 
-	ws "github.com/pushkar1005/system-design-labs/labs/websocket-gateway/pkg/ws"
+	"github.com/pushkar1005/system-design-labs/labs/websocket-gateway/pkg/trouble"
+	"github.com/pushkar1005/system-design-labs/labs/websocket-gateway/pkg/v1"
+	"github.com/pushkar1005/system-design-labs/labs/websocket-gateway/pkg/v2"
+	"github.com/pushkar1005/system-design-labs/labs/websocket-gateway/pkg/ws"
 )
 
-// BenchmarkAcceptKey measures the SHA-1 + base64 accept-key derivation.
-// At ~1.2M ops/sec this is never the gateway bottleneck.
-func BenchmarkAcceptKey(b *testing.B) {
-	key := "dGhlIHNhbXBsZSBub25jZQ=="
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_ = ws.AcceptKey(key)
-	}
-}
+const phones = 100
 
-// BenchmarkFrameEncode measures text frame encoding (no masking).
-// Server-to-client frames are never masked per RFC 6455 §5.1.
-func BenchmarkFrameEncode(b *testing.B) {
-	payload := bytes.Repeat([]byte("x"), 128)
-	var buf bytes.Buffer
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		buf.Reset()
-		_ = ws.WriteFrame(&buf, ws.OpcodeText, payload)
-	}
-}
-
-// BenchmarkFrameDecode measures text frame decoding (server reads unmasked).
-func BenchmarkFrameDecode(b *testing.B) {
-	var frameBuf bytes.Buffer
-	payload := bytes.Repeat([]byte("y"), 128)
-	_ = ws.WriteFrame(&frameBuf, ws.OpcodeText, payload)
-	frameBytes := frameBuf.Bytes()
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		r := bytes.NewReader(frameBytes)
-		_, _ = ws.ReadFrame(r)
-	}
-}
-
-// BenchmarkHubBroadcast100 measures the throughput of broadcasting one message
-// to 100 clients via buffered channels. This is the core hot path.
-func BenchmarkHubBroadcast100(b *testing.B) {
-	hub := ws.NewHub(200)
-
-	for i := 0; i < 100; i++ {
-		c := ws.NewTestClient(i, hub)
-		_ = hub.Register(c)
-		hub.JoinRoom(c, "bench-room")
-		go func(cl *ws.Client) {
-			for range cl.SendBuf() {
+// BenchmarkSay is the time until the last of a hundred phones has a message.
+// All lines are quick, real connections on this computer.
+func BenchmarkSay(b *testing.B) {
+	for _, version := range trouble.Versions {
+		b.Run(version.Name, func(b *testing.B) {
+			server := httptest.NewServer(version.New(v2.PingEvery, v2.PongWait))
+			defer server.Close()
+			var here, heard sync.WaitGroup
+			var speaker *ws.Client
+			for range phones {
+				line, err := net.Dial("tcp", server.Listener.Addr().String())
+				if err != nil {
+					b.Fatal(err)
+				}
+				defer line.Close()
+				phone, err := ws.Dial(line, "/ws?room=tea&user=ann")
+				if err != nil {
+					b.Fatal(err)
+				}
+				speaker = phone
+				here.Add(1)
+				go listen(phone, &here, &heard)
 			}
-		}(c)
+			here.Wait()
+			b.ResetTimer()
+			for range b.N {
+				heard.Add(phones)
+				speaker.Say("tea?")
+				heard.Wait()
+			}
+		})
 	}
+}
 
-	msg := []byte(`{"event":"message","room":"bench-room","content":"benchmark"}`)
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		hub.Broadcast("bench-room", msg)
+// listen counts the messages. The first event after joining says that this
+// phone is in the room.
+func listen(phone *ws.Client, here, heard *sync.WaitGroup) {
+	first := true
+	for {
+		text, err := phone.Read()
+		if err != nil {
+			return
+		}
+		if first {
+			here.Done()
+			first = false
+		}
+		if len(text) > 10 && text[:11] == `{"event":"m` {
+			heard.Done()
+		}
+	}
+}
+
+// BenchmarkEmptyQueue: look at B/op. Every phone has a queue, and its places
+// cost memory also when nobody says anything.
+func BenchmarkEmptyQueue(b *testing.B) {
+	b.ReportAllocs()
+	for range b.N {
+		v1.NewMember("ann")
 	}
 }

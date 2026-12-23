@@ -1,150 +1,121 @@
+// Package ws speaks the WebSocket protocol (RFC 6455): the handshake, and the
+// frames after it. Every version of the gateway uses it.
 package ws
 
 import (
 	"encoding/binary"
-	"errors"
 	"io"
 )
 
-// Opcode values defined in RFC 6455 §5.2.
+// The kinds of frames. The RFC calls this number the opcode.
 const (
-	OpcodeContinuation = 0x0
-	OpcodeText         = 0x1
-	OpcodeBinary       = 0x2
-	OpcodeClose        = 0x8
-	OpcodePing         = 0x9
-	OpcodePong         = 0xA
+	more   = 0x0 // the next piece of a message
+	text   = 0x1
+	hangUp = 0x8
+	ping   = 0x9
+	pong   = 0xA
 )
 
-// ErrFrameTooLarge is returned when a frame payload exceeds MaxFrameSize.
-var ErrFrameTooLarge = errors.New("ws: frame payload too large")
+// MaxMessage is the longest message we take.
+const MaxMessage = 64 << 10
 
-// MaxFrameSize is the maximum accepted payload size (16 MB).
-const MaxFrameSize = 16 << 20
-
-// Frame represents a parsed WebSocket frame.
+// Frame is one piece on the wire:
+//
+//	byte 0    last piece (1 bit), reserved (3), kind (4)
+//	byte 1    masked (1 bit), length (7)
+//	then      2 more bytes of length when it says 126, 8 more when it says 127
+//	then      4 bytes of mask, if there is one
+//	then      the body
 type Frame struct {
-	Fin     bool
-	Opcode  byte
-	Masked  bool
-	Payload []byte
+	Last   bool
+	Kind   byte
+	Masked bool
+	Body   []byte
 }
 
-// ReadFrame reads and parses one WebSocket frame from r.
-// If the frame is masked (client-to-server frames always must be), the payload
-// is unmasked in place before returning.
-//
-// Frame wire format (RFC 6455 §5.2):
-//
-//	byte 0:  FIN(1) RSV1(1) RSV2(1) RSV3(1) Opcode(4)
-//	byte 1:  MASK(1) Payload-Len(7)
-//	[2 bytes if Payload-Len==126: extended 16-bit length]
-//	[8 bytes if Payload-Len==127: extended 64-bit length]
-//	[4 bytes if MASK==1: masking key]
-//	[payload bytes]
+// refusal is a reason to end a connection, with its number from the RFC.
+type refusal struct {
+	code uint16
+	why  string
+}
+
+func (r refusal) Error() string { return r.why }
+
+// ReadFrame reads one frame and takes its mask off.
 func ReadFrame(r io.Reader) (Frame, error) {
-	var header [2]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
+	head := make([]byte, 2)
+	if _, err := io.ReadFull(r, head); err != nil {
 		return Frame{}, err
 	}
+	f := Frame{
+		Last:   head[0]&0x80 != 0,
+		Kind:   head[0] & 0x0F,
+		Masked: head[1]&0x80 != 0,
+	}
+	if head[0]&0x70 != 0 {
+		return f, refusal{1002, "a reserved bit is set"}
+	}
 
-	fin := (header[0] & 0x80) != 0
-	opcode := header[0] & 0x0F
-	masked := (header[1] & 0x80) != 0
-	payloadLen := int64(header[1] & 0x7F)
-
-	switch payloadLen {
+	// The length has no sign. As a signed number, a very long length would turn
+	// negative, and pass every "is it too long?".
+	size := uint64(head[1] & 0x7F)
+	var err error
+	switch size {
 	case 126:
-		var ext [2]byte
-		if _, err := io.ReadFull(r, ext[:]); err != nil {
-			return Frame{}, err
-		}
-		payloadLen = int64(binary.BigEndian.Uint16(ext[:]))
+		size, err = readNumber(r, 2)
 	case 127:
-		var ext [8]byte
-		if _, err := io.ReadFull(r, ext[:]); err != nil {
-			return Frame{}, err
-		}
-		payloadLen = int64(binary.BigEndian.Uint64(ext[:]))
+		size, err = readNumber(r, 8)
+	}
+	if err != nil {
+		return f, err
+	}
+	if size > MaxMessage {
+		return f, refusal{1009, "the message is too long"}
 	}
 
-	if payloadLen > MaxFrameSize {
-		return Frame{}, ErrFrameTooLarge
-	}
-
-	var maskKey [4]byte
-	if masked {
-		if _, err := io.ReadFull(r, maskKey[:]); err != nil {
-			return Frame{}, err
+	var mask [4]byte
+	if f.Masked {
+		if _, err := io.ReadFull(r, mask[:]); err != nil {
+			return f, err
 		}
 	}
-
-	payload := make([]byte, payloadLen)
-	if payloadLen > 0 {
-		if _, err := io.ReadFull(r, payload); err != nil {
-			return Frame{}, err
-		}
+	f.Body = make([]byte, size)
+	if _, err := io.ReadFull(r, f.Body); err != nil {
+		return f, err
 	}
-
-	if masked {
-		Unmask(payload, maskKey)
+	for i := range f.Body {
+		f.Body[i] ^= mask[i%4]
 	}
-
-	return Frame{
-		Fin:     fin,
-		Opcode:  opcode,
-		Masked:  masked,
-		Payload: payload,
-	}, nil
+	return f, nil
 }
 
-// Unmask applies the WebSocket masking algorithm (RFC 6455 §5.3) to payload.
-// The same function is used for masking and unmasking (XOR is its own inverse).
-func Unmask(payload []byte, key [4]byte) {
-	for i, b := range payload {
-		payload[i] = b ^ key[i%4]
-	}
+func readNumber(r io.Reader, size int) (uint64, error) {
+	var b [8]byte
+	_, err := io.ReadFull(r, b[8-size:])
+	return binary.BigEndian.Uint64(b[:]), err
 }
 
-// WriteFrame encodes and writes a WebSocket frame to w.
-// Server-to-client frames must NOT be masked (RFC 6455 §5.1).
-func WriteFrame(w io.Writer, opcode byte, payload []byte) error {
-	payloadLen := len(payload)
+// writeFrame sends a frame from the server, which has no mask.
+//
+// Head and body go out in one Write. Two goroutines write to a connection: one
+// sends the messages, the other one answers pings. A connection finishes one
+// Write before it starts the next, so their frames never mix.
+func writeFrame(w io.Writer, kind byte, body []byte) error {
+	frame := head(kind, len(body), 0)
+	frame = append(frame, body...)
+	_, err := w.Write(frame)
+	return err
+}
 
-	// byte 0: FIN=1, RSV=0, opcode
-	header := []byte{0x80 | opcode}
-
+// head writes the first bytes of a frame that is whole. `masked` is 0 or 0x80.
+func head(kind byte, size int, masked byte) []byte {
+	first := 0x80 | kind
 	switch {
-	case payloadLen <= 125:
-		header = append(header, byte(payloadLen))
-	case payloadLen <= 65535:
-		header = append(header, 126)
-		var ext [2]byte
-		binary.BigEndian.PutUint16(ext[:], uint16(payloadLen))
-		header = append(header, ext[:]...)
+	case size < 126:
+		return []byte{first, masked | byte(size)}
+	case size < 1<<16:
+		return binary.BigEndian.AppendUint16([]byte{first, masked | 126}, uint16(size))
 	default:
-		header = append(header, 127)
-		var ext [8]byte
-		binary.BigEndian.PutUint64(ext[:], uint64(payloadLen))
-		header = append(header, ext[:]...)
+		return binary.BigEndian.AppendUint64([]byte{first, masked | 127}, uint64(size))
 	}
-
-	if _, err := w.Write(header); err != nil {
-		return err
-	}
-	if payloadLen > 0 {
-		if _, err := w.Write(payload); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// CloseFrame builds a close frame payload: 2-byte status code + optional reason.
-// Status code 1000 = Normal Closure (RFC 6455 §7.4.1).
-func CloseFrame(code uint16, reason string) []byte {
-	buf := make([]byte, 2+len(reason))
-	binary.BigEndian.PutUint16(buf, code)
-	copy(buf[2:], reason)
-	return buf
 }

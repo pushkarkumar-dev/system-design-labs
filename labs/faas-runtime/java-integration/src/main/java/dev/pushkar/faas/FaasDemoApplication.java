@@ -4,29 +4,24 @@ import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Profile;
+import org.springframework.web.client.RestClientResponseException;
+
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.stream.IntStream;
 
 /**
- * Demo application that shows the Spring Cloud Function comparison and,
- * if the Go FaaS server is running, invokes it via FaasClient.
+ * Sends some calls to this lab's runtime and prints what they cost.
  *
- * <p>Start the Go server first (optional — demo works without it):
- * <pre>
- *   cd labs/faas-runtime
- *   go run ./cmd/server
- * </pre>
+ * Start the runtime first, in labs/faas-runtime. Try the versions 0 to 3:
+ *   go run ./cmd/server -version 1
  *
- * <p>Then run this application:
- * <pre>
- *   cd java-integration
+ * Then run this, in labs/faas-runtime/java-integration:
  *   mvn spring-boot:run
- * </pre>
  *
- * <p>Spring Cloud Function will expose the functions from
- * {@link SpringCloudFunctionComparison} at:
- * <ul>
- *   <li>POST http://localhost:8081/uppercase</li>
- *   <li>POST http://localhost:8081/reverse</li>
- * </ul>
+ * It keeps running, with the same function in Java:
+ *   curl -H 'Content-Type: text/plain' -d 7 localhost:8081/primesFunction
  */
 @SpringBootApplication
 public class FaasDemoApplication {
@@ -36,28 +31,36 @@ public class FaasDemoApplication {
     }
 
     @Bean
-    public CommandLineRunner demo(FaasClient client) {
+    @Profile("!test")
+    CommandLineRunner demo(FaasClient faas) {
         return args -> {
-            System.out.println("=== FaaS Runtime Lab — Java / Spring Cloud Function ===");
-            System.out.println();
-            System.out.println(SpringCloudFunctionComparison.snapStartExplanation());
-
-            // Try to reach the Go FaaS server. If it is not running, skip gracefully.
-            try {
-                var functions = client.listFunctions();
-                System.out.println("Go FaaS server is running. Registered functions: " + functions);
-
-                String result = client.invoke("upper", "hello from java");
-                System.out.println("invoke(upper, 'hello from java') = " + result);
-
-                var stats = client.getStats();
-                System.out.println("Stats: " + stats);
-            } catch (Exception e) {
-                System.out.println("Go FaaS server not reachable (start with: go run ./cmd/server).");
-                System.out.println("Spring Cloud Function is running on port 8081:");
-                System.out.println("  curl -X POST http://localhost:8081/uppercase -d 'hello'");
-                System.out.println("  curl -X POST http://localhost:8081/reverse   -d 'hello'");
+            System.out.println(faas.invoke("primes", "1000003"));
+            for (int round = 1; round <= 2; round++) {
+                var before = faas.stats("primes");
+                long millis = tenAtOnce(faas);
+                var after = faas.stats("primes");
+                System.out.printf("ten calls at once: %d ms, %d waited for the start-up code, %d for a photo, %d found a free room%n",
+                        millis, after.cold() - before.cold(), after.restored() - before.restored(), after.warm() - before.warm());
             }
+            for (var mistake : new String[]{"hang", "crash"}) {
+                try {
+                    faas.invoke("primes", mistake);
+                } catch (RestClientResponseException e) {
+                    System.out.println(mistake + ": " + e.getStatusCode());
+                }
+            }
+            System.out.println(faas.stats("primes"));
         };
+    }
+
+    private static long tenAtOnce(FaasClient faas) {
+        var threads = Executors.newFixedThreadPool(10);
+        long begin = System.nanoTime();
+        var calls = IntStream.range(0, 10)
+                .mapToObj(i -> CompletableFuture.supplyAsync(() -> faas.invoke("primes", "7"), threads))
+                .toList();
+        calls.forEach(CompletableFuture::join);
+        threads.shutdown();
+        return (System.nanoTime() - begin) / 1_000_000;
     }
 }

@@ -1,240 +1,181 @@
-# models.py — Mock draft and target model classes for speculative decoding.
-#
-# Real speculative decoding uses two actual neural networks — a small fast model
-# (e.g., GPT-2 124M) as the draft and a large slow model (e.g., GPT-2 1.5B or
-# LLaMA 70B) as the verifier. This lab simulates the same mathematics with
-# configurable mock models so the logic can run without downloading multi-GB weights.
-#
-# The key interface contract:
-#   - draft_model.get_probs(context_ids: list[int]) -> torch.Tensor  shape=(vocab_size,)
-#   - target_model.get_probs(context_ids: list[int]) -> torch.Tensor  shape=(vocab_size,)
-#   - Both return a probability distribution over the vocabulary at the NEXT position.
-#
-# Two mock strategies:
-#   1. MockUniformModel  — uniform distribution; acceptance rate == 1.0 always
-#   2. MockSkewedModel   — peaked Dirichlet distribution; simulates a trained LM
-#      with a dominant token at each position (controlled by temperature/concentration).
-#
-# The MockSkewedModel uses a seeded pseudo-random process keyed on context length,
-# so the same context always produces the same distribution — required for
-# deterministic tests that verify "draft output == target output at temperature=0".
+"""The language models of this lab: tokens in, chances out.
+
+One call answers for EVERY place in the text, not only for the last one:
+
+    rows = model(tokens)
+    rows[i]       # the chances for the token that comes after tokens[: i + 1]
+
+Real language models work like that too, and it is the reason why speculative
+decoding can be fast: checking five guesses needs one call, not five.
+
+`parents[i]` is the place of the token before token i. Leave it out for a normal
+line of text. Version 3 uses it to put several continuations into one call.
+"""
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
-from typing import Optional
+import random
 
 import torch
-import numpy as np
 
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
+# A language that is small enough to check every chance by hand.
+WORDS = "the a cat dog sits runs on under mat tree and . <end>".split()
+END = WORDS.index("<end>")
 
-VOCAB_SIZE = 256       # Small vocab so tests run fast (real models use 32k-128k)
-EOS_TOKEN_ID = 0       # Token 0 terminates a sequence
+# The small model has read one sentence, again and again.
+LEARNED = "the cat sits on the mat ."
+
+# What may follow each word, and how often. This is the big model.
+SENTENCES = {
+    "the": {"cat": 0.30, "dog": 0.25, "mat": 0.25, "tree": 0.20},
+    "a": {"dog": 0.30, "tree": 0.30, "cat": 0.25, "mat": 0.15},
+    "cat": {"sits": 0.50, "runs": 0.30, "and": 0.15, ".": 0.05},
+    "dog": {"runs": 0.50, "sits": 0.30, "and": 0.15, ".": 0.05},
+    "sits": {"on": 0.45, "under": 0.25, ".": 0.25, "and": 0.05},
+    "runs": {".": 0.35, "under": 0.30, "and": 0.20, "on": 0.15},
+    "on": {"the": 0.70, "a": 0.30},
+    "under": {"the": 0.60, "a": 0.40},
+    "mat": {".": 0.75, "and": 0.25},
+    "tree": {".": 0.70, "and": 0.30},
+    "and": {"the": 0.45, "a": 0.25, "sits": 0.15, "runs": 0.15},
+    ".": {"the": 0.45, "<end>": 0.30, "a": 0.25},
+    "<end>": {"the": 0.60, "a": 0.40},
+}
 
 
-# ---------------------------------------------------------------------------
-# Base interface
-# ---------------------------------------------------------------------------
+def encode(text: str) -> list[int]:
+    """Words to numbers. Raises ValueError for a word the models don't know."""
+    return [WORDS.index(word) for word in text.split()]
 
-class BaseLanguageModel:
+
+def decode(tokens: list[int]) -> str:
+    return " ".join(WORDS[token] for token in tokens)
+
+
+class TableModel:
+    """Looks at the last word only: table[last word][next word] is a chance."""
+
+    def __init__(self, table):
+        self.table = torch.as_tensor(table, dtype=torch.float64)
+
+    def __call__(self, tokens, parents=None):
+        return self.table[tokens]
+
+
+def big_model() -> TableModel:
+    rows = [[SENTENCES[word].get(after, 0.0) for after in WORDS] for word in WORDS]
+    return TableModel(rows)
+
+
+def small_model(big: TableModel, knows: float) -> TableModel:
+    """A cheaper model. knows 1: a perfect copy. knows 0: nothing but its sentence."""
+    return TableModel(knows * big.table + (1 - knows) * one_sentence())
+
+
+def one_sentence() -> torch.Tensor:
+    """What a model says that has learned LEARNED by heart.
+
+    After a word of the sentence: what came next there. After any other word: a
+    word of the sentence, the common ones more often.
     """
-    Interface that both draft and target models must satisfy.
-
-    get_probs(context_ids) -> probability vector of shape (vocab_size,)
-    sample(context_ids, temperature) -> single sampled token id (int)
-    """
-
-    vocab_size: int = VOCAB_SIZE
-
-    def get_probs(self, context_ids: list[int]) -> torch.Tensor:
-        raise NotImplementedError
-
-    def get_logits(self, context_ids: list[int]) -> torch.Tensor:
-        """Return raw logits. Default: log of probs (avoids log(0) with clamp)."""
-        probs = self.get_probs(context_ids)
-        return torch.log(probs.clamp(min=1e-9))
-
-    def sample(self, context_ids: list[int], temperature: float = 1.0) -> int:
-        """Sample one token from the model's distribution at the given context."""
-        probs = self.get_probs(context_ids)
-        if temperature <= 0.0:
-            return int(probs.argmax().item())
-        # Temperature rescaling: p_i^(1/T) normalised
-        probs = probs.pow(1.0 / temperature)
-        probs = probs / probs.sum()
-        return int(torch.multinomial(probs, num_samples=1).item())
-
-    def forward_batch(
-        self,
-        sequences: list[list[int]],
-    ) -> list[torch.Tensor]:
-        """
-        Compute probs for each sequence independently.
-
-        In a real transformer this would be a batched forward pass (one GPU
-        kernel for all sequences). Here we loop — the semantics are identical.
-        """
-        return [self.get_probs(seq) for seq in sequences]
+    seen = encode(LEARNED)
+    table = torch.zeros(len(WORDS), len(WORDS), dtype=torch.float64)
+    common = torch.zeros(len(WORDS), dtype=torch.float64)
+    for word, after in zip(seen, seen[1:] + seen[:1]):
+        table[word][after] += 1
+        common[word] += 1
+    table[table.sum(dim=1) == 0] = common
+    return table / table.sum(dim=1, keepdim=True)
 
 
-# ---------------------------------------------------------------------------
-# Mock model implementations
-# ---------------------------------------------------------------------------
+def at_temperature(model, temperature: float):
+    """0 always takes the best token, 1 changes nothing.
 
-class MockUniformModel(BaseLanguageModel):
-    """
-    Always returns a uniform distribution over the vocabulary.
-
-    Use case: acceptance tests where draft == target (uniform == uniform)
-    produce acceptance rate == 1.0 by the rejection sampling criterion
-    min(1, p_target / p_draft) = min(1, 1) = 1.
-    """
-
-    def __init__(self, vocab_size: int = VOCAB_SIZE) -> None:
-        self.vocab_size = vocab_size
-
-    def get_probs(self, context_ids: list[int]) -> torch.Tensor:
-        return torch.ones(self.vocab_size) / self.vocab_size
-
-
-class MockSkewedModel(BaseLanguageModel):
-    """
-    Returns a peaked distribution — simulates a trained LM that has strong
-    preferences for certain tokens.
-
-    The distribution is seeded from (context_length, seed) so it is
-    deterministic but varies with position, mimicking how a real LM
-    produces different distributions at different positions in the context.
-
-    concentration: Dirichlet concentration parameter.
-      - Low value  (0.1): very peaked — one token dominates (high acceptance)
-      - High value (10):  near-uniform — many tokens have similar probability
+    The check has to compare the rows that the tokens are really drawn from. So
+    the temperature belongs here, in the model, and not into the drawing.
     """
 
-    def __init__(
-        self,
-        vocab_size: int = VOCAB_SIZE,
-        concentration: float = 0.5,
-        seed: int = 42,
-    ) -> None:
-        self.vocab_size = vocab_size
-        self.concentration = concentration
-        self.seed = seed
+    def warmed(tokens, parents=None):
+        rows = model(tokens, parents)
+        if temperature == 0:
+            best = rows.argmax(dim=-1)
+            return torch.nn.functional.one_hot(best, rows.shape[-1]).double()
+        rows = rows ** (1 / temperature)
+        return rows / rows.sum(dim=-1, keepdim=True)
 
-    def get_probs(self, context_ids: list[int]) -> torch.Tensor:
-        # Key the distribution on context length so different positions
-        # produce different distributions (same as a real LM).
-        rng = np.random.default_rng(self.seed + len(context_ids))
-        alpha = np.full(self.vocab_size, self.concentration)
-        probs_np = rng.dirichlet(alpha)
-        probs = torch.tensor(probs_np, dtype=torch.float32)
-        return probs / probs.sum()  # normalise (should already sum to 1)
+    return warmed
 
 
-class MockHighAcceptanceModel(BaseLanguageModel):
+def ancestors(parents) -> torch.Tensor:
+    """Which tokens may each token look at? Itself and the ones before it.
+
+    In a line that is the usual triangle. In a tree a guess must not see the
+    other guesses for the same place.
     """
-    Draft model that is nearly identical to a given target model.
-
-    Simulates a scenario where draft and target agree on ~82% of tokens.
-    Achieved by mixing the target distribution with a small uniform component:
-      p_draft = (1 - epsilon) * p_target + epsilon * uniform
-
-    With epsilon=0.18 and vocab_size=256:
-      p_draft[most_likely_token] ≈ 0.82 * p_target + 0.18/256 ≈ 0.82 * p_target
-      Expected acceptance rate ≈ 0.82 (for the dominant token)
-    """
-
-    def __init__(
-        self,
-        target: BaseLanguageModel,
-        epsilon: float = 0.18,
-    ) -> None:
-        self.target = target
-        self.epsilon = epsilon
-        self.vocab_size = target.vocab_size
-
-    def get_probs(self, context_ids: list[int]) -> torch.Tensor:
-        p_target = self.target.get_probs(context_ids)
-        p_uniform = torch.ones(self.vocab_size) / self.vocab_size
-        probs = (1.0 - self.epsilon) * p_target + self.epsilon * p_uniform
-        return probs / probs.sum()
+    size = len(parents)
+    sees = torch.zeros(size, size, dtype=torch.bool)
+    for i, parent in enumerate(parents):
+        if parent >= 0:
+            sees[i] = sees[parent]
+        sees[i, i] = True
+    return sees
 
 
-# ---------------------------------------------------------------------------
-# Tiny transformer simulation (for "real" but small model feel)
-# ---------------------------------------------------------------------------
+class TinyTransformer:
+    """Two layers of real attention with random weights. It has learned nothing.
 
-class TinyTransformerModel(BaseLanguageModel):
-    """
-    A 2-layer, 64-hidden-dim transformer with a tiny vocab (256 tokens).
-
-    This runs fast enough on CPU for integration tests without downloading
-    large model weights. The forward pass is a genuine transformer computation,
-    not a lookup table — the autoregressive distribution changes with context.
-
-    Architecture:
-      - vocab_size = 256
-      - d_model = 64
-      - n_heads = 4
-      - n_layers = 2
-      - max_seq_len = 128
+    The table looks at one word only, so it cannot notice a wrong mask or a
+    wrong position. This model can: every row depends on all words before it.
     """
 
-    D_MODEL = 64
-    N_HEADS = 4
-    N_LAYERS = 2
-    MAX_SEQ = 128
+    def __init__(self, vocabulary: int, seed: int, size: int = 16, longest: int = 64):
+        rng = torch.Generator().manual_seed(seed)
 
-    def __init__(self, vocab_size: int = VOCAB_SIZE, seed: int = 0) -> None:
-        self.vocab_size = vocab_size
-        torch.manual_seed(seed)
+        def weights(*shape):
+            return torch.randn(*shape, generator=rng, dtype=torch.float64)
 
-        # Embedding + unembedding
-        self.embed = torch.nn.Embedding(vocab_size, self.D_MODEL)
-        self.pos_embed = torch.nn.Embedding(self.MAX_SEQ, self.D_MODEL)
-        self.unembed = torch.nn.Linear(self.D_MODEL, vocab_size, bias=False)
+        self.words = weights(vocabulary, size)
+        self.places = weights(longest, size)
+        self.layers = [weights(3, size, size) / size**0.5 for _ in range(2)]
 
-        # Transformer blocks (2 layers)
-        self.blocks = torch.nn.ModuleList([
-            torch.nn.TransformerEncoderLayer(
-                d_model=self.D_MODEL,
-                nhead=self.N_HEADS,
-                dim_feedforward=self.D_MODEL * 4,
-                batch_first=True,
-                norm_first=True,
-            )
-            for _ in range(self.N_LAYERS)
-        ])
+    def __call__(self, tokens, parents=None):
+        if parents is None:
+            parents = range(-1, len(tokens) - 1)
+        sees = ancestors(parents)
+        depth = sees.sum(dim=1) - 1  # the third word of its line has place 2
 
-        # Set eval mode — no dropout
-        for module in [self.embed, self.pos_embed, self.unembed] + list(self.blocks):
-            module.eval()
+        x = self.words[tokens] + self.places[depth]
+        for query, key, value in self.layers:
+            match = (x @ query) @ (x @ key).T / math.sqrt(x.shape[1])
+            match = match.masked_fill(~sees, -math.inf)
+            x = x + match.softmax(dim=1) @ (x @ value)
+        return (x @ self.words.T / math.sqrt(x.shape[1])).softmax(dim=1)
 
-    @torch.no_grad()
-    def get_probs(self, context_ids: list[int]) -> torch.Tensor:
-        if not context_ids:
-            # No context: return uniform distribution
-            return torch.ones(self.vocab_size) / self.vocab_size
 
-        ids = context_ids[-self.MAX_SEQ:]  # truncate to max_seq
-        n = len(ids)
+class Dice:
+    """All the luck of one run. The same seed gives the same text again."""
 
-        input_ids = torch.tensor(ids, dtype=torch.long).unsqueeze(0)  # (1, n)
-        positions = torch.arange(n, dtype=torch.long).unsqueeze(0)    # (1, n)
+    def __init__(self, seed: int = 0):
+        self.random = random.Random(seed)
 
-        x = self.embed(input_ids) + self.pos_embed(positions)  # (1, n, D_MODEL)
+    def chance(self, p) -> bool:
+        return self.random.random() < float(p)
 
-        # Causal mask: upper-triangular True (masked)
-        causal_mask = torch.triu(torch.ones(n, n, dtype=torch.bool), diagonal=1)
+    def pick(self, chances) -> int:
+        tokens = range(len(chances))
+        return self.random.choices(tokens, chances.tolist())[0]
 
-        for block in self.blocks:
-            x = block(x, src_mask=causal_mask, is_causal=True)
 
-        # Take last position's logits
-        logits = self.unembed(x[0, -1, :])  # (vocab_size,)
-        probs = torch.softmax(logits, dim=-1)
-        return probs
+class Counted:
+    """Counts how often a model is called, and how long the text was."""
+
+    def __init__(self, model):
+        self.model = model
+        self.calls = 0
+        self.length = 0
+
+    def __call__(self, tokens, parents=None):
+        self.calls += 1
+        self.length = len(tokens)
+        return self.model(tokens, parents)

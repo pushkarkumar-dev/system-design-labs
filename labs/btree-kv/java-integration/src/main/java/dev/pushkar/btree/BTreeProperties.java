@@ -5,13 +5,8 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import java.time.Duration;
 
 /**
- * Typed configuration for the B+Tree integration.
+ * Typed configuration for the B+tree integration, from {@code application.yml}:
  *
- * <p>Bound from {@code application.yml} under the {@code btree} prefix.
- * Java 17 records + {@code @ConfigurationProperties} give immutable config
- * with IDE autocomplete via spring-boot-configuration-processor.
- *
- * <p>Example YAML:
  * <pre>
  * btree:
  *   base-url: http://localhost:8080
@@ -22,7 +17,7 @@ import java.time.Duration;
  */
 @ConfigurationProperties(prefix = "btree")
 public record BTreeProperties(
-        /** Base URL of the Rust B+Tree server. */
+        /** Base URL of the Rust B+tree server. */
         String baseUrl,
         CacheProperties cache
 ) {
@@ -32,13 +27,10 @@ public record BTreeProperties(
     }
 
     /**
-     * @param maxEntries Maximum number of key-value pairs held in Caffeine.
-     *                   Tune to your working set size. Each entry costs
-     *                   approximately key.length + value.length + ~64 bytes
-     *                   of Caffeine overhead.
-     * @param ttl        Cache entry TTL. Keys not accessed within this window
-     *                   are evicted. Set lower for volatile data, higher for
-     *                   stable reference data.
+     * @param maxEntries how many records stay in memory.
+     * @param ttl        how long a record stays after it was read from the server
+     *                   or written. This is also how old a value can be when another
+     *                   application changes it.
      */
     public record CacheProperties(int maxEntries, Duration ttl) {}
 }

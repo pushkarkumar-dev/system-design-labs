@@ -85,7 +85,7 @@ const SPECIAL: Record<string, LabStatusInfo> = {
   },
   'wal': {
     status: 'proof',
-    caveat: 'A torn-tail bug (an acknowledged write after a crash could be lost on the next recovery) was fixed on 2026-10-13 with regression tests; run cargo test in labs/wal to confirm.',
+    caveat: '',
   },
   'rate-limiter': {
     status: 'proof',

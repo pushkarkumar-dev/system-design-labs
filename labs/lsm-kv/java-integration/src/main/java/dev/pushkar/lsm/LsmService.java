@@ -6,120 +6,80 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.actuate.health.Health;
 import org.springframework.boot.actuate.health.HealthIndicator;
-import org.springframework.stereotype.Service;
 
 import java.util.Optional;
 
 /**
- * Application-level LSM service.
+ * The store with a cache in front of it.
  *
- * <p>Wraps {@link LsmClient} with:
- * <ul>
- *   <li>String-level convenience methods (put/get/delete)
- *   <li>Caffeine write-through cache — analogous to RocksDB's block cache.
- *       {@link #put(String, String)} stores the value locally; subsequent
- *       {@link #get(String)} calls serve from cache without touching the
- *       LSM server. This directly addresses LSM read amplification:
- *       a cache hit at this layer means zero SSTable I/O.
- *   <li>Spring Actuator health indicator — /actuator/health surfaces LSM
- *       server liveness and L0/L1 SSTable counts
- * </ul>
+ * <p>A get of an LSM tree may have to look into several files. A key that is
+ * read often should not do that every time, so its value stays in this process.
+ * RocksDB has a cache like this inside: its block cache.
  *
- * <p><strong>Why this cache matters for LSM trees specifically:</strong>
- * LSM read amplification grows with the number of levels. A 5-level LSM
- * may need to check 5 SSTables per read for a missing key (even with bloom
- * filters, 1% false positives add up at high key cardinality). This
- * service-level cache absorbs read amplification for hot keys entirely —
- * the LSM server never sees the request.
- *
- * <p>This mirrors how RocksDB's Java JNI wrapper works: an in-process
- * block cache (LRU or CLOCK) sits in front of native SSTable reads.
- * We replicate that pattern at the Spring service layer.
- *
- * <p>Why Caffeine, not Redis? This service is colocated with the LSM client.
- * An in-process cache avoids a network hop. Redis would add ~500μs per lookup
- * on a local network, comparable to a full LSM read including disk I/O.
+ * <p>The cache belongs to one process. When another one writes the same key,
+ * this one can give back the old value until the ttl is over.
  */
-@Service
 public class LsmService implements HealthIndicator {
 
     private static final Logger log = LoggerFactory.getLogger(LsmService.class);
 
     private final LsmClient client;
-    private final Cache<String, String> kvCache;
+    private final Cache<String, String> cache;
 
     public LsmService(LsmClient client, LsmProperties props) {
         this.client = client;
-        this.kvCache = Caffeine.newBuilder()
+        this.cache = Caffeine.newBuilder()
                 .maximumSize(props.cache().maxEntries())
                 .expireAfterWrite(props.cache().ttl())
-                .recordStats()   // enables hit-rate metrics via actuator
+                .recordStats()
                 .build();
     }
 
-    /**
-     * Write a key-value pair.
-     *
-     * <p>Write-through: the value is stored in the local cache <em>and</em>
-     * sent to the LSM server. Subsequent reads will hit the cache, avoiding
-     * LSM read amplification for recently written keys.
-     */
+    /** Writes to the store first, and only then to the cache. */
     public void put(String key, String value) {
+        // If the put fails, nobody knows which value the store has. So the old one goes.
+        cache.invalidate(key);
         client.put(key, value);
-        kvCache.put(key, value);
-        log.debug("put key={} (cached + forwarded to LSM)", key);
+        cache.put(key, value);
+        log.debug("put {}", key);
     }
 
-    /**
-     * Read a key. Cache-first, then fall back to the LSM server.
-     *
-     * <p>Cache hit: O(1), no network, no disk I/O.
-     * Cache miss: full LSM read path — memtable + SSTable scan.
-     */
+    /** From the cache if it is there, from the store if not. */
     public Optional<String> get(String key) {
-        var cached = kvCache.getIfPresent(key);
+        var cached = cache.getIfPresent(key);
         if (cached != null) {
-            log.debug("get key={} → cache hit", key);
             return Optional.of(cached);
         }
-
-        log.debug("get key={} → cache miss, querying LSM server", key);
-        var result = client.get(key);
-        // Populate cache on read-through to speed up future reads.
-        result.ifPresent(v -> kvCache.put(key, v));
-        return result;
+        var stored = client.get(key);
+        stored.ifPresent(value -> cache.put(key, value));
+        return stored;
     }
 
-    /**
-     * Delete a key.
-     *
-     * <p>Invalidates the local cache entry and sends a tombstone to the
-     * LSM server. Disk space is freed on the next compaction cycle.
-     */
     public void delete(String key) {
-        kvCache.invalidate(key);
-        client.delete(key);
-        log.debug("delete key={} (invalidated cache + tombstone → LSM)", key);
+        try {
+            client.delete(key);
+        } finally {
+            cache.invalidate(key); // also after an error: the key may be gone
+        }
+        log.debug("deleted {}", key);
     }
 
-    /** Local cache hit-rate. Useful for tuning {@code lsm.cache.max-entries}. */
-    public double cacheHitRate() {
-        return kvCache.stats().hitRate();
+    /** Reads from the cache and reads in total. Two counts, because Caffeine calls "no reads yet" a hit rate of 100%. */
+    public String cacheHits() {
+        var stats = cache.stats();
+        return stats.hitCount() + " of " + stats.requestCount();
     }
 
-    // ── Spring Actuator health indicator ─────────────────────────────────────
-    // Appears as "lsmServer": {...} under GET /actuator/health
+    // ── Spring Actuator health indicator ────────────────────────────────────
+    // GET /actuator/health shows it as "lsmService"
 
     @Override
     public Health health() {
         try {
-            var status = client.health();
+            var status = client.health();   // throws when the store has failed
             return Health.up()
-                    .withDetail("l0SstableCount", status.l0())
-                    .withDetail("l1SstableCount", status.l1())
-                    .withDetail("cacheHitRate",
-                        String.format("%.1f%%", cacheHitRate() * 100))
-                    .withDetail("cacheSize", kvCache.estimatedSize())
+                    .withDetail("files", status.files())
+                    .withDetail("readsFromCache", cacheHits())
                     .build();
         } catch (Exception e) {
             return Health.down()

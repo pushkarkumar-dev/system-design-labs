@@ -1,144 +1,109 @@
 package obs
 
 import (
+	"bytes"
 	"fmt"
 	"io"
-	"math"
+	"maps"
 	"net/http"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 )
 
-// WritePrometheusText serialises all MetricFamilies from registry into the
-// Prometheus text exposition format (version 0.0.4).
-//
-// Format reference: https://prometheus.io/docs/instrumenting/exposition_formats/
-func WritePrometheusText(w io.Writer, families []MetricFamily) error {
-	for _, fam := range families {
-		// # HELP line
-		if fam.Help != "" {
-			if _, err := fmt.Fprintf(w, "# HELP %s %s\n", fam.Name, fam.Help); err != nil {
-				return err
-			}
-		}
-		// # TYPE line
-		if _, err := fmt.Fprintf(w, "# TYPE %s %s\n", fam.Name, fam.Type); err != nil {
-			return err
-		}
+const metric = "http_request_duration_seconds"
 
-		switch fam.Type {
-		case MetricHistogram:
-			if err := writeHistogramSamples(w, fam); err != nil {
-				return err
+const openMetrics = "application/openmetrics-text"
+
+// Metrics answers Prometheus when it comes for the numbers. v2 has none.
+func Metrics(v Version) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var text bytes.Buffer
+		kind := "text/plain; version=0.0.4; charset=utf-8"
+		switch v := v.(type) {
+		case *Average:
+			v.writeText(&text)
+		case *Histogram:
+			v.writeText(&text, nil)
+		case *Tracing:
+			// Only the newer format has a place for the trace of a bar.
+			if strings.Contains(r.Header.Get("Accept"), openMetrics) {
+				kind = openMetrics + "; version=1.0.0; charset=utf-8"
+				v.Bars.writeText(&text, v.exampleOf)
+				text.WriteString("# EOF\n")
+			} else {
+				v.Bars.writeText(&text, nil)
 			}
 		default:
-			for _, s := range fam.Samples {
-				if err := writeSample(w, fam.Name, s); err != nil {
-					return err
+			http.Error(w, "this version keeps no numbers", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", kind)
+		_, _ = w.Write(text.Bytes())
+	}
+}
+
+func (a *Average) writeText(w io.Writer) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	fmt.Fprintf(w, "# TYPE %s summary\n", metric)
+	for _, service := range slices.Sorted(maps.Keys(a.count)) {
+		label := `service="` + escape.Replace(service) + `"`
+		fmt.Fprintf(w, "%s_sum{%s} %s\n", metric, label, seconds(a.total[service]))
+		fmt.Fprintf(w, "%s_count{%s} %d\n", metric, label, a.count[service])
+	}
+}
+
+// writeText turns our bars into theirs. In Prometheus a bar also counts all the
+// faster requests (le means "less or equal"), and the times are in seconds.
+func (h *Histogram) writeText(w io.Writer, example func(Bar) (Request, bool)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	fmt.Fprintf(w, "# TYPE %s histogram\n", metric)
+	for _, who := range slices.SortedFunc(maps.Keys(h.rows), compareLabels) {
+		label := fmt.Sprintf(`service="%s",status="%d"`, escape.Replace(who.Service), who.Status)
+		sum := 0
+		for i, n := range h.rows[who] {
+			sum += n
+			le := "+Inf"
+			if i < len(h.borders) {
+				le = seconds(h.borders[i])
+			}
+			fmt.Fprintf(w, `%s_bucket{%s,le="%s"} %d`, metric, label, le, sum)
+			if example != nil {
+				if r, ok := example(Bar{who, i}); ok {
+					fmt.Fprintf(w, ` # {trace_id="%s"} %s`, r.Trace, seconds(r.Ms))
 				}
 			}
+			fmt.Fprintln(w)
 		}
-	}
-	return nil
-}
-
-// writeHistogramSamples writes _bucket, _sum, and _count lines.
-func writeHistogramSamples(w io.Writer, fam MetricFamily) error {
-	for _, s := range fam.Samples {
-		typeTag, hasType := s.Labels["__type__"]
-		if hasType {
-			// _sum or _count line
-			suffix := "_" + typeTag
-			lbls := labelStringWithout(s.Labels, "__type__")
-			if lbls != "" {
-				if _, err := fmt.Fprintf(w, "%s%s{%s} %s\n",
-					fam.Name, suffix, lbls, formatValue(s.Value)); err != nil {
-					return err
-				}
-			} else {
-				if _, err := fmt.Fprintf(w, "%s%s %s\n",
-					fam.Name, suffix, formatValue(s.Value)); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		// _bucket line (has "le" label)
-		lbls := labelString(s.Labels)
-		if _, err := fmt.Fprintf(w, "%s_bucket{%s} %s\n",
-			fam.Name, lbls, formatValue(s.Value)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func writeSample(w io.Writer, name string, s Sample) error {
-	lbls := labelString(s.Labels)
-	if lbls != "" {
-		_, err := fmt.Fprintf(w, "%s{%s} %s\n", name, lbls, formatValue(s.Value))
-		return err
-	}
-	_, err := fmt.Fprintf(w, "%s %s\n", name, formatValue(s.Value))
-	return err
-}
-
-// labelString renders a sorted label map as key="value",... Prometheus pairs.
-// Empty-string labels are omitted.
-func labelString(labels map[string]string) string {
-	keys := make([]string, 0, len(labels))
-	for k := range labels {
-		if labels[k] != "" {
-			keys = append(keys, k)
-		}
-	}
-	sort.Strings(keys)
-	parts := make([]string, 0, len(keys))
-	for _, k := range keys {
-		parts = append(parts, fmt.Sprintf(`%s="%s"`, k, labels[k]))
-	}
-	return strings.Join(parts, ",")
-}
-
-// labelStringWithout renders labels omitting the given key.
-func labelStringWithout(labels map[string]string, omit string) string {
-	keys := make([]string, 0, len(labels))
-	for k := range labels {
-		if k != omit && labels[k] != "" {
-			keys = append(keys, k)
-		}
-	}
-	sort.Strings(keys)
-	parts := make([]string, 0, len(keys))
-	for _, k := range keys {
-		parts = append(parts, fmt.Sprintf(`%s="%s"`, k, labels[k]))
-	}
-	return strings.Join(parts, ",")
-}
-
-// formatValue renders a float64 in a format Prometheus parsers accept.
-func formatValue(v float64) string {
-	switch {
-	case math.IsInf(v, 1):
-		return "+Inf"
-	case math.IsInf(v, -1):
-		return "-Inf"
-	case math.IsNaN(v):
-		return "NaN"
-	default:
-		return fmt.Sprintf("%g", v)
+		fmt.Fprintf(w, "%s_sum{%s} %s\n", metric, label, seconds(h.total[who]))
+		fmt.Fprintf(w, "%s_count{%s} %d\n", metric, label, sum)
 	}
 }
 
-// MetricsHandler returns an http.HandlerFunc that serves the Prometheus text
-// format for all metrics in registry. Mount at /metrics.
-func MetricsHandler(registry *MetricsRegistry) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		families := registry.Gather()
-		if err := WritePrometheusText(w, families); err != nil {
-			// Headers already sent — best we can do is log.
-			_ = err
-		}
+func (t *Tracing) exampleOf(bar Bar) (Request, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.example[bar]
+	return r, ok
+}
+
+func compareLabels(a, b Labels) int {
+	if a.Service != b.Service {
+		return strings.Compare(a.Service, b.Service)
 	}
+	return a.Status - b.Status
+}
+
+// escape is for words from outside: a quote in a name must not end the label.
+var escape = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+
+// seconds always has a point or an exponent, as the newer format wants it.
+func seconds(ms float64) string {
+	s := strconv.FormatFloat(ms/1000, 'g', -1, 64)
+	if !strings.ContainsAny(s, ".e") {
+		s += ".0"
+	}
+	return s
 }

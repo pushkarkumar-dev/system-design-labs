@@ -7,106 +7,61 @@ import org.slf4j.LoggerFactory;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.servlet.HandlerInterceptor;
 
-import java.time.Instant;
-import java.time.temporal.ChronoUnit;
+import java.io.IOException;
+import java.util.Map;
 
 /**
- * Spring {@link HandlerInterceptor} that enforces rate limits on incoming requests.
+ * Asks the limiter before a controller runs. When the answer is no, the visitor
+ * gets a 429 and the controller never hears of the request.
  *
- * <h3>Lifecycle</h3>
- * <p>Spring calls interceptor methods in this order for each request:
- * <ol>
- *   <li>{@code preHandle} — before the controller runs; return false to short-circuit
- *   <li>{@code postHandle} — after the controller runs (if preHandle returned true)
- *   <li>{@code afterCompletion} — after the response is committed (always called)
- * </ol>
- *
- * <p>Rate limiting goes in {@code preHandle}: if the limit is exceeded, we set
- * 429 status + Retry-After header and return false, which stops the Spring
- * dispatcher from invoking the controller entirely.
- *
- * <h3>Key extraction</h3>
- * <p>The rate limit key is extracted from the {@code X-API-Key} header.
- * If not present, we fall back to the client's IP address (from
- * {@code X-Forwarded-For} or {@code getRemoteAddr}). This is the standard
- * approach for unauthenticated traffic.
- *
- * <h3>Fail-open behaviour</h3>
- * <p>If the rate limiter service is unreachable, the request is allowed through.
- * Failing closed (blocking all traffic when the rate limiter is down) is almost
- * always worse than allowing a brief overage.
+ * <p>Nothing that a visitor can write into a request may decide about the limit:
+ * <ul>
+ *   <li>The tier comes from our own list of API keys, not from a header.
+ *   <li>A key that is not on the list does not count as a key. Otherwise a
+ *       visitor invents a new one for each request and starts at zero.
+ *   <li>Everybody else is counted by address, and the address comes from the
+ *       connection. Behind a proxy of your own that is the address of the proxy:
+ *       set {@code server.forward-headers-strategy=native}. Tomcat then takes the
+ *       address that the proxy has seen, not one that the visitor wrote.
+ * </ul>
  */
 public class RateLimitInterceptor implements HandlerInterceptor {
 
     private static final Logger log = LoggerFactory.getLogger(RateLimitInterceptor.class);
 
     private final RateLimiterClient client;
-    private final RateLimiterProperties props;
+    private final Map<String, String> tierOfKey;
 
-    public RateLimitInterceptor(RateLimiterClient client, RateLimiterProperties props) {
+    public RateLimitInterceptor(RateLimiterClient client, Map<String, String> tierOfKey) {
         this.client = client;
-        this.props = props;
+        this.tierOfKey = tierOfKey;
     }
 
     @Override
-    public boolean preHandle(HttpServletRequest request,
-                             HttpServletResponse response,
-                             Object handler) throws Exception {
-        if (!props.enabled()) {
-            return true; // rate limiting disabled for local dev
-        }
+    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler)
+            throws IOException {
+        String apiKey = request.getHeader("X-API-Key");
+        String tier = apiKey == null ? null : tierOfKey.get(apiKey);
+        String who = tier == null ? "ip:" + request.getRemoteAddr() : "key:" + apiKey;
 
-        String key = extractKey(request);
-        String tier = request.getHeader("X-Tier");
-
-        RateLimiterClient.RateLimitResult result;
+        RateLimiterClient.Answer answer;
         try {
-            result = client.check(key, tier);
+            answer = client.check(who, tier == null ? "free" : tier);
         } catch (RestClientException e) {
-            // Rate limiter service unreachable — fail open
-            log.warn("Rate limiter service unreachable ({}), failing open for key={}", e.getMessage(), key);
+            // Fail open: better too many requests for a while than none at all.
+            // For a login or a payment you may want the opposite.
+            log.warn("no answer from the rate limiter, letting the request in: {}", e.getMessage());
             return true;
         }
 
-        if (!result.allowed()) {
-            long retryAfterSeconds = retryAfter(result.resetAt());
-            response.setStatus(429);
-            response.setHeader("Retry-After", String.valueOf(retryAfterSeconds));
-            response.setHeader("X-RateLimit-Remaining", "0");
-            response.setContentType("application/json");
-            response.getWriter().write(
-                "{\"error\":\"rate limit exceeded\",\"retry_after_seconds\":" + retryAfterSeconds + "}"
-            );
-            return false; // stop the handler chain — controller is NOT called
+        response.setHeader("X-RateLimit-Remaining", String.valueOf(answer.remaining()));
+        if (answer.allowed()) {
+            return true;
         }
-
-        // Attach remaining count as a response header (informational)
-        if (result.remaining() >= 0) {
-            response.setHeader("X-RateLimit-Remaining", String.valueOf(result.remaining()));
-        }
-        return true;
-    }
-
-    /**
-     * Extract the rate limit key from the request.
-     * Prefers the {@code X-API-Key} header; falls back to IP.
-     */
-    private static String extractKey(HttpServletRequest request) {
-        String apiKey = request.getHeader("X-API-Key");
-        if (apiKey != null && !apiKey.isBlank()) {
-            return "apikey:" + apiKey;
-        }
-        // X-Forwarded-For is set by load balancers/proxies
-        String forwarded = request.getHeader("X-Forwarded-For");
-        if (forwarded != null && !forwarded.isBlank()) {
-            return "ip:" + forwarded.split(",")[0].trim();
-        }
-        return "ip:" + request.getRemoteAddr();
-    }
-
-    private static long retryAfter(Instant resetAt) {
-        if (resetAt == null) return 60L;
-        long seconds = ChronoUnit.SECONDS.between(Instant.now(), resetAt);
-        return Math.max(1L, seconds);
+        response.setStatus(429);
+        response.setHeader("Retry-After", String.valueOf(answer.retryAfter()));
+        response.setContentType("application/json");
+        response.getWriter().write("{\"error\":\"rate limit exceeded\"}");
+        return false;
     }
 }

@@ -1,28 +1,19 @@
 package dev.pushkar.hashing;
 
-import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
+import java.util.List;
 import java.util.Map;
+import java.util.stream.Stream;
 
 /**
- * Thin HTTP client for the Go consistent hashing ring server.
+ * Thin HTTP client for the Go ring server: add and remove servers, ask where a
+ * key belongs.
  *
- * <p>Four operations mirror the server's REST API:
- * <ul>
- *   <li>{@link #addNode(String, String)}  — register a physical node on the ring
- *   <li>{@link #removeNode(String)}        — deregister a node; its keys migrate to successor
- *   <li>{@link #route(String)}             — resolve a key to its responsible node
- *   <li>{@link #stats()}                   — distribution stats (std dev, keys-per-node)
- * </ul>
- *
- * <p>Uses Spring Framework 6.1's {@link RestClient} (not the deprecated RestTemplate).
- * Throws {@link RestClientException} on non-2xx automatically — no manual status checks.
- *
- * <p>Hard cap: this class is ≤ 80 lines by design. Caching, retries, and
- * routing middleware belong in {@link HashRingRouter}, not here.
+ * <p>{@link RestClient} throws a {@link RestClientException} on any answer that
+ * is not 2xx, so there is no status to check by hand.
  */
 public class HashRingClient {
 
@@ -36,10 +27,11 @@ public class HashRingClient {
     }
 
     /**
-     * Register a node on the ring.
+     * Put a server on the ring, or change its address.
      *
-     * @param name logical node name (stable — used as the ring position key)
-     * @param addr network address the caller should send requests to
+     * @param name decides which keys the server gets. Keep it when the server
+     *             restarts, also when it comes back with another address
+     * @param addr where requests go
      */
     public void addNode(String name, String addr) {
         http.post()
@@ -50,13 +42,7 @@ public class HashRingClient {
                 .toBodilessEntity();
     }
 
-    /**
-     * Remove a node from the ring.
-     *
-     * <p>All keys that were on this node migrate to the clockwise successor.
-     * Callers that cached recent routing decisions should invalidate their cache
-     * after calling this.
-     */
+    /** Take a server off the ring. Throws when there is none with this name. */
     public void removeNode(String name) {
         http.delete()
                 .uri("/nodes/{name}", name)
@@ -64,29 +50,25 @@ public class HashRingClient {
                 .toBodilessEntity();
     }
 
-    /**
-     * Resolve a key to the responsible node.
-     *
-     * @return {@link NodeInfo} containing the node name and its network address
-     */
-    public NodeInfo route(String key) {
+    /** Ask which servers have a key. */
+    public Route route(String key) {
         var result = http.get()
                 .uri("/route?key={key}", key)
                 .retrieve()
-                .body(NodeInfo.class);
+                .body(Route.class);
 
-        if (result == null) throw new HashRingException("ring server returned null for key: " + key);
+        if (result == null) throw new HashRingException("the ring server sent no answer for key: " + key);
         return result;
     }
 
-    /** Fetch distribution stats: key count per node and standard deviation. */
+    /** How the keys that somebody asked for are spread over the servers. */
     public RingStats stats() {
         var result = http.get()
                 .uri("/stats")
                 .retrieve()
                 .body(RingStats.class);
 
-        if (result == null) throw new HashRingException("ring server returned null stats");
+        if (result == null) throw new HashRingException("the ring server sent no stats");
         return result;
     }
 
@@ -97,39 +79,31 @@ public class HashRingClient {
                 .body(HealthStatus.class);
     }
 
-    // ── Response record types ─────────────────────────────────────────────────
+    // ── What the server answers ─────────────────────────────────────────────
 
-    /**
-     * The node responsible for a given key.
-     *
-     * @param node logical node name
-     * @param addr network address (host:port) to send requests to
-     */
     public record NodeInfo(String node, String addr) {}
 
     /**
-     * Distribution statistics from the ring.
-     *
-     * @param nodes      number of physical nodes
-     * @param keysPerNode map of node name → number of tracked keys
-     * @param stdDevCV   coefficient of variation of key distribution (lower = more uniform)
-     * @param min        fewest keys on any node in the sample
-     * @param max        most keys on any node in the sample
+     * The first server of a key, and the ones with a copy.
      */
-    public record RingStats(
-            int nodes,
-            java.util.Map<String, Integer> keysPerNode,
-            double stdDevCV,
-            int min,
-            int max
-    ) {}
+    public record Route(String node, String addr, List<NodeInfo> copies) {
 
-    public record HealthStatus(String status, int nodes) {
-        public boolean isHealthy() { return "ok".equals(status); }
+        /** All servers with the key, in the order to try them. */
+        public List<NodeInfo> all() {
+            return Stream.concat(Stream.of(new NodeInfo(node, addr)), copies.stream()).toList();
+        }
     }
 
+    /**
+     * @param stdDevCV how unequal the load is: the standard deviation as a part
+     *                 of the average, 0 is perfectly fair
+     */
+    public record RingStats(int nodes, int keys, Map<String, Integer> keysPerNode,
+                            double stdDevCV, int min, int max) {}
+
+    public record HealthStatus(String status, int nodes) {}
+
     public static class HashRingException extends RuntimeException {
-        public HashRingException(String msg)                  { super(msg); }
-        public HashRingException(String msg, Throwable cause) { super(msg, cause); }
+        public HashRingException(String message) { super(message); }
     }
 }

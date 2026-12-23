@@ -1,223 +1,297 @@
-// Command server runs a simple HTTP pub/sub broker.
+// Command server puts the broker (v3) behind a few HTTP calls:
 //
-// Endpoints:
+//	POST   /topics/{topic}/messages        {"body", "attributes", "key"}
+//	POST   /subscriptions                  {"name", "topic", "filter", "limit", "whenFull", "pushTo"}
+//	DELETE /subscriptions/{name}
+//	GET    /subscriptions/{name}/messages  ?waitSeconds=0    the next message, if there is one
+//	POST   /subscriptions/{name}/ack       {"id", "try"}     it is done
+//	POST   /subscriptions/{name}/retry     {"id", "try"}     it failed, try again later
+//	DELETE /subscriptions/{name}/dead      empties the box with the dead letters
+//	GET    /subscriptions/{name}/stats
+//	GET    /health
 //
-//	POST /topics                         — create a topic
-//	POST /topics/{name}/publish          — publish a message
-//	POST /subscriptions                  — create a pull subscription
-//	GET  /subscriptions/{id}/pull        — pull one message
-//	POST /subscriptions/{id}/push-config — register a push webhook
-//	GET  /health                         — liveness probe
-//
-// Run:
-//
-//	go run ./cmd/server --port 8080
-//
-// Then from another terminal:
-//
-//	# Create topic
-//	curl -s -X POST http://localhost:8080/topics -H 'Content-Type: application/json' -d '{"name":"orders"}'
-//
-//	# Subscribe
-//	curl -s -X POST http://localhost:8080/subscriptions -H 'Content-Type: application/json' \
-//	  -d '{"topic":"orders","id":"my-sub"}'
-//
-//	# Publish
-//	curl -s -X POST http://localhost:8080/topics/orders/publish \
-//	  -H 'Content-Type: application/json' \
-//	  -d '{"body":"aGVsbG8=","attributes":{"type":"order"}}'
-//
-//	# Pull one message
-//	curl -s http://localhost:8080/subscriptions/my-sub/pull
+// A subscription with "pushTo" gets its messages as POST calls to that address.
+// There is no login, so the server listens on this computer only.
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
-	"strings"
+	"reflect"
+	"strconv"
 	"sync"
 	"time"
 
 	"github.com/pushkar1005/system-design-labs/labs/pubsub/pkg/pubsub"
 )
 
-var (
-	port = flag.Int("port", 8080, "HTTP listen port")
+const (
+	maxBody = 1 << 20 // bytes
+	maxWait = 20      // seconds
 )
 
-type server struct {
-	broker *pubsub.Broker
-
-	mu   sync.RWMutex
-	subs map[string]*pubsub.Subscription // subscriptionID → sub
-}
-
 func main() {
+	port := flag.Int("port", 8080, "port to listen on")
 	flag.Parse()
 
-	s := &server{
-		broker: pubsub.NewAsyncBroker(),
-		subs:   make(map[string]*pubsub.Subscription),
-	}
+	addr := fmt.Sprintf("127.0.0.1:%d", *port)
+	log.Printf("pubsub listens on http://%s", addr)
+	log.Fatal(http.ListenAndServe(addr, routes(newServer())))
+}
 
+type server struct {
+	broker *pubsub.InboxBroker
+	mu     sync.Mutex
+	subs   map[string]*subscription
+}
+
+type subscription struct {
+	settings
+	inbox    *pubsub.Inbox
+	stopPush func()
+}
+
+// settings are what a subscriber sends.
+type settings struct {
+	Name     string            `json:"name"`
+	Topic    string            `json:"topic"`
+	Filter   map[string]string `json:"filter"` // attributes that a message must have
+	Limit    int               `json:"limit"`
+	WhenFull string            `json:"whenFull"` // "drop" or "block"
+	PushTo   string            `json:"pushTo"`
+}
+
+func newServer() *server {
+	return &server{
+		broker: pubsub.NewKeyBroker(pubsub.RealClock{}),
+		subs:   map[string]*subscription{},
+	}
+}
+
+func routes(s *server) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /health", s.handleHealth)
-	mux.HandleFunc("POST /topics", s.handleCreateTopic)
-	mux.HandleFunc("POST /topics/{name}/publish", s.handlePublish)
-	mux.HandleFunc("POST /subscriptions", s.handleCreateSubscription)
-	mux.HandleFunc("GET /subscriptions/{id}/pull", s.handlePull)
-	mux.HandleFunc("GET /subscriptions/{id}/stats", s.handleStats)
-
-	addr := fmt.Sprintf(":%d", *port)
-	log.Printf("pubsub broker listening on %s", addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
-		log.Fatal(err)
-	}
+	mux.HandleFunc("POST /topics/{topic}/messages", answer(http.StatusCreated, s.publish))
+	mux.HandleFunc("POST /subscriptions", answer(http.StatusCreated, s.subscribe))
+	mux.HandleFunc("DELETE /subscriptions/{name}", answer(http.StatusOK, s.unsubscribe))
+	mux.HandleFunc("GET /subscriptions/{name}/messages", answer(http.StatusOK, s.pull))
+	mux.HandleFunc("POST /subscriptions/{name}/ack", answer(http.StatusOK, s.ack))
+	mux.HandleFunc("POST /subscriptions/{name}/retry", answer(http.StatusOK, s.retry))
+	mux.HandleFunc("DELETE /subscriptions/{name}/dead", answer(http.StatusOK, s.dead))
+	mux.HandleFunc("GET /subscriptions/{name}/stats", answer(http.StatusOK, s.stats))
+	mux.HandleFunc("GET /health", answer(http.StatusOK, s.health))
+	return mux
 }
 
-// ── Handlers ──────────────────────────────────────────────────────────────────
+// ── Calls ───────────────────────────────────────────────────────────────────
 
-func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+func (s *server) publish(r *http.Request) (any, error) {
+	var m pubsub.Message
+	if err := body(r, &m); err != nil {
+		return nil, err
+	}
+	m.Topic = r.PathValue("topic")
+	return map[string]string{"id": s.broker.Publish(m)}, nil
 }
 
-type createTopicRequest struct {
-	Name string `json:"name"`
-}
-
-func (s *server) handleCreateTopic(w http.ResponseWriter, r *http.Request) {
-	var req createTopicRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
-		http.Error(w, "invalid request: 'name' required", http.StatusBadRequest)
-		return
+// subscribe can be called again with the same settings. A subscriber that
+// starts again finds what has come in the meantime.
+func (s *server) subscribe(r *http.Request) (any, error) {
+	in := settings{Limit: 1000, WhenFull: "drop"}
+	if err := body(r, &in); err != nil {
+		return nil, err
 	}
-	s.broker.CreateTopic(req.Name, nil)
-	writeJSON(w, http.StatusCreated, map[string]string{"topic": req.Name, "status": "created"})
-}
-
-type publishRequest struct {
-	Body        []byte            `json:"body"`        // raw bytes (base64 in JSON)
-	Attributes  map[string]string `json:"attributes"`
-	OrderingKey string            `json:"orderingKey"`
-}
-
-func (s *server) handlePublish(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if name == "" {
-		http.Error(w, "topic name required", http.StatusBadRequest)
-		return
+	policies := map[string]pubsub.Policy{"drop": pubsub.Drop, "block": pubsub.Block}
+	policy, known := policies[in.WhenFull]
+	if in.Name == "" || in.Topic == "" || in.Limit < 1 || !known {
+		return nil, badRequest{errors.New(`"name" and "topic" are needed, "limit" is 1 or more, "whenFull" is drop or block`)}
 	}
-
-	var req publishRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
-		return
-	}
-
-	msgID, err := s.broker.PublishOrdered(name, req.Body, req.Attributes, req.OrderingKey)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusForbidden)
-		return
-	}
-
-	writeJSON(w, http.StatusOK, map[string]string{
-		"messageId": msgID,
-		"topic":     name,
-	})
-}
-
-type createSubscriptionRequest struct {
-	Topic  string `json:"topic"`
-	ID     string `json:"id"`     // optional custom ID
-	Filter string `json:"filter"` // "attr:<key>=<value>" shorthand
-}
-
-func (s *server) handleCreateSubscription(w http.ResponseWriter, r *http.Request) {
-	var req createSubscriptionRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Topic == "" {
-		http.Error(w, "invalid request: 'topic' required", http.StatusBadRequest)
-		return
-	}
-
-	var filter pubsub.MessageFilter
-	if req.Filter != "" && strings.HasPrefix(req.Filter, "attr:") {
-		// Simple "attr:key=value" filter shorthand.
-		parts := strings.SplitN(strings.TrimPrefix(req.Filter, "attr:"), "=", 2)
-		if len(parts) == 2 {
-			key, val := parts[0], parts[1]
-			filter = func(m pubsub.Message) bool {
-				return m.Attributes[key] == val
-			}
-		}
-	}
-
-	sub := s.broker.Subscribe(req.Topic, filter)
 
 	s.mu.Lock()
-	s.subs[sub.ID] = sub
+	defer s.mu.Unlock()
+	if old := s.subs[in.Name]; old != nil {
+		if reflect.DeepEqual(old.settings, in) {
+			return in, nil
+		}
+		return nil, errOtherSettings
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	sub := &subscription{in, s.broker.Subscribe(in.Topic, pubsub.Options{
+		Filter: matching(in.Filter),
+		Limit:  in.Limit,
+		Full:   policy,
+	}), stop}
+	if in.PushTo != "" {
+		go pubsub.Push(ctx, sub.inbox, pubsub.Webhook(in.PushTo))
+	}
+	s.subs[in.Name] = sub
+	return in, nil
+}
+
+func matching(attributes map[string]string) pubsub.Filter {
+	return func(m pubsub.Message) bool {
+		for name, value := range attributes {
+			if m.Attributes[name] != value {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+func (s *server) unsubscribe(r *http.Request) (any, error) {
+	sub, err := s.find(r)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	delete(s.subs, sub.Name)
 	s.mu.Unlock()
-
-	writeJSON(w, http.StatusCreated, map[string]string{
-		"subscriptionId": sub.ID,
-		"topic":          req.Topic,
-		"status":         "active",
-	})
+	sub.inbox.Leave()
+	sub.stopPush()
+	return sub.inbox.Stats(), nil
 }
 
-func (s *server) handlePull(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	s.mu.RLock()
-	sub, ok := s.subs[id]
-	s.mu.RUnlock()
-
-	if !ok {
-		http.Error(w, "subscription not found", http.StatusNotFound)
-		return
+func (s *server) pull(r *http.Request) (any, error) {
+	sub, err := s.find(r)
+	if err != nil {
+		return nil, err
 	}
+	if sub.PushTo != "" {
+		return nil, errPushed
+	}
+	wait, err := waitTime(r)
+	if err != nil {
+		return nil, err
+	}
+	ctx, stop := context.WithTimeout(r.Context(), wait)
+	defer stop()
+	messages := []pubsub.Message{}
+	if m, ok := sub.inbox.Wait(ctx); ok {
+		messages = append(messages, m)
+	}
+	return map[string]any{"messages": messages}, nil
+}
 
-	// Non-blocking pull — return immediately if no message is available.
-	select {
-	case msg := <-sub.Ch():
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"id":          msg.ID,
-			"topic":       msg.Topic,
-			"body":        msg.Body,
-			"attributes":  msg.Attributes,
-			"publishedAt": msg.PublishedAt.Format(time.RFC3339Nano),
-		})
-	default:
-		writeJSON(w, http.StatusOK, map[string]interface{}{"message": nil})
+func (s *server) ack(r *http.Request) (any, error) {
+	return s.reply(r, (*pubsub.Inbox).Ack)
+}
+
+func (s *server) retry(r *http.Request) (any, error) {
+	return s.reply(r, (*pubsub.Inbox).Retry)
+}
+
+func (s *server) reply(r *http.Request, do func(*pubsub.Inbox, pubsub.Message) bool) (any, error) {
+	sub, err := s.find(r)
+	if err != nil {
+		return nil, err
+	}
+	var m pubsub.Message
+	if err := body(r, &m); err != nil {
+		return nil, err
+	}
+	if !do(sub.inbox, m) {
+		return nil, errTooLate
+	}
+	return map[string]string{"status": "ok"}, nil
+}
+
+func (s *server) dead(r *http.Request) (any, error) {
+	sub, err := s.find(r)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"messages": append([]pubsub.Message{}, sub.inbox.TakeDead()...)}, nil
+}
+
+func (s *server) stats(r *http.Request) (any, error) {
+	sub, err := s.find(r)
+	if err != nil {
+		return nil, err
+	}
+	return sub.inbox.Stats(), nil
+}
+
+func (s *server) health(*http.Request) (any, error) {
+	return map[string]string{"status": "ok"}, nil
+}
+
+// ── Questions and answers ───────────────────────────────────────────────────
+
+type badRequest struct{ error }
+
+func (e badRequest) Unwrap() error { return e.error }
+
+var (
+	errNobody        = errors.New("there is no subscription with this name")
+	errOtherSettings = errors.New("this subscription exists already, with other settings")
+	errPushed        = errors.New("the messages of this subscription are pushed: a pull would take some of them away")
+	errTooLate       = errors.New("too late: this message is done, or it was given out again")
+)
+
+func (s *server) find(r *http.Request) (*subscription, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sub := s.subs[r.PathValue("name")]; sub != nil {
+		return sub, nil
+	}
+	return nil, errNobody
+}
+
+func body(r *http.Request, into any) error {
+	if err := json.NewDecoder(r.Body).Decode(into); err != nil {
+		return badRequest{fmt.Errorf("the body is not the JSON I expect: %w", err)}
+	}
+	return nil
+}
+
+func waitTime(r *http.Request) (time.Duration, error) {
+	text := r.FormValue("waitSeconds")
+	if text == "" {
+		return 0, nil
+	}
+	seconds, err := strconv.ParseFloat(text, 64)
+	if err != nil || seconds < 0 || seconds > maxWait {
+		return 0, badRequest{fmt.Errorf("waitSeconds is a number from 0 to %d", maxWait)}
+	}
+	return time.Duration(seconds * float64(time.Second)), nil
+}
+
+// answer sends what a call returns. The header has to be set before the
+// status: what comes after WriteHeader is not sent.
+func answer(status int, call func(*http.Request) (any, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+		out, err := call(r)
+		if err != nil {
+			http.Error(w, err.Error(), statusOf(err))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		if err := json.NewEncoder(w).Encode(out); err != nil {
+			log.Print(err)
+		}
 	}
 }
 
-func (s *server) handleStats(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	s.mu.RLock()
-	sub, ok := s.subs[id]
-	s.mu.RUnlock()
-
-	if !ok {
-		http.Error(w, "subscription not found", http.StatusNotFound)
-		return
+func statusOf(err error) int {
+	var tooBig *http.MaxBytesError
+	switch {
+	case errors.As(err, &tooBig):
+		return http.StatusRequestEntityTooLarge
+	case errors.As(err, &badRequest{}):
+		return http.StatusBadRequest
+	case err == errNobody:
+		return http.StatusNotFound
+	case err == errOtherSettings, err == errPushed:
+		return http.StatusConflict
+	case err == errTooLate:
+		return http.StatusGone
 	}
-
-	stats := sub.Stats()
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"subscriptionId": id,
-		"delivered":      stats.Delivered,
-		"dropped":        stats.Dropped,
-		"retried":        stats.Retried,
-		"dlq":            stats.DLQ,
-	})
-}
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-func writeJSON(w http.ResponseWriter, status int, v interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(v) //nolint:errcheck
+	return http.StatusInternalServerError
 }

@@ -1,38 +1,36 @@
 package dev.pushkar.flags;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
-import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
+import org.springframework.boot.autoconfigure.jackson.JacksonAutoConfiguration;
 import org.springframework.context.annotation.Bean;
-import org.springframework.scheduling.annotation.EnableScheduling;
 
-/**
- * Auto-configuration for the feature flag client.
- *
- * <p>Registers all beans required for @FeatureFlag-based feature gating:
- * <ul>
- *   <li>{@link FlagProperties} — bound from {@code feature-flags.*} config
- *   <li>{@link FlagClient}     — HTTP client for the Go flag server
- *   <li>{@link FlagCache}      — local cache with scheduled refresh and SSE
- *   <li>{@link FeatureFlagAspect} — AOP interceptor (picked up via @Component)
- * </ul>
- *
- * <p>In a full library setup, this class would be listed in
- * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}
- * for zero-config usage. In this demo it is discovered via component scan.
- */
-@AutoConfiguration
-@EnableScheduling
-@EnableConfigurationProperties(FlagProperties.class)
+import java.util.function.Supplier;
+
+/** The application adds one bean of its own: a {@code Supplier<User>} that says who is asking. */
+@AutoConfiguration(after = JacksonAutoConfiguration.class)
 public class FlagAutoConfiguration {
 
     @Bean
-    public FlagClient flagClient(FlagProperties props) {
-        return new FlagClient(props.serviceUrl());
+    FlagClient flagClient(@Value("${feature-flags.url:http://localhost:9090}") String url, ObjectMapper json) {
+        return new FlagClient(url, json);
     }
 
     @Bean
-    public FlagCache flagCache(FlagClient client, FlagProperties props, ObjectMapper mapper) {
-        return new FlagCache(client, props, mapper);
+    FlagListener flagListener(FlagClient client) {
+        return new FlagListener(client);
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    Supplier<User> currentUser() {
+        return () -> User.UNKNOWN;
+    }
+
+    @Bean
+    FeatureFlagAspect featureFlagAspect(FlagClient flags, Supplier<User> currentUser) {
+        return new FeatureFlagAspect(flags, currentUser);
     }
 }

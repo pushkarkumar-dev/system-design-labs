@@ -1,64 +1,45 @@
 package dev.pushkar.faas;
 
-import org.springframework.web.client.RestClient;
 import org.springframework.http.MediaType;
-import org.springframework.stereotype.Component;
-
-import java.util.List;
-import java.util.Map;
+import org.springframework.web.client.RestClient;
 
 /**
- * HTTP client for the Go FaaS runtime server.
+ * Calls a function in this lab's runtime.
  *
- * <p>The Go server exposes:
- * <ul>
- *   <li>POST /invoke/{name} — invoke a function with a body payload</li>
- *   <li>GET  /functions     — list registered function names</li>
- *   <li>GET  /stats         — invocation statistics (cold/warm/timeout counts)</li>
- * </ul>
- *
- * <p>Start the Go server first:
- * <pre>
- *   cd labs/faas-runtime
- *   go run ./cmd/server
- * </pre>
+ * <p>{@link RestClient} throws an exception on any answer that is not 2xx: 504
+ * when the function took too long, 502 when it crashed. No answer in time is an
+ * exception too. Nobody knows then how far the function got, so only repeat a
+ * call that may happen twice.
  */
-@Component
 public class FaasClient {
 
-    private final RestClient restClient;
+    private final RestClient http;
 
-    public FaasClient(FaasProperties props) {
-        this.restClient = RestClient.builder()
-                .baseUrl(props.getBaseUrl())
-                .build();
+    public FaasClient(RestClient http) {
+        this.http = http;
     }
 
-    /** Invoke the named function with a plain-text body. Returns the response body. */
-    public String invoke(String functionName, String body) {
-        return restClient.post()
-                .uri("/invoke/{name}", functionName)
+    public String invoke(String function, String input) {
+        return http.post()
+                .uri("/invoke/{name}", function)
                 .contentType(MediaType.TEXT_PLAIN)
-                .body(body)
+                .body(input)
                 .retrieve()
                 .body(String.class);
     }
 
-    /** List all registered function names. */
-    @SuppressWarnings("unchecked")
-    public List<String> listFunctions() {
-        Map<String, Object> response = restClient.get()
-                .uri("/functions")
+    public Stats stats(String function) {
+        return http.get()
+                .uri("/stats/{name}", function)
                 .retrieve()
-                .body(Map.class);
-        return response != null ? (List<String>) response.get("functions") : List.of();
+                .body(Stats.class);
     }
 
-    /** Retrieve invocation statistics from the runtime. */
-    public Map<?, ?> getStats() {
-        return restClient.get()
-                .uri("/stats")
-                .retrieve()
-                .body(Map.class);
-    }
+    /**
+     * @param cold     new rooms where the caller waited for the start-up code
+     * @param restored new rooms that began with a photo
+     * @param warm     calls that found a free room
+     */
+    public record Stats(int calls, int cold, int restored, int warm, int timeouts, int crashes,
+                        int open, double gbSeconds, double dollars) {}
 }

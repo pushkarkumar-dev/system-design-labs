@@ -1,389 +1,328 @@
 package faas
 
 import (
+	"bytes"
 	"context"
-	"net/http"
+	"errors"
+	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-// ─── v0 tests: function registry + in-process execution ───────────────────────
+// Most tests use rooms with exact times, and a clock that they turn themselves
+// (testing/synctest). process_test.go does the same with real processes.
+const (
+	initTime  = 800 * time.Millisecond
+	photoTime = 100 * time.Millisecond // to begin with a photo
+	callTime  = 50 * time.Millisecond
+)
 
-// TestRegisterAndInvoke verifies that a registered handler is called and the
-// response body and status code are propagated correctly.
-func TestRegisterAndInvoke(t *testing.T) {
-	rt := NewRuntime()
-	rt.Register("echo", func(ctx context.Context, req Request) Response {
-		return Response{StatusCode: http.StatusOK, Body: []byte("hello")}
-	}, 5*time.Second)
+// clockRooms opens rooms inside the test. They run the real Init, Handle and
+// photo code, and only the time is made up.
+type clockRooms struct {
+	t      *testing.T
+	opened atomic.Int32 // several calls can open a room at the same moment
+}
 
-	resp := rt.Invoke(context.Background(), "echo", Request{})
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200, got %d", resp.StatusCode)
+type clockRoom struct {
+	rooms    *clockRooms
+	f        Function
+	state    *State
+	busy     bool
+	finished bool // closed, or a call went wrong in it
+}
+
+func (b *clockRooms) Photo(f Function) ([]byte, error) {
+	time.Sleep(initTime)
+	var photo bytes.Buffer
+	err := takePhoto(f, &photo)
+	return photo.Bytes(), err
+}
+
+func (b *clockRooms) Open(f Function, version int, photo []byte) (Room, error) {
+	b.opened.Add(1)
+	room := &clockRoom{rooms: b, f: f}
+	var err error
+	switch version {
+	case 2:
+		time.Sleep(photoTime)
+		room.state, err = fromPhoto(bytes.NewReader(photo))
+	case 3:
+		time.Sleep(photoTime)
+		room.state, err = fromPhotoFresh(f, bytes.NewReader(photo))
+	default:
+		time.Sleep(initTime)
+		room.state = f.Init()
 	}
-	if string(resp.Body) != "hello" {
-		t.Fatalf("expected body 'hello', got %q", resp.Body)
+	return room, err
+}
+
+func (r *clockRoom) Do(ctx context.Context, input string) (string, error) {
+	if r.busy || r.finished {
+		r.rooms.t.Errorf("call %q goes to a room that is busy (%v) or finished (%v)", input, r.busy, r.finished)
+	}
+	switch input {
+	case "hang":
+		r.busy, r.finished = true, true
+		<-ctx.Done()
+		return "", ErrTimeout
+	case "crash":
+		r.finished = true
+		return "", ErrCrashed
+	}
+	r.busy = true
+	time.Sleep(callTime)
+	r.busy = false
+	return r.f.Handle(r.state, input), nil
+}
+
+func (r *clockRoom) Close() { r.finished = true }
+
+type lab struct {
+	*testing.T
+	*Runtime
+	rooms   *clockRooms
+	mu      sync.Mutex
+	slowest time.Duration
+	answers []string
+	errors  []error
+}
+
+func begin(t *testing.T, version int) *lab {
+	rooms := &clockRooms{t: t}
+	r, err := NewRuntime(version, Primes(1000), rooms, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &lab{T: t, Runtime: r, rooms: rooms}
+}
+
+// call sends calls at the same moment, and waits for all of them.
+func (l *lab) call(inputs ...string) {
+	var all sync.WaitGroup
+	for _, input := range inputs {
+		all.Go(func() {
+			begin := time.Now()
+			answer, err := l.Invoke(context.Background(), input)
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.slowest = max(l.slowest, time.Since(begin))
+			l.answers = append(l.answers, answer)
+			l.errors = append(l.errors, err)
+		})
+	}
+	all.Wait()
+}
+
+func times(n int, input string) []string {
+	return strings.Split(strings.Repeat(input+" ", n-1)+input, " ")
+}
+
+func each(t *testing.T, versions []int, f func(t *testing.T, version int)) {
+	for _, v := range versions {
+		t.Run(fmt.Sprint("v", v), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				t.Cleanup(func() { time.Sleep(time.Hour) }) // the clock stops when the test ends
+				f(t, v)
+			})
+		})
 	}
 }
 
-// TestTimeoutFires verifies that a handler that sleeps longer than the
-// function timeout receives a 504 response.
-func TestTimeoutFires(t *testing.T) {
-	rt := NewRuntime()
-	rt.Register("slow", func(ctx context.Context, req Request) Response {
-		select {
-		case <-time.After(5 * time.Second):
-		case <-ctx.Done():
+var all = []int{0, 1, 2, 3}
+
+// TestTheTable does the same things to all four versions, and writes down what
+// happened. See it with: go test -v -run TestTheTable ./pkg/faas
+func TestTheTable(t *testing.T) {
+	for _, event := range []struct {
+		name string
+		do   func(l *lab)
+		want [4]string // for v0 to v3
+	}{
+		{"ten calls, one after the other", func(l *lab) {
+			for range 10 {
+				l.call("7")
+			}
+		}, [4]string{
+			"10 init, 0 photo, 0 warm, slowest 850ms, 0 wrong, 0 same ticket",
+			"1 init, 0 photo, 9 warm, slowest 850ms, 0 wrong, 0 same ticket",
+			"0 init, 1 photo, 9 warm, slowest 150ms, 0 wrong, 0 same ticket",
+			"0 init, 1 photo, 9 warm, slowest 150ms, 0 wrong, 0 same ticket",
+		}},
+		{"three rooms are open, ten calls at once", func(l *lab) {
+			l.call(times(3, "7")...)
+			l.slowest = 0
+			l.call(times(10, "7")...)
+		}, [4]string{
+			"13 init, 0 photo, 0 warm, slowest 850ms, 0 wrong, 0 same ticket",
+			"10 init, 0 photo, 3 warm, slowest 850ms, 0 wrong, 0 same ticket",
+			"0 init, 10 photo, 3 warm, slowest 150ms, 0 wrong, 11 same ticket",
+			"0 init, 10 photo, 3 warm, slowest 150ms, 0 wrong, 0 same ticket",
+		}},
+		{"a call after a quiet hour", func(l *lab) {
+			l.call("7")
+			time.Sleep(time.Hour)
+			l.slowest = 0
+			l.call("7")
+		}, [4]string{
+			"2 init, 0 photo, 0 warm, slowest 850ms, 0 wrong, 0 same ticket",
+			"2 init, 0 photo, 0 warm, slowest 850ms, 0 wrong, 0 same ticket",
+			"0 init, 2 photo, 0 warm, slowest 150ms, 0 wrong, 1 same ticket",
+			"0 init, 2 photo, 0 warm, slowest 150ms, 0 wrong, 0 same ticket",
+		}},
+		{"one call hangs, then five more", func(l *lab) {
+			l.call("7", "hang")
+			l.slowest = 0
+			for range 5 {
+				l.call("7")
+			}
+		}, [4]string{
+			"7 init, 0 photo, 0 warm, slowest 850ms, 1 wrong, 0 same ticket",
+			"2 init, 0 photo, 5 warm, slowest 50ms, 1 wrong, 0 same ticket",
+			"0 init, 2 photo, 5 warm, slowest 50ms, 1 wrong, 0 same ticket",
+			"0 init, 2 photo, 5 warm, slowest 50ms, 1 wrong, 0 same ticket",
+		}},
+		{"one call crashes, then five more", func(l *lab) {
+			l.call("crash")
+			l.slowest = 0
+			for range 5 {
+				l.call("7")
+			}
+		}, [4]string{
+			"6 init, 0 photo, 0 warm, slowest 850ms, 1 wrong, 0 same ticket",
+			"2 init, 0 photo, 4 warm, slowest 850ms, 1 wrong, 0 same ticket",
+			"0 init, 2 photo, 4 warm, slowest 150ms, 1 wrong, 0 same ticket",
+			"0 init, 2 photo, 4 warm, slowest 150ms, 1 wrong, 0 same ticket",
+		}},
+	} {
+		row := fmt.Sprintf("%-42s", event.name)
+		for version := range 4 {
+			var got string
+			synctest.Test(t, func(t *testing.T) {
+				t.Cleanup(func() { time.Sleep(time.Hour) })
+				l := begin(t, version)
+				event.do(l)
+				s, wrong, twice := l.Stats(), 0, len(l.answers)
+				different := map[string]bool{}
+				for i, answer := range l.answers {
+					if l.errors[i] != nil {
+						wrong++
+						twice--
+						continue
+					}
+					different[answer] = true
+				}
+				twice -= len(different)
+				got = fmt.Sprintf("%d init, %d photo, %d warm, slowest %v, %d wrong, %d same ticket", s.Cold, s.Restored, s.Warm, l.slowest, wrong, twice)
+			})
+			if got != event.want[version] {
+				t.Errorf("%s, v%d: %s, want %s", event.name, version, got, event.want[version])
+			}
+			row += fmt.Sprintf("\n    v%d: %s", version, got)
 		}
-		return Response{StatusCode: http.StatusOK}
-	}, 50*time.Millisecond)
-
-	resp := rt.Invoke(context.Background(), "slow", Request{})
-	if resp.StatusCode != http.StatusGatewayTimeout {
-		t.Fatalf("expected 504, got %d", resp.StatusCode)
+		t.Log(row)
 	}
 }
 
-// TestUnknownFunction verifies that invoking a non-existent function returns 404.
-func TestUnknownFunction(t *testing.T) {
-	rt := NewRuntime()
-	resp := rt.Invoke(context.Background(), "nonexistent", Request{})
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404, got %d", resp.StatusCode)
-	}
-}
-
-// TestConcurrentInvocations verifies that the runtime handles concurrent calls
-// to the same function without data races.
-func TestConcurrentInvocations(t *testing.T) {
-	rt := NewRuntime()
-	var count int64
-	rt.Register("counter", func(ctx context.Context, req Request) Response {
-		atomic.AddInt64(&count, 1)
-		return Response{StatusCode: http.StatusOK}
-	}, 5*time.Second)
-
-	const n = 50
-	var wg sync.WaitGroup
-	wg.Add(n)
-	for i := 0; i < n; i++ {
-		go func() {
-			defer wg.Done()
-			rt.Invoke(context.Background(), "counter", Request{})
-		}()
-	}
-	wg.Wait()
-
-	if atomic.LoadInt64(&count) != n {
-		t.Fatalf("expected %d invocations, got %d", n, count)
-	}
-}
-
-// TestHandlerPanicReturns500 verifies that a panicking handler produces a 500
-// response and does not crash the test process.
-func TestHandlerPanicReturns500(t *testing.T) {
-	rt := NewRuntime()
-	rt.Register("panicker", func(ctx context.Context, req Request) Response {
-		panic("intentional panic")
-	}, 5*time.Second)
-
-	resp := rt.Invoke(context.Background(), "panicker", Request{})
-	if resp.StatusCode != http.StatusInternalServerError {
-		t.Fatalf("expected 500, got %d", resp.StatusCode)
-	}
-}
-
-// TestResponseHeadersPropagated verifies that headers set by the handler
-// are present in the Response returned by Invoke.
-func TestResponseHeadersPropagated(t *testing.T) {
-	rt := NewRuntime()
-	rt.Register("headers", func(ctx context.Context, req Request) Response {
-		return Response{
-			StatusCode: http.StatusOK,
-			Body:       []byte("ok"),
-			Headers:    map[string]string{"X-Custom": "lab-value"},
+// The old pool did not take a room out of the list. After three calls in a row
+// it had the same room three times, and gave it to two callers at once. Here
+// clockRoom complains when that happens.
+func TestARoomHasOneCallAtATime(t *testing.T) {
+	each(t, []int{1, 2, 3}, func(t *testing.T, version int) {
+		l := begin(t, version)
+		for range 3 {
+			l.call("7")
 		}
-	}, 5*time.Second)
-
-	resp := rt.Invoke(context.Background(), "headers", Request{})
-	if resp.Headers["X-Custom"] != "lab-value" {
-		t.Fatalf("expected X-Custom header, got %v", resp.Headers)
-	}
+		if l.Free() != 1 || l.rooms.opened.Load() != 1 {
+			t.Fatalf("%d free and %d opened, want the same one room three times", l.Free(), l.rooms.opened.Load())
+		}
+		l.call(times(3, "7")...)
+		if l.Free() != 3 || l.rooms.opened.Load() != 3 {
+			t.Errorf("%d free and %d opened, want 3", l.Free(), l.rooms.opened.Load())
+		}
+		l.call(times(3, "7")...)
+		if l.rooms.opened.Load() != 3 {
+			t.Errorf("three free rooms for three calls, but %d were opened", l.rooms.opened.Load())
+		}
+	})
 }
 
-// TestQueryParamAccess verifies that query parameters in the Request are
-// accessible to the handler.
-func TestQueryParamAccess(t *testing.T) {
-	rt := NewRuntime()
-	rt.Register("qp", func(ctx context.Context, req Request) Response {
-		v := req.QueryParams["name"]
-		return Response{StatusCode: http.StatusOK, Body: []byte("hello " + v)}
-	}, 5*time.Second)
-
-	req := Request{QueryParams: map[string]string{"name": "world"}}
-	resp := rt.InvokeWithReq(context.Background(), "qp", req)
-	if string(resp.Body) != "hello world" {
-		t.Fatalf("expected 'hello world', got %q", resp.Body)
-	}
+func TestThreeRoomsAndTenCalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Cleanup(func() { time.Sleep(time.Hour) })
+		l := begin(t, 1)
+		l.call(times(3, "7")...)
+		before := l.Stats()
+		l.call(times(10, "7")...)
+		after := l.Stats()
+		if warm, cold := after.Warm-before.Warm, after.Cold-before.Cold; warm != 3 || cold != 7 {
+			t.Errorf("%d warm and %d cold, want 3 and 7", warm, cold)
+		}
+	})
 }
 
-// TestBodyBytes verifies that the raw body bytes are passed through to the handler.
-func TestBodyBytes(t *testing.T) {
-	rt := NewRuntime()
-	rt.Register("body", func(ctx context.Context, req Request) Response {
-		return Response{StatusCode: http.StatusOK, Body: req.Body}
-	}, 5*time.Second)
-
-	payload := []byte(`{"key":"value"}`)
-	req := Request{Body: payload}
-	resp := rt.InvokeWithReq(context.Background(), "body", req)
-	if string(resp.Body) != string(payload) {
-		t.Fatalf("body mismatch: got %q", resp.Body)
-	}
+func TestARoomWithoutWorkIsClosed(t *testing.T) {
+	each(t, []int{1, 2, 3}, func(t *testing.T, version int) {
+		l := begin(t, version)
+		l.call(times(3, "7")...)
+		time.Sleep(4 * time.Minute)
+		l.call("7") // keeps one of them open
+		time.Sleep(90 * time.Second)
+		if l.Free() != 1 {
+			t.Errorf("%d rooms are open, want only the one that was used", l.Free())
+		}
+		time.Sleep(4 * time.Minute)
+		if l.Free() != 0 {
+			t.Errorf("%d rooms are open after a long break", l.Free())
+		}
+	})
 }
 
-// ─── v1 tests: cold start + warm pool ─────────────────────────────────────────
-
-// TestWarmHitSkipsColdStart verifies that a second invocation uses a warm
-// instance and completes significantly faster than the 50ms cold-start delay.
-func TestWarmHitSkipsColdStart(t *testing.T) {
-	rt := NewRuntimeWithPool(3)
-	rt.Register("fast", func(ctx context.Context, req Request) Response {
-		return Response{StatusCode: http.StatusOK}
-	}, 5*time.Second)
-
-	// First call — cold start (50ms).
-	start := time.Now()
-	rt.Invoke(context.Background(), "fast", Request{})
-	coldDur := time.Since(start)
-
-	if coldDur < coldStartDelay {
-		t.Fatalf("expected cold start >= 50ms, got %v", coldDur)
-	}
-
-	// After the cold start the instance is released to the warm pool.
-	// Second call — warm hit (no sleep).
-	start = time.Now()
-	rt.Invoke(context.Background(), "fast", Request{})
-	warmDur := time.Since(start)
-
-	// Warm hit should be well under the cold start delay.
-	if warmDur >= coldStartDelay {
-		t.Fatalf("expected warm hit < 50ms, got %v", warmDur)
-	}
+// A room where something went wrong is never used again. The old runtime put it
+// back while the call before was still running in it.
+func TestAfterAMistakeTheRoomIsClosed(t *testing.T) {
+	each(t, all, func(t *testing.T, version int) {
+		l := begin(t, version)
+		l.call("hang")
+		l.call("crash")
+		if !errors.Is(l.errors[0], ErrTimeout) || !errors.Is(l.errors[1], ErrCrashed) {
+			t.Errorf("got %v", l.errors)
+		}
+		if l.Free() != 0 {
+			t.Errorf("%d rooms are open", l.Free())
+		}
+		l.call("7")
+		if l.errors[2] != nil {
+			t.Errorf("the next call: %v", l.errors[2])
+		}
+		if s := l.Stats(); s.Timeouts != 1 || s.Crashes != 1 || s.Calls != 3 {
+			t.Errorf("the counters say %+v", s)
+		}
+	})
 }
 
-// TestColdStartOnEmptyPool verifies that the first invocation always incurs
-// the cold-start delay.
-func TestColdStartOnEmptyPool(t *testing.T) {
-	rt := NewRuntimeWithPool(3)
-	rt.Register("fn", func(ctx context.Context, req Request) Response {
-		return Response{StatusCode: http.StatusOK}
-	}, 5*time.Second)
-
-	start := time.Now()
-	rt.Invoke(context.Background(), "fn", Request{})
-	dur := time.Since(start)
-
-	if dur < coldStartDelay {
-		t.Fatalf("expected cold start >= 50ms, got %v", dur)
-	}
-	stats := rt.Stats()
-	if stats.ColdStarts != 1 {
-		t.Fatalf("expected 1 cold start, got %d", stats.ColdStarts)
-	}
+// The old Invoke gave every function an empty input.
+func TestTheFunctionGetsItsInput(t *testing.T) {
+	each(t, all, func(t *testing.T, version int) {
+		l := begin(t, version)
+		for i, c := range []struct{ input, want string }{
+			{"7", "7 is a prime"}, {"9", "9 is not a prime"}, {"997", "997 is a prime"}, {"1", "1 is not a prime"},
+			{"1001", "give me a number"}, {"x", "give me a number"}, {"-1", "give me a number"},
+		} {
+			l.call(c.input)
+			if !strings.HasPrefix(l.answers[i], c.want) {
+				t.Errorf("%s: %q, want %q", c.input, l.answers[i], c.want)
+			}
+		}
+	})
 }
 
-// TestPoolCapLimitsWarmInstances verifies that the pool does not keep more
-// than maxWarm idle instances.
-func TestPoolCapLimitsWarmInstances(t *testing.T) {
-	const maxWarm = 2
-	pool := NewInstancePool(maxWarm)
-	pool.Register("fn")
-
-	// Release 5 instances — only maxWarm should be kept.
-	for i := 0; i < 5; i++ {
-		inst := &Instance{lastUsed: time.Now()}
-		inst.busy.Store(true)
-		pool.Release("fn", inst)
-	}
-
-	idle := pool.IdleCount("fn")
-	if idle > maxWarm {
-		t.Fatalf("expected at most %d idle instances, got %d", maxWarm, idle)
-	}
-}
-
-// TestIdleEviction verifies that instances idle longer than warmTimeout are
-// removed by Evict().
-func TestIdleEviction(t *testing.T) {
-	pool := NewInstancePool(3)
-	pool.Register("fn")
-	// Set a very short warmTimeout for the test.
-	pool.warmTimeout = 1 * time.Millisecond
-
-	// Add an idle instance with an old lastUsed time.
-	inst := &Instance{lastUsed: time.Now().Add(-10 * time.Millisecond)}
-	pool.mu.Lock()
-	pool.pools["fn"] = append(pool.pools["fn"], inst)
-	pool.mu.Unlock()
-
-	pool.Evict()
-
-	if pool.IdleCount("fn") != 0 {
-		t.Fatal("expected idle instance to be evicted")
-	}
-}
-
-// TestConcurrentColdStarts verifies that all concurrent cold starts each pay
-// the 50ms penalty (they don't serialise behind a single cold-start goroutine).
-func TestConcurrentColdStarts(t *testing.T) {
-	rt := NewRuntimeWithPool(0) // maxWarm=0 disables keeping warm instances
-	rt.Register("fn", func(ctx context.Context, req Request) Response {
-		return Response{StatusCode: http.StatusOK}
-	}, 5*time.Second)
-
-	const n = 3
-	start := time.Now()
-	var wg sync.WaitGroup
-	wg.Add(n)
-	for i := 0; i < n; i++ {
-		go func() {
-			defer wg.Done()
-			rt.Invoke(context.Background(), "fn", Request{})
-		}()
-	}
-	wg.Wait()
-	totalDur := time.Since(start)
-
-	// If cold starts serialised, total would be n × 50ms.
-	// Concurrent cold starts should all finish close to 50ms total.
-	// We allow up to n×50ms + 100ms headroom to avoid flakiness.
-	maxExpected := time.Duration(n)*coldStartDelay + 100*time.Millisecond
-	if totalDur > maxExpected {
-		t.Fatalf("concurrent cold starts took %v, expected < %v", totalDur, maxExpected)
-	}
-}
-
-// TestStatsCountCorrectly verifies that cold starts and warm hits are counted.
-func TestStatsCountCorrectly(t *testing.T) {
-	rt := NewRuntimeWithPool(3)
-	rt.Register("fn", func(ctx context.Context, req Request) Response {
-		return Response{StatusCode: http.StatusOK}
-	}, 5*time.Second)
-
-	// 1 cold start.
-	rt.Invoke(context.Background(), "fn", Request{})
-	// 2 warm hits.
-	rt.Invoke(context.Background(), "fn", Request{})
-	rt.Invoke(context.Background(), "fn", Request{})
-
-	stats := rt.Stats()
-	if stats.ColdStarts != 1 {
-		t.Fatalf("expected 1 cold start, got %d", stats.ColdStarts)
-	}
-	if stats.WarmHits != 2 {
-		t.Fatalf("expected 2 warm hits, got %d", stats.WarmHits)
-	}
-}
-
-// ─── v2 tests: snapshotting + billing ─────────────────────────────────────────
-
-// TestSnapshotRestoreFasterThanColdStart verifies that restoring from a
-// snapshot takes snapshotRestoreDelay (5ms), not coldStartDelay (50ms).
-func TestSnapshotRestoreFasterThanColdStart(t *testing.T) {
-	store := NewSnapshotStore()
-	pool := NewInstancePool(3)
-	pool.Register("fn")
-
-	// First call: no snapshot exists → full cold start (50ms).
-	start := time.Now()
-	inst, _ := pool.AcquireWithSnapshot("fn", store)
-	firstDur := time.Since(start)
-	pool.Release("fn", inst)
-
-	if firstDur < coldStartDelay {
-		t.Fatalf("first call should have cold start >= 50ms, got %v", firstDur)
-	}
-
-	// A snapshot is now saved. Drain the warm pool by setting maxWarm to 0
-	// so the next acquire definitely hits the snapshot path.
-	pool.maxWarm = 0
-	pool.mu.Lock()
-	pool.pools["fn"] = nil
-	pool.mu.Unlock()
-
-	// Second call: snapshot exists → restore (5ms).
-	start = time.Now()
-	inst2, _ := pool.AcquireWithSnapshot("fn", store)
-	secondDur := time.Since(start)
-	pool.Release("fn", inst2)
-
-	if secondDur >= coldStartDelay {
-		t.Fatalf("snapshot restore should be < 50ms, got %v", secondDur)
-	}
-	if secondDur < snapshotRestoreDelay-2*time.Millisecond {
-		t.Fatalf("snapshot restore should be >= ~5ms, got %v", secondDur)
-	}
-}
-
-// TestBillingFormulaCorrect verifies the billing formula with a known input.
-// At 1ms duration, 128MB: billableMs=1, cost = 1 × (128/1024) × 0.0000166667.
-func TestBillingFormulaCorrect(t *testing.T) {
-	billableMs, cost := ComputeCost(1*time.Millisecond, 128)
-	if billableMs != 1 {
-		t.Fatalf("expected billableMs=1, got %d", billableMs)
-	}
-	expected := 1.0 * (128.0 / 1024.0) * gbMsRate
-	if diff := cost - expected; diff < -1e-15 || diff > 1e-15 {
-		t.Fatalf("expected cost %.15f, got %.15f", expected, cost)
-	}
-}
-
-// TestBillingMinimumOneMs verifies that a sub-millisecond duration is billed
-// as 1ms (the Lambda minimum).
-func TestBillingMinimumOneMs(t *testing.T) {
-	billableMs, _ := ComputeCost(100*time.Microsecond, 128)
-	if billableMs != 1 {
-		t.Fatalf("expected minimum 1ms billing for 0.1ms duration, got %dms", billableMs)
-	}
-}
-
-// TestBillingMemoryCeilRounding verifies that a 1.5ms duration is billed as
-// 2ms (ceiling rounding) and that memory scaling works.
-func TestBillingMemoryCeilRounding(t *testing.T) {
-	// 1.5ms rounds up to 2ms.
-	billableMs, cost := ComputeCost(1500*time.Microsecond, 512)
-	if billableMs != 2 {
-		t.Fatalf("expected billableMs=2 for 1.5ms, got %d", billableMs)
-	}
-	expected := 2.0 * (512.0 / 1024.0) * gbMsRate
-	if diff := cost - expected; diff < -1e-12 || diff > 1e-12 {
-		t.Fatalf("expected cost %.15f, got %.15f", expected, cost)
-	}
-}
-
-// TestMonthlyAggregation verifies that BillingAggregator correctly accumulates
-// per-function totals across multiple invocations.
-func TestMonthlyAggregation(t *testing.T) {
-	agg := NewBillingAggregator()
-
-	// Simulate 3 invocations of "fn" with 1ms each at 128MB.
-	for i := 0; i < 3; i++ {
-		agg.Record("fn", 1*time.Millisecond, 128)
-	}
-
-	total := agg.Total("fn")
-	if total.TotalInvocations != 3 {
-		t.Fatalf("expected 3 invocations, got %d", total.TotalInvocations)
-	}
-	if total.TotalDurationMs != 3 {
-		t.Fatalf("expected 3ms total, got %d", total.TotalDurationMs)
-	}
-	expectedCost := 3.0 * (128.0 / 1024.0) * gbMsRate
-	if diff := total.TotalCostUSD - expectedCost; diff < -1e-12 || diff > 1e-12 {
-		t.Fatalf("expected total cost %.15f, got %.15f", expectedCost, total.TotalCostUSD)
+func TestThereIsNoVersion4(t *testing.T) {
+	if _, err := NewRuntime(4, Primes(10), nil, 0); err == nil {
+		t.Error("NewRuntime says nothing")
 	}
 }

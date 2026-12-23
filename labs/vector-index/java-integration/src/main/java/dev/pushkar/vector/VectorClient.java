@@ -1,70 +1,56 @@
 package dev.pushkar.vector;
 
-import org.springframework.core.ParameterizedTypeReference;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 
 import java.util.List;
 
 /**
- * HTTP client for the Rust vector index server.
+ * Talks to the Rust server. It knows ids and vectors, no texts.
  *
- * <p>Wraps the two-endpoint API:
- * <ul>
- *   <li>POST /add    — insert a labeled vector</li>
- *   <li>POST /search — find top-k nearest neighbors</li>
- * </ul>
- *
- * Uses Spring Framework 6.1 RestClient (not the deprecated RestTemplate).
+ * <p>{@link RestClient} throws on any answer that is not 2xx, for example when
+ * a vector has another length than the ones in the index.
  */
 public class VectorClient {
 
     private final RestClient http;
 
-    public VectorClient(String baseUrl) {
-        this.http = RestClient.builder()
-                .baseUrl(baseUrl)
-                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
-                .build();
+    public VectorClient(VectorProperties props) {
+        var requests = new SimpleClientHttpRequestFactory();
+        requests.setConnectTimeout(props.timeout());
+        requests.setReadTimeout(props.timeout());
+        this.http = RestClient.builder().baseUrl(props.baseUrl()).requestFactory(requests).build();
     }
 
-    /** Add a labeled vector to the index. Returns the new total index size. */
+    /** Adds a vector or replaces the one with this id. Returns how many there are now. */
     public int add(String id, float[] vector) {
-        var response = http.post()
-                .uri("/add")
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(new AddRequest(id, vector))
-                .retrieve()
-                .body(AddResponse.class);
-        if (response == null) throw new VectorException("null response from /add");
-        return response.indexSize();
+        return post("/add", new AddRequest(id, vector), AddResponse.class).indexSize();
     }
 
-    /** Search for the top-k nearest neighbors of the query vector. */
-    public List<SearchResultEntry> search(float[] query, int k, int ef) {
-        var response = http.post()
-                .uri("/search")
-                .contentType(MediaType.APPLICATION_JSON)
-                .body(new SearchRequest(query, k, ef, false))
-                .retrieve()
-                .body(SearchResponse.class);
-        if (response == null) throw new VectorException("null response from /search");
-        return response.results();
+    /** The {@code k} vectors with the most similar direction, the best one first. */
+    public List<Found> search(float[] query, int k) {
+        return post("/search", new SearchRequest(query, k), SearchResponse.class).results();
     }
 
-    // ── Request / Response DTOs (Java 16 records) ────────────────────────────
+    /** Returns how many of the ids were there. */
+    public int delete(List<String> ids) {
+        return post("/delete", new DeleteRequest(ids), DeleteResponse.class).deleted();
+    }
+
+    private <T> T post(String path, Object body, Class<T> answer) {
+        return http.post().uri(path).contentType(MediaType.APPLICATION_JSON).body(body).retrieve().body(answer);
+    }
 
     record AddRequest(String id, float[] vector) {}
+    /** The server writes {@code index_size}. Without the annotation Java reads 0. */
+    record AddResponse(@JsonProperty("index_size") int indexSize) {}
+    record SearchRequest(float[] query, int k) {}
+    record SearchResponse(List<Found> results) {}
+    record DeleteRequest(List<String> ids) {}
+    record DeleteResponse(int deleted) {}
 
-    record AddResponse(String id, int indexSize) {}
-
-    record SearchRequest(float[] query, int k, int ef, boolean useFlat) {}
-
-    record SearchResponse(List<SearchResultEntry> results, String indexUsed) {}
-
-    public record SearchResultEntry(String id, float score) {}
-
-    public static class VectorException extends RuntimeException {
-        public VectorException(String msg) { super(msg); }
-    }
+    /** @param score the cosine: 1 is the same direction, 0 has nothing in common */
+    public record Found(String id, double score) {}
 }

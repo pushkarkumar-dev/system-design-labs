@@ -1,74 +1,33 @@
-// WebSocket pub/sub gateway server.
+// The gateway as a server.
 //
-// Exposes the hub over HTTP/WebSocket. Clients connect with a standard
-// WebSocket handshake and exchange JSON-framed messages:
+//	go run ./cmd/server -addr 127.0.0.1:8080 -version v3 -max 10000
 //
-// Client → Server:
-//
-//	{"action":"join","room":"lobby"}
-//	{"action":"leave"}
-//	{"action":"message","content":"hello everyone"}
-//	{"action":"ack","seqno":42}
-//
-// Server → Client:
-//
-//	{"event":"presence","room":"lobby","user":"alice","action":"joined","members":["alice","bob"]}
-//	{"event":"message","room":"lobby","user":"bob","content":"hello","seqno":1}
-//
-// Routes:
-//
-//	GET /ws          — WebSocket upgrade endpoint
-//	GET /stats       — hub statistics (JSON)
-//	GET /health      — liveness check
+// A phone opens ws://127.0.0.1:8080/ws?room=tea&user=ann. It listens on this
+// computer only: there is no login.
 package main
 
 import (
-	"encoding/json"
 	"flag"
-	"fmt"
 	"log"
 	"net/http"
 
-	ws "github.com/pushkar1005/system-design-labs/labs/websocket-gateway/pkg/ws"
+	"github.com/pushkar1005/system-design-labs/labs/websocket-gateway/pkg/chat"
+	"github.com/pushkar1005/system-design-labs/labs/websocket-gateway/pkg/trouble"
+	"github.com/pushkar1005/system-design-labs/labs/websocket-gateway/pkg/v2"
 )
 
 func main() {
-	port     := flag.Int("port", 8080, "HTTP port to listen on")
-	maxConns := flag.Int("max-conns", 10000, "Maximum concurrent WebSocket connections")
+	addr := flag.String("addr", "127.0.0.1:8080", "where to listen")
+	name := flag.String("version", "v3", "v0, v1, v2 or v3")
+	max := flag.Int64("max", 10_000, "how many phones may be here at once")
 	flag.Parse()
 
-	hub := ws.NewHub(*maxConns)
-
-	mux := http.NewServeMux()
-
-	// WebSocket upgrade endpoint.
-	mux.Handle("/ws", hub)
-
-	// Stats endpoint — for monitoring and smoke tests.
-	mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
-		stats := hub.Stats()
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"totalConnected":  stats.TotalConnected,
-			"totalMessages":   stats.TotalMessages,
-			"droppedMessages": stats.DroppedMessages,
-			"activeRooms":     stats.ActiveRooms,
-			"currentConnections": hub.ConnectedCount(),
-			"currentRooms":       hub.ActiveRoomCount(),
-		})
-	})
-
-	// Health check.
-	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintln(w, `{"status":"ok"}`)
-	})
-
-	addr := fmt.Sprintf(":%d", *port)
-	log.Printf("websocket-gateway starting on %s (max-conns=%d)", addr, *maxConns)
-	log.Printf("endpoints: GET /ws  GET /stats  GET /health")
-
-	if err := http.ListenAndServe(addr, mux); err != nil {
-		log.Fatalf("server failed: %v", err)
+	for _, version := range trouble.Versions {
+		if version.Name == *name {
+			http.Handle("/ws", chat.Limit(*max, version.New(v2.PingEvery, v2.PongWait)))
+			log.Printf("gateway %s listens on ws://%s/ws", *name, *addr)
+			log.Fatal(http.ListenAndServe(*addr, nil))
+		}
 	}
+	log.Fatalf("there is no version %q", *name)
 }

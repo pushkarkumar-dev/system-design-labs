@@ -1,31 +1,23 @@
 package dev.pushkar.gossip;
 
+import dev.pushkar.gossip.GossipClient.Member;
+import dev.pushkar.gossip.GossipClient.Status;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.boot.actuate.health.Status;
+import org.springframework.web.client.ResourceAccessException;
 
-import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.when;
+import static org.springframework.boot.actuate.health.Status.DOWN;
+import static org.springframework.boot.actuate.health.Status.UP;
 
-/**
- * Unit tests for ClusterHealthService.
- *
- * Tests focus on the health indicator logic — the SWIM probe state machine
- * that determines when to report UP vs DOWN to Actuator consumers.
- *
- * Key invariants under test:
- * 1. All-alive cluster reports UP with correct member counts in health detail
- * 2. Majority-dead cluster reports DOWN
- * 3. Suspect members are counted separately — they do not count as alive
- * 4. Zero members (no snapshot yet) reports DOWN
- * 5. Health detail always includes memberCount, liveCount, suspectCount, deadCount
- */
+/** The health rules, with a client that only plays the gossip node. */
 @ExtendWith(MockitoExtension.class)
 class ClusterHealthServiceTest {
 
@@ -36,96 +28,69 @@ class ClusterHealthServiceTest {
 
     @BeforeEach
     void setUp() {
-        var props = new GossipProperties(
-                "http://localhost:8080",
-                Duration.ofSeconds(30),
-                0.5
-        );
-        service = new ClusterHealthService(client, props);
+        service = new ClusterHealthService(client, new GossipProperties(null, null, null));
     }
 
-    // Test 1: all members alive → UP
-    @Test
-    void all_alive_members_returns_UP() {
-        when(client.getMembers()).thenReturn(List.of(
-                new GossipClient.Member("10.0.0.1:7946", "alive", 0L),
-                new GossipClient.Member("10.0.0.2:7946", "alive", 0L),
-                new GossipClient.Member("10.0.0.3:7946", "alive", 0L)
-        ));
+    private static List<Member> members(Status... statuses) {
+        var list = new ArrayList<Member>();
+        for (var status : statuses) {
+            list.add(new Member("10.0.0." + (list.size() + 1) + ":7946", status, 0));
+        }
+        return list;
+    }
 
+    @Test
+    void all_alive_is_up() {
+        when(client.getMembers()).thenReturn(members(Status.ALIVE, Status.ALIVE, Status.ALIVE));
         service.refreshMembers();
-        var health = service.health();
 
-        assertThat(health.getStatus()).isEqualTo(Status.UP);
-        assertThat(health.getDetails().get("liveCount")).isEqualTo(3L);
-        assertThat(health.getDetails().get("deadCount")).isEqualTo(0L);
-        assertThat(health.getDetails().get("memberCount")).isEqualTo(3);
+        assertThat(service.health().getStatus()).isEqualTo(UP);
+        assertThat(service.health().getDetails())
+                .containsEntry("alive", 3L).containsEntry("suspect", 0L).containsEntry("dead", 0L);
     }
 
-    // Test 2: majority dead → DOWN
     @Test
-    void majority_dead_returns_DOWN() {
-        when(client.getMembers()).thenReturn(List.of(
-                new GossipClient.Member("10.0.0.1:7946", "alive",  0L),
-                new GossipClient.Member("10.0.0.2:7946", "dead",   0L),
-                new GossipClient.Member("10.0.0.3:7946", "dead",   0L)
-        ));
-
+    void most_dead_is_down() {
+        when(client.getMembers()).thenReturn(members(Status.ALIVE, Status.DEAD, Status.DEAD));
         service.refreshMembers();
-        var health = service.health();
 
-        assertThat(health.getStatus()).isEqualTo(Status.DOWN);
-        assertThat(health.getDetails().get("liveCount")).isEqualTo(1L);
-        assertThat(health.getDetails().get("deadCount")).isEqualTo(2L);
+        assertThat(service.health().getStatus()).isEqualTo(DOWN);
     }
 
-    // Test 3: suspect members are not counted as alive
     @Test
-    void suspect_members_not_counted_as_alive() {
-        // 1 alive, 2 suspect — live ratio = 1/3 = 33% < 50% threshold → DOWN
-        when(client.getMembers()).thenReturn(List.of(
-                new GossipClient.Member("10.0.0.1:7946", "alive",   0L),
-                new GossipClient.Member("10.0.0.2:7946", "suspect", 0L),
-                new GossipClient.Member("10.0.0.3:7946", "suspect", 0L)
-        ));
-
+    void a_suspect_does_not_count_as_alive() {
+        when(client.getMembers()).thenReturn(members(Status.ALIVE, Status.SUSPECT, Status.SUSPECT));
         service.refreshMembers();
-        var health = service.health();
 
-        assertThat(health.getStatus()).isEqualTo(Status.DOWN);
-        assertThat(health.getDetails().get("suspectCount")).isEqualTo(2L);
-        assertThat(health.getDetails().get("liveCount")).isEqualTo(1L);
+        assertThat(service.health().getStatus()).isEqualTo(DOWN);
+        assertThat(service.getLiveMembers()).extracting(Member::addr).containsExactly("10.0.0.1:7946");
     }
 
-    // Test 4: zero members → DOWN with descriptive message
     @Test
-    void zero_members_returns_DOWN() {
+    void no_members_is_down() {
         when(client.getMembers()).thenReturn(List.of());
-
         service.refreshMembers();
-        var health = service.health();
 
-        assertThat(health.getStatus()).isEqualTo(Status.DOWN);
-        assertThat(health.getDetails()).containsKey("reason");
-        assertThat(health.getDetails().get("memberCount")).isEqualTo(0);
+        assertThat(service.health().getStatus()).isEqualTo(DOWN);
     }
 
-    // Test 5: health detail always contains all four count fields
     @Test
-    void health_detail_contains_all_count_fields() {
-        when(client.getMembers()).thenReturn(List.of(
-                new GossipClient.Member("10.0.0.1:7946", "alive",   0L),
-                new GossipClient.Member("10.0.0.2:7946", "suspect", 0L),
-                new GossipClient.Member("10.0.0.3:7946", "dead",    0L)
-        ));
+    void an_old_list_is_not_healthy() {
+        when(client.getMembers())
+                .thenReturn(members(Status.ALIVE, Status.ALIVE))
+                .thenThrow(new ResourceAccessException("connection refused"));
+        service.refreshMembers();
+        assertThat(service.health().getStatus()).isEqualTo(UP);
 
         service.refreshMembers();
-        var details = service.health().getDetails();
 
-        assertThat(details).containsKeys("memberCount", "liveCount", "suspectCount", "deadCount");
-        assertThat(details.get("memberCount")).isEqualTo(3);
-        assertThat(details.get("liveCount")).isEqualTo(1L);
-        assertThat(details.get("suspectCount")).isEqualTo(1L);
-        assertThat(details.get("deadCount")).isEqualTo(1L);
+        assertThat(service.health().getStatus()).isEqualTo(DOWN);
+        assertThat(service.health().getDetails()).containsKey("problem");
+        assertThat(service.getLiveMembers()).hasSize(2);
+    }
+
+    @Test
+    void nobody_has_asked_yet() {
+        assertThat(service.health().getStatus()).isEqualTo(DOWN);
     }
 }

@@ -2,147 +2,158 @@ package dev.pushkar.raft;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.stereotype.Service;
+import org.springframework.web.client.ResourceAccessException;
+import org.springframework.web.client.RestClientException;
 
+import java.net.ConnectException;
+import java.net.http.HttpConnectTimeoutException;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Spring service that wraps the Raft cluster and implements the
- * <em>follower-redirect</em> pattern required by every Raft client.
+ * The whole cluster as one service. Every Raft client needs this part: only the
+ * leader takes commands, and the leader can change at any time.
  *
- * <h2>The problem</h2>
- * Raft only allows writes through the leader.  But the leader can change
- * at any time (crash, network partition, term change).  A naive client
- * hardcoding one node URL will fail whenever leadership moves.
- *
- * <h2>The pattern</h2>
  * <ol>
- *   <li>Cache the current leader URL.</li>
- *   <li>Submit the command to the cached leader.</li>
- *   <li>If the node returns HTTP 503 ("not the leader"), scan all known nodes
- *       to find the new leader and retry once.</li>
- *   <li>If still no leader, throw.</li>
+ *   <li>Ask the node that led the last time.</li>
+ *   <li>It says "not the leader", or nobody is there: nothing has happened. Find
+ *       the leader and try again, until the time is up.</li>
+ *   <li>It says "unknown", or the answer does not come: <b>do not</b> try again.
+ *       The command may be in the log already. The caller has to decide.</li>
  * </ol>
- *
- * <p>This is the same pattern used by etcd's Go client, TiKV's Java client,
- * and every serious Raft client library.
  */
-@Service
 public class RaftClusterService {
 
-    private static final Logger log = LoggerFactory.getLogger(RaftClusterService.class);
+    /** The clock and the pause between two tries. A test brings its own. */
+    interface Time {
+        long millis();
 
-    private final List<RaftClient> clients;
-    private final RaftProperties props;
-
-    /** Cached leader client; refreshed whenever a 503 is observed. */
-    private final AtomicReference<RaftClient> cachedLeader = new AtomicReference<>();
-    private volatile Instant leaderCachedAt = Instant.EPOCH;
-
-    public RaftClusterService(List<RaftClient> clients, RaftProperties props) {
-        this.clients = clients;
-        this.props = props;
+        void pause(long millis) throws InterruptedException;
     }
 
-    // ── Public API ────────────────────────────────────────────────────────────
+    private static final Time REAL = new Time() {
+        @Override public long millis() { return System.nanoTime() / 1_000_000; }
+
+        @Override public void pause(long millis) throws InterruptedException { Thread.sleep(millis); }
+    };
+
+    private static final Logger log = LoggerFactory.getLogger(RaftClusterService.class);
+    private static final long PAUSE = 50;
+
+    private final List<RaftClient> nodes;
+    private final Duration timeout;
+    private final Time time;
+    private volatile RaftClient lastLeader;
+
+    public RaftClusterService(List<RaftClient> nodes, RaftProperties props) {
+        this(nodes, props, REAL);
+    }
+
+    RaftClusterService(List<RaftClient> nodes, RaftProperties props, Time time) {
+        this.nodes = List.copyOf(nodes);
+        this.timeout = props.commandTimeout();
+        this.time = time;
+    }
+
+    public List<RaftClient> nodes() { return nodes; }
 
     /**
-     * Submits a command to the Raft cluster, transparently routing to the leader
-     * and retrying once on a redirect (503).
+     * Runs a command, for example {@code SET key value}. When this returns, most
+     * nodes have it.
      *
-     * @param command the command string (e.g. "SET key value")
-     * @return the {@link RaftClient.CommandResult} from the leader
-     * @throws IllegalStateException if no leader is available
+     * @throws UnknownOutcomeException the command may be carried out or not
+     * @throws IllegalStateException   nobody leads, or the command makes no sense.
+     *                                 Nothing has happened
      */
     public RaftClient.CommandResult execute(String command) {
-        RaftClient leader = leaderClient();
-        RaftClient.CommandResult result = leader.submitCommand(command);
-
-        if (!result.accepted() && "not the leader".equals(result.error())) {
-            log.debug("Got 503 from {}; refreshing leader cache", leader.baseUrl());
-            invalidateLeaderCache();
-            leader = leaderClient(); // re-discover
-            result = leader.submitCommand(command);
+        long end = time.millis() + timeout.toMillis();
+        while (true) {
+            RaftClient leader = lastLeader;
+            if (leader == null) {
+                leader = waitForLeader(Duration.ofMillis(end - time.millis()));
+            }
+            RaftClient.CommandResult result = ask(leader, command);
+            if (result.committed()) {
+                lastLeader = leader;
+                return result;
+            }
+            if (!result.refused()) {
+                throw new IllegalStateException("The cluster did not take the command: " + result.error());
+            }
+            log.debug("{}: {}", leader.baseUrl(), result.error());
+            lastLeader = null;
+            if (time.millis() >= end) {
+                throw new IllegalStateException("No leader took the command in " + timeout);
+            }
+            pause();
         }
+    }
 
-        if (!result.accepted()) {
-            throw new IllegalStateException("Command rejected by cluster: " + result.error());
+    private RaftClient.CommandResult ask(RaftClient node, String command) {
+        try {
+            RaftClient.CommandResult result = node.submitCommand(command);
+            if (result.error() != null && result.error().startsWith("unknown")) {
+                lastLeader = null;
+                throw new UnknownOutcomeException(command, null);
+            }
+            return result;
+        } catch (ResourceAccessException e) {
+            lastLeader = null;
+            if (e.getCause() instanceof ConnectException || e.getCause() instanceof HttpConnectTimeoutException) {
+                return new RaftClient.CommandResult(false, 0, null, 0, "this node is off"); // it never got the command
+            }
+            throw new UnknownOutcomeException(command, e);
         }
-        return result;
     }
 
     /**
-     * Returns the node that currently identifies itself as the leader, or
-     * {@link Optional#empty()} if none is found.
+     * The node that leads in the newest term. There can be two that say so: an
+     * old leader that is cut off does not know that it was replaced.
      */
     public Optional<RaftClient> findLeader() {
-        for (RaftClient c : clients) {
+        RaftClient leader = null;
+        int term = 0;
+        for (RaftClient node : nodes) {
             try {
-                RaftClient.NodeState state = c.getState();
-                if (state != null && state.isLeader()) {
-                    return Optional.of(c);
+                RaftClient.NodeState state = node.getState();
+                if (state != null && state.isLeader() && state.term() > term) {
+                    leader = node;
+                    term = state.term();
                 }
-            } catch (Exception e) {
-                log.trace("Node {} unreachable: {}", c.baseUrl(), e.getMessage());
+            } catch (RestClientException e) {
+                log.trace("{} does not answer: {}", node.baseUrl(), e.getMessage());
             }
         }
-        return Optional.empty();
+        return Optional.ofNullable(leader);
     }
 
     /**
-     * Blocks until a leader is elected or the timeout expires.
+     * Waits until somebody leads. After a crash that takes an election, so less
+     * than a second.
      *
-     * @param timeout maximum wait duration
-     * @return the leader's base URL
-     * @throws IllegalStateException if no leader is found within the timeout
+     * @throws IllegalStateException nobody leads after this time
      */
-    public String waitForLeader(Duration timeout) {
-        Instant deadline = Instant.now().plus(timeout);
-        while (Instant.now().isBefore(deadline)) {
+    public RaftClient waitForLeader(Duration atMost) {
+        long end = time.millis() + atMost.toMillis();
+        while (true) {
             Optional<RaftClient> leader = findLeader();
             if (leader.isPresent()) {
-                return leader.get().baseUrl();
+                return leader.get();
             }
-            try {
-                Thread.sleep(50);
-            } catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("Interrupted while waiting for leader");
+            if (time.millis() >= end) {
+                throw new IllegalStateException("No leader found. Are most nodes running?");
             }
+            pause();
         }
-        throw new IllegalStateException("No leader elected within " + timeout);
     }
 
-    // ── Internal ──────────────────────────────────────────────────────────────
-
-    /** Returns the cached leader client, refreshing if stale or absent. */
-    private RaftClient leaderClient() {
-        RaftClient cached = cachedLeader.get();
-        Duration ttl = props.leaderCacheTtl();
-        if (cached != null && Instant.now().isBefore(leaderCachedAt.plus(ttl))) {
-            return cached;
+    private void pause() {
+        try {
+            time.pause(PAUSE);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for a leader", e);
         }
-        return refreshLeaderCache();
-    }
-
-    /** Polls all nodes and caches the leader. */
-    private RaftClient refreshLeaderCache() {
-        Optional<RaftClient> leader = findLeader();
-        RaftClient c = leader.orElseThrow(
-                () -> new IllegalStateException("No leader available in cluster"));
-        cachedLeader.set(c);
-        leaderCachedAt = Instant.now();
-        log.debug("Leader cache updated: {}", c.baseUrl());
-        return c;
-    }
-
-    /** Invalidates the cached leader so the next call triggers re-discovery. */
-    private void invalidateLeaderCache() {
-        cachedLeader.set(null);
-        leaderCachedAt = Instant.EPOCH;
     }
 }

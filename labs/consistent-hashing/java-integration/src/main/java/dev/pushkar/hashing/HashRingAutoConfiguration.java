@@ -6,15 +6,15 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 
 /**
- * Spring Boot auto-configuration for the consistent hashing ring integration.
+ * Spring Boot auto-configuration for the ring.
  *
- * <p>Any Spring Boot application that has this module on the classpath and
- * sets {@code ring.base-url} in {@code application.yml} gets a ready-to-inject
- * {@link HashRingRouter} bean with zero extra setup.
+ * <p>An application with this module on the classpath can inject {@link HashRingRouter}.
+ * Spring Boot finds this class through the file
+ * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}.
+ * Without that file the application does not start.
  *
- * <p>{@code @ConditionalOnMissingBean} means the application can override any
- * bean by declaring its own — the standard Spring Boot customization contract.
- * A common override: replace {@link HashRingClient} with a mock in integration tests.
+ * <p>{@code @ConditionalOnMissingBean} means the application can replace either
+ * bean by declaring its own.
  */
 @AutoConfiguration
 @EnableConfigurationProperties(HashRingProperties.class)

@@ -1,236 +1,127 @@
-// cmd/server: HTTP demo server for the rate limiter lab.
+// The rate limiter as a small HTTP server. Other programs ask it before they
+// do any work.
 //
-// Routes:
-//   GET /check?key=<key>&tier=<tier>  — check if key is under limit (records the request)
-//   GET /status?key=<key>             — current bucket state without recording a request
-//   GET /health                       — liveness check
+//	GET /check?key=ana&tier=free
+//	    200 {"allowed":true,"remaining":99,"retry_after":0}
+//	    429 {"allowed":false,"remaining":0,"retry_after":12}
+//	GET /health
+//	    200 {"status":"ok"}
 //
-// The server uses the token bucket limiter (v0) by default.
-// Set the environment variable LIMITER=sliding to use the sliding window (v1).
-// Set LIMITER=distributed and REDIS_ADDR=<addr> to use the distributed limiter (v2).
+// Usage:
 //
-// Every incoming HTTP request also passes through the token bucket middleware,
-// so the /check endpoint itself is rate-limited (100 req/min by default).
+//	go run ./cmd/server -version 2 -limit 100 -port 8080
+//	go run ./cmd/server -version 3 -redis localhost:6379 -fail-open=false
+//
+// The tier decides about the limit, so the program that asks has to know the
+// tier of its customer. Never take it from the customer's own request.
+//
+// It listens on this computer only: there is no login.
 package main
 
 import (
-	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
-	"os"
+	"strconv"
 	"time"
 
 	"github.com/pushkar1005/system-design-labs/labs/rate-limiter/pkg/ratelimit"
-	"github.com/redis/go-redis/v9"
 )
 
 func main() {
-	limiterType := os.Getenv("LIMITER")
-	redisAddr := os.Getenv("REDIS_ADDR")
-	if redisAddr == "" {
-		redisAddr = "localhost:6379"
-	}
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
-
-	mux := http.NewServeMux()
-
-	switch limiterType {
-	case "sliding":
-		log.Println("using sliding window limiter (v1)")
-		sw := ratelimit.NewSlidingWindowLimiter()
-		registerSlidingRoutes(mux, sw)
-	case "distributed":
-		log.Printf("using distributed limiter (v2) with Redis at %s", redisAddr)
-		rc := redis.NewClient(&redis.Options{Addr: redisAddr})
-		dl := ratelimit.NewDistributedLimiter(rc, time.Minute)
-		registerDistributedRoutes(mux, dl)
-	default:
-		log.Println("using token bucket limiter (v0)")
-		tb := ratelimit.NewTokenBucketLimiter(100, 100.0/60.0) // 100/min
-		registerTokenBucketRoutes(mux, tb)
+	version := flag.Int("version", 2, "0 fixed window, 1 token bucket, 2 sliding window, 3 shared in Redis")
+	limit := flag.Int("limit", 100, "requests per minute for the free tier; basic gets 10 times, premium 100 times as many")
+	redis := flag.String("redis", "localhost:6379", "address of Redis, for version 3")
+	patience := flag.Duration("patience", 50*time.Millisecond, "how long version 3 waits for Redis")
+	failOpen := flag.Bool("fail-open", true, "what version 3 does then: let everybody in (true) or nobody (false)")
+	port := flag.Int("port", 8080, "port")
+	flag.Parse()
+	if *limit < 1 {
+		log.Fatal("the limit has to be 1 or more")
 	}
 
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
-	})
-
-	addr := net.JoinHostPort("", port)
-	log.Printf("rate-limiter server listening on %s", addr)
-	if err := http.ListenAndServe(addr, mux); err != nil {
-		log.Fatal(err)
+	limiters := map[string]ratelimit.Limiter{}
+	for tier, limit := range map[string]int{"free": *limit, "basic": 10 * *limit, "premium": 100 * *limit} {
+		l, err := newLimiter(*version, limit, *redis, *patience, *failOpen)
+		if err != nil {
+			log.Fatal(err)
+		}
+		limiters[tier] = l
 	}
+
+	addr := fmt.Sprintf("127.0.0.1:%d", *port)
+	log.Printf("version %d, %d requests per minute, listening on http://%s", *version, *limit, addr)
+	log.Fatal(http.ListenAndServe(addr, newHandler(limiters, clock())))
 }
 
-// ---------------------------------------------------------------------------
-// Token bucket routes (v0)
-// ---------------------------------------------------------------------------
+func newLimiter(version, limit int, redis string, patience time.Duration, failOpen bool) (ratelimit.Limiter, error) {
+	switch version {
+	case 0:
+		return ratelimit.NewFixedWindow(limit), nil
+	case 1:
+		return ratelimit.NewTokenBucket(limit, limit), nil
+	case 2:
+		return ratelimit.NewSlidingWindow(limit), nil
+	case 3:
+		return ratelimit.NewSharedWindow(redis, limit, patience, failOpen), nil
+	}
+	return nil, fmt.Errorf("there is no version %d", version)
+}
 
-type tokenBucketStatus struct {
-	Tokens float64 `json:"tokens"`
-	Mode   string  `json:"mode"`
+// clock is a clock that only goes forward, also when somebody sets the time of
+// the computer back: it adds the time since the start to the time of the start.
+func clock() func() time.Time {
+	start := time.Now()
+	return func() time.Time { return start.Add(time.Since(start)) }
 }
 
 type checkResponse struct {
-	Allowed bool   `json:"allowed"`
-	Key     string `json:"key"`
-	Mode    string `json:"mode"`
+	Allowed    bool `json:"allowed"`
+	Remaining  int  `json:"remaining"`
+	RetryAfter int  `json:"retry_after"` // whole seconds
 }
 
-func registerTokenBucketRoutes(mux *http.ServeMux, l *ratelimit.TokenBucketLimiter) {
-	mux.HandleFunc("GET /check", func(w http.ResponseWriter, r *http.Request) {
-		key := r.URL.Query().Get("key")
-		if key == "" {
-			http.Error(w, "key required", http.StatusBadRequest)
-			return
-		}
-		allowed := l.Allow(key)
-		if !allowed {
-			w.Header().Set("Retry-After", "60")
-			w.WriteHeader(http.StatusTooManyRequests)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(checkResponse{Allowed: allowed, Key: key, Mode: "token-bucket"})
-	})
-
-	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
-		key := r.URL.Query().Get("key")
-		if key == "" {
-			http.Error(w, "key required", http.StatusBadRequest)
-			return
-		}
-		b := l.BucketFor(key)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(tokenBucketStatus{Tokens: b.Tokens(), Mode: "token-bucket"})
-	})
-}
-
-// ---------------------------------------------------------------------------
-// Sliding window routes (v1)
-// ---------------------------------------------------------------------------
-
-type slidingWindowStatus struct {
-	Count int64  `json:"count"`
-	Limit int64  `json:"limit"`
-	Mode  string `json:"mode"`
-}
-
-func registerSlidingRoutes(mux *http.ServeMux, l *ratelimit.SlidingWindowLimiter) {
-	const defaultLimit = 100
+func newHandler(limiters map[string]ratelimit.Limiter, now func() time.Time) http.Handler {
+	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /check", func(w http.ResponseWriter, r *http.Request) {
-		key := r.URL.Query().Get("key")
-		if key == "" {
-			http.Error(w, "key required", http.StatusBadRequest)
-			return
-		}
-		allowed := l.Allow(key, defaultLimit)
-		if !allowed {
-			w.Header().Set("Retry-After", "60")
-			w.WriteHeader(http.StatusTooManyRequests)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(checkResponse{Allowed: allowed, Key: key, Mode: "sliding-window"})
-	})
-
-	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
-		key := r.URL.Query().Get("key")
-		if key == "" {
-			http.Error(w, "key required", http.StatusBadRequest)
-			return
-		}
-		count := l.Count(key)
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(slidingWindowStatus{Count: count, Limit: defaultLimit, Mode: "sliding-window"})
-	})
-}
-
-// ---------------------------------------------------------------------------
-// Distributed routes (v2)
-// ---------------------------------------------------------------------------
-
-type distributedCheckResponse struct {
-	Allowed   bool      `json:"allowed"`
-	Key       string    `json:"key"`
-	Tier      string    `json:"tier"`
-	Remaining int64     `json:"remaining"`
-	ResetAt   time.Time `json:"reset_at"`
-	Mode      string    `json:"mode"`
-}
-
-type distributedStatus struct {
-	Count int64  `json:"count"`
-	Limit int64  `json:"limit"`
-	Tier  string `json:"tier"`
-	Mode  string `json:"mode"`
-}
-
-func registerDistributedRoutes(mux *http.ServeMux, l *ratelimit.DistributedLimiter) {
-	mux.HandleFunc("GET /check", func(w http.ResponseWriter, r *http.Request) {
-		key := r.URL.Query().Get("key")
-		tier := ratelimit.Tier(r.URL.Query().Get("tier"))
-		if key == "" {
-			http.Error(w, "key required", http.StatusBadRequest)
-			return
-		}
+		key, tier := r.URL.Query().Get("key"), r.URL.Query().Get("tier")
 		if tier == "" {
-			tier = ratelimit.TierFree
+			tier = "free"
 		}
-
-		ctx := r.Context()
-		result, err := l.Allow(ctx, key, tier)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("rate limiter error: %v", err), http.StatusInternalServerError)
+		limiter, known := limiters[tier]
+		if key == "" || !known {
+			http.Error(w, "need a key, and a tier that exists", http.StatusBadRequest)
 			return
 		}
 
-		if !result.Allowed {
-			w.Header().Set("Retry-After", fmt.Sprintf("%d", int(time.Until(result.ResetAt).Seconds())))
-			w.WriteHeader(http.StatusTooManyRequests)
+		answer := limiter.Allow(tier+":"+key, now())
+		if answer.Err != nil {
+			log.Printf("nobody counted this request, allowed=%v: %v", answer.Allowed, answer.Err)
 		}
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(distributedCheckResponse{
-			Allowed:   result.Allowed,
-			Key:       key,
-			Tier:      string(tier),
-			Remaining: result.Remaining,
-			ResetAt:   result.ResetAt,
-			Mode:      "distributed",
-		})
+		if answer.Allowed {
+			writeJSON(w, http.StatusOK, checkResponse{Allowed: true, Remaining: answer.Remaining})
+			return
+		}
+		// Retry-After has whole seconds only. Round up: a client that comes
+		// back a moment too early gets another no.
+		seconds := max(1, int((answer.RetryAfter+time.Second-1)/time.Second))
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		writeJSON(w, http.StatusTooManyRequests, checkResponse{RetryAfter: seconds})
 	})
 
-	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
-		key := r.URL.Query().Get("key")
-		tier := ratelimit.Tier(r.URL.Query().Get("tier"))
-		if key == "" {
-			http.Error(w, "key required", http.StatusBadRequest)
-			return
-		}
-		if tier == "" {
-			tier = ratelimit.TierFree
-		}
-
-		ctx := context.Background()
-		count, err := l.Count(ctx, key, tier)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("count error: %v", err), http.StatusInternalServerError)
-			return
-		}
-
-		limit := ratelimit.TierLimits[tier]
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(distributedStatus{
-			Count: count,
-			Limit: limit,
-			Tier:  string(tier),
-			Mode:  "distributed",
-		})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	return mux
+}
+
+// writeJSON sets the headers before the status. After WriteHeader they are
+// already on their way, and a header that is set later is dropped silently.
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(body)
 }

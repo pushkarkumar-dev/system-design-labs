@@ -1,126 +1,62 @@
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use tempfile::TempDir;
-use timeseries_db::{v0, v1, DataPoint};
+//! Packing and unpacking 120 points in v0, v1 and v2, and the store of v3 with a day
+//! of points: inserting, reading ten minutes, and charts from points, minutes and hours.
+//!
+//! cargo bench
 
-// ── v0: in-memory insert throughput ──────────────────────────────────────────
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use timeseries_db::v3::{Store, DAY, HOUR, MINUTE};
+use timeseries_db::{v0, v1, v2, Point};
 
-fn bench_v0_insert(c: &mut Criterion) {
-    let mut group = c.benchmark_group("tsdb-v0-insert");
-    group.throughput(Throughput::Elements(1));
+const START: i64 = 1_699_999_200_000;
 
-    group.bench_function("in-memory-insert", |b| {
-        let mut db = v0::Tsdb::new();
-        let mut ts = 1_700_000_000_000i64;
-        b.iter(|| {
-            db.insert(black_box("cpu"), black_box(ts), black_box(0.75));
-            ts += 1000;
-        });
-    });
+fn points(count: i64) -> Vec<Point> {
+    (0..count)
+        .map(|i| Point { time: START + i * 10_000, value: (45 + i * 7 % 10) as f64 / 100.0 })
+        .collect()
+}
 
+fn packing(c: &mut Criterion) {
+    let points = points(120);
+    let mut group = c.benchmark_group("pack_120_points");
+    group.throughput(Throughput::Elements(120));
+    group.bench_function("v0", |b| b.iter(|| v0::pack(&points)));
+    group.bench_function("v1", |b| b.iter(|| v1::pack(&points)));
+    group.bench_function("v2", |b| b.iter(|| v2::pack(&points)));
+    group.finish();
+
+    let mut group = c.benchmark_group("unpack_120_points");
+    group.throughput(Throughput::Elements(120));
+    let (whole, times, both) = (v0::pack(&points), v1::pack(&points), v2::pack(&points));
+    group.bench_function("v0", |b| b.iter(|| v0::unpack(&whole)));
+    group.bench_function("v1", |b| b.iter(|| v1::unpack(&times)));
+    group.bench_function("v2", |b| b.iter(|| v2::unpack(&both)));
     group.finish();
 }
 
-// ── v0: range query throughput ────────────────────────────────────────────────
-
-fn bench_v0_query(c: &mut Criterion) {
-    let mut group = c.benchmark_group("tsdb-v0-query");
-
-    // Pre-populate 1 hour of data at 1-second resolution = 3600 points
-    let mut db = v0::Tsdb::new();
-    let base = 1_700_000_000_000i64;
-    for i in 0..3_600i64 {
-        db.insert("cpu", base + i * 1000, 0.5 + (i % 100) as f64 * 0.01);
+fn store(c: &mut Criterion) {
+    let mut store = Store::default();
+    for point in points(DAY / 10_000) {
+        store.insert("cpu", point).unwrap();
     }
-
-    for window_secs in [60u64, 600, 3600] {
-        let window_ms = (window_secs * 1000) as i64;
-        group.throughput(Throughput::Elements(window_secs));
-        group.bench_with_input(
-            BenchmarkId::from_parameter(format!("{window_secs}s")),
-            &window_ms,
-            |b, &w| {
-                b.iter(|| {
-                    let pts = db.query(black_box("cpu"), black_box(base), black_box(base + w));
-                    black_box(pts.len());
-                });
-            },
-        );
+    c.bench_function("read_10_minutes_of_a_day", |b| {
+        b.iter(|| store.points("cpu", START + 12 * HOUR, START + 12 * HOUR + 10 * MINUTE))
+    });
+    let mut group = c.benchmark_group("chart_of_a_day");
+    for (name, step) in [("from_points", 10_000), ("from_minutes", MINUTE), ("from_hours", HOUR)] {
+        group.bench_function(BenchmarkId::from_parameter(name), |b| {
+            b.iter(|| store.chart("cpu", START, START + DAY - 1, step))
+        });
     }
-
     group.finish();
-}
 
-// ── v1: compressed insert throughput ─────────────────────────────────────────
-
-fn bench_v1_insert(c: &mut Criterion) {
-    let mut group = c.benchmark_group("tsdb-v1-insert");
-    group.throughput(Throughput::Elements(1));
-
-    group.bench_function("compressed-insert", |b| {
-        let dir = TempDir::new().unwrap();
-        let mut db = v1::Tsdb::open(dir.path()).unwrap();
-        let mut ts = 1_700_000_000_000i64;
+    let mut time = START + DAY;
+    c.bench_function("insert_one_point", |b| {
         b.iter(|| {
-            db.insert(black_box("cpu"), black_box(ts), black_box(0.75)).unwrap();
-            ts += 1000;
-        });
+            time += 10_000;
+            store.insert("cpu", Point { time, value: 0.5 }).unwrap()
+        })
     });
-
-    group.finish();
 }
 
-// ── v1: compression ratio measurement ────────────────────────────────────────
-
-fn bench_v1_compression_ratio(c: &mut Criterion) {
-    let mut group = c.benchmark_group("tsdb-v1-compression");
-
-    group.bench_function("gorilla-ratio-1s-intervals", |b| {
-        let pts: Vec<DataPoint> = (0..128i64)
-            .map(|i| DataPoint::new(1_700_000_000_000 + i * 1000, 0.5 + (i % 10) as f64 * 0.01))
-            .collect();
-        b.iter(|| {
-            let chunk = v1::Chunk::compress(black_box(&pts));
-            black_box(chunk.compressed_bytes())
-        });
-    });
-
-    group.finish();
-}
-
-// ── v1: query (decompress) throughput ────────────────────────────────────────
-
-fn bench_v1_query(c: &mut Criterion) {
-    let mut group = c.benchmark_group("tsdb-v1-query");
-
-    // Pre-build 10 full chunks = 1280 points
-    let dir = TempDir::new().unwrap();
-    let mut db = v1::Tsdb::open(dir.path()).unwrap();
-    let base = 1_700_000_000_000i64;
-    for i in 0..(v1::CHUNK_SIZE as i64 * 10) {
-        db.insert("cpu", base + i * 1000, 0.5).unwrap();
-    }
-
-    group.throughput(Throughput::Elements(v1::CHUNK_SIZE as u64 * 10));
-    group.bench_function("decompress-10-chunks", |b| {
-        b.iter(|| {
-            let pts = db.query(
-                black_box("cpu"),
-                black_box(base),
-                black_box(base + v1::CHUNK_SIZE as i64 * 10 * 1000),
-            );
-            black_box(pts.len());
-        });
-    });
-
-    group.finish();
-}
-
-criterion_group!(
-    benches,
-    bench_v0_insert,
-    bench_v0_query,
-    bench_v1_insert,
-    bench_v1_compression_ratio,
-    bench_v1_query,
-);
+criterion_group!(benches, packing, store);
 criterion_main!(benches);

@@ -6,26 +6,25 @@ import org.springframework.boot.context.properties.EnableConfigurationProperties
 import org.springframework.context.annotation.Bean;
 
 /**
- * Spring Boot auto-configuration for the message-queue HTTP client.
+ * Gives an application a {@link QueueClient} and a {@link QueueWorker}.
  *
- * <p>Any Spring Boot application with {@code queue.base-url} configured gets a
- * ready-to-inject {@link QueueClient} bean with zero extra setup.
- *
- * <p>Compare to the real AWS SDK's {@code SqsAutoConfiguration}, which wires
- * {@code SqsAsyncClient} and {@code SqsTemplate}. Our HTTP-bridge equivalent
- * shows the same structural patterns without the AWS dependency.
+ * <p>Spring Boot finds this class through the file
+ * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}.
+ * An application that declares a bean of the same type gets its own one.
  */
 @AutoConfiguration
 @EnableConfigurationProperties(QueueProperties.class)
 public class QueueAutoConfiguration {
 
-    /**
-     * Creates the {@link QueueClient} pointing at the configured Go server.
-     * Override this bean to add custom interceptors (logging, auth headers).
-     */
     @Bean
     @ConditionalOnMissingBean
     public QueueClient queueClient(QueueProperties props) {
         return new QueueClient(props.baseUrl());
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public QueueWorker queueWorker(QueueClient client, QueueProperties props) {
+        return new QueueWorker(client, props.waitSeconds());
     }
 }

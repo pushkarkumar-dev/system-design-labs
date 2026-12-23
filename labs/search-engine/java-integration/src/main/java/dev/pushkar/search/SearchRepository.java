@@ -1,28 +1,47 @@
 package dev.pushkar.search;
 
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Spring Data-style repository for full-text search over {@link Article} objects.
+ * Articles that can be searched by their words.
  *
- * <p>Following the Spring Data naming convention, {@code findByContent} signals
- * "find entities by searching their content field". The implementation delegates
- * to the Rust BM25 engine via {@link SearchClient}.</p>
- *
- * <p>Any Spring service can depend on this interface. Caching, pagination, and
- * auditing can be layered on top transparently — just as they would be with a
- * JPA or MongoDB repository.</p>
+ * <p>The articles are in a map here, in a real application in a database. The server
+ * answers a search with numbers and points, and the articles are looked up by number.
  */
-public interface SearchRepository {
+public class SearchRepository {
 
-    /**
-     * Find articles whose content matches the given free-text query.
-     *
-     * <p>Results are returned in BM25 relevance order — highest score first.
-     * The number of results is bounded by {@link SearchProperties#defaultLimit()}.</p>
-     *
-     * @param query free-text query string
-     * @return ranked list of matching articles; empty list when no results
-     */
-    List<Article> findByContent(String query);
+    private final SearchClient client;
+    private final int limit;
+    private final Map<Integer, Article> articles = new ConcurrentHashMap<>();
+
+    public SearchRepository(SearchClient client, SearchProperties props) {
+        this.client = client;
+        this.limit = props.limit();
+    }
+
+    public void saveAll(List<Article> added) {
+        for (Article article : added) {
+            articles.put(article.id(), article);
+            client.index(article.id(), article.title() + " " + article.body());
+        }
+        client.commit();
+    }
+
+    public void delete(int id) {
+        articles.remove(id);
+        client.delete(id);
+        client.commit();
+    }
+
+    /** Articles with every word of the query, the best one first. */
+    public List<Found> search(String query) {
+        return client.search(query, limit).stream()
+                .filter(hit -> articles.containsKey(hit.docId()))
+                .map(hit -> new Found(articles.get(hit.docId()), hit.score()))
+                .toList();
+    }
+
+    public record Found(Article article, double score) {}
 }

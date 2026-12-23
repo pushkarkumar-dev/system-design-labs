@@ -1,360 +1,238 @@
 package ws
 
 import (
+	"bufio"
 	"bytes"
+	"errors"
+	"io"
 	"net"
-	"sync"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
-// ── Handshake tests ───────────────────────────────────────────────────────────
+// pair gives the two ends of a line that is past its handshake.
+func pair() (*Conn, *Client) {
+	here, there := net.Pipe()
+	return &Conn{conn: there, in: bufio.NewReader(there)}, &Client{conn: here, in: bufio.NewReader(here)}
+}
 
-// TestAcceptKey verifies the RFC 6455 §1.3 example.
-// The spec uses key "dGhlIHNhbXBsZSBub25jZQ==" and expects
-// "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".
-func TestAcceptKey(t *testing.T) {
-	got := AcceptKey("dGhlIHNhbXBsZSBub25jZQ==")
-	want := "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-	if got != want {
-		t.Errorf("AcceptKey() = %q, want %q", got, want)
+// raw builds a frame of a client byte by byte. Its mask is 0 0 0 0, which
+// changes nothing.
+func raw(first byte, body string) []byte {
+	return append([]byte{first, 0x80 | byte(len(body)), 0, 0, 0, 0}, body...)
+}
+
+// The example of the RFC, section 1.3.
+func TestAccept(t *testing.T) {
+	if got := Accept("dGhlIHNhbXBsZSBub25jZQ=="); got != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
+		t.Errorf("got %s", got)
 	}
 }
 
-// ── Frame tests ───────────────────────────────────────────────────────────────
-
-// TestFrameRoundtripText verifies write→read for a text frame.
-func TestFrameRoundtripText(t *testing.T) {
-	var buf bytes.Buffer
-	payload := []byte("hello world")
-	if err := WriteFrame(&buf, OpcodeText, payload); err != nil {
-		t.Fatalf("WriteFrame: %v", err)
-	}
-	frame, err := ReadFrame(&buf)
-	if err != nil {
-		t.Fatalf("ReadFrame: %v", err)
-	}
-	if frame.Opcode != OpcodeText {
-		t.Errorf("opcode = %d, want %d", frame.Opcode, OpcodeText)
-	}
-	if !bytes.Equal(frame.Payload, payload) {
-		t.Errorf("payload = %q, want %q", frame.Payload, payload)
-	}
-	if !frame.Fin {
-		t.Error("FIN should be set")
+// The example of the RFC, section 5.7: "Hello" with the mask 37 fa 21 3d.
+func TestAMaskedFrame(t *testing.T) {
+	f, err := ReadFrame(bytes.NewReader([]byte{0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58}))
+	if string(f.Body) != "Hello" || !f.Masked || !f.Last || f.Kind != text || err != nil {
+		t.Errorf("got %+v, %v", f, err)
 	}
 }
 
-// TestFrameRoundtripBinary verifies write→read for a binary frame.
-func TestFrameRoundtripBinary(t *testing.T) {
-	var buf bytes.Buffer
-	payload := []byte{0x00, 0x01, 0x02, 0xFF}
-	if err := WriteFrame(&buf, OpcodeBinary, payload); err != nil {
-		t.Fatalf("WriteFrame: %v", err)
-	}
-	frame, err := ReadFrame(&buf)
-	if err != nil {
-		t.Fatalf("ReadFrame: %v", err)
-	}
-	if frame.Opcode != OpcodeBinary {
-		t.Errorf("opcode = %d, want %d", frame.Opcode, OpcodeBinary)
-	}
-	if !bytes.Equal(frame.Payload, payload) {
-		t.Errorf("payload mismatch")
-	}
-}
-
-// TestFrameClose verifies close frame parsing.
-func TestFrameClose(t *testing.T) {
-	var buf bytes.Buffer
-	if err := WriteFrame(&buf, OpcodeClose, CloseFrame(1000, "goodbye")); err != nil {
-		t.Fatalf("WriteFrame: %v", err)
-	}
-	frame, err := ReadFrame(&buf)
-	if err != nil {
-		t.Fatalf("ReadFrame: %v", err)
-	}
-	if frame.Opcode != OpcodeClose {
-		t.Errorf("opcode = %d, want OpcodeClose(%d)", frame.Opcode, OpcodeClose)
-	}
-}
-
-// TestFramePing verifies ping frame parsing.
-func TestFramePing(t *testing.T) {
-	var buf bytes.Buffer
-	if err := WriteFrame(&buf, OpcodePing, []byte("ping-data")); err != nil {
-		t.Fatalf("WriteFrame: %v", err)
-	}
-	frame, err := ReadFrame(&buf)
-	if err != nil {
-		t.Fatalf("ReadFrame: %v", err)
-	}
-	if frame.Opcode != OpcodePing {
-		t.Errorf("opcode = %d, want OpcodePing(%d)", frame.Opcode, OpcodePing)
-	}
-}
-
-// TestMaskDecode verifies that Unmask decodes a known masked payload.
-// Masking key [0x37, 0xfa, 0x21, 0x3d] applied to "Hello" produces
-// [0x7f, 0x9f, 0x4d, 0x51, 0x58].
-func TestMaskDecode(t *testing.T) {
-	masked := []byte{0x7f, 0x9f, 0x4d, 0x51, 0x58}
-	key := [4]byte{0x37, 0xfa, 0x21, 0x3d}
-	Unmask(masked, key)
-	want := []byte("Hello")
-	if !bytes.Equal(masked, want) {
-		t.Errorf("unmask = %q, want %q", masked, want)
-	}
-}
-
-// ── Broadcast test ────────────────────────────────────────────────────────────
-
-// TestBroadcastToThreeClients checks that a hub broadcast reaches 3 clients.
-func TestBroadcastToThreeClients(t *testing.T) {
-	hub := NewHub(100)
-
-	type fakeEntry struct {
-		c        *Client
-		received [][]byte
-		mu       sync.Mutex
-	}
-
-	entries := make([]*fakeEntry, 3)
-	for i := range entries {
-		conn := newTestConn()
-		c := newClient(string(rune('A'+i)), string(rune('u'+i)), conn, hub)
-		entries[i] = &fakeEntry{c: c}
-		_ = hub.Register(c)
-		hub.JoinRoom(c, "test-room")
-		// Drain sendBuf to avoid blocking.
-		go func(fe *fakeEntry) {
-			for msg := range fe.c.sendBuf {
-				fe.mu.Lock()
-				fe.received = append(fe.received, msg)
-				fe.mu.Unlock()
-			}
-		}(entries[i])
-	}
-
-	// Allow goroutines to start.
-	time.Sleep(10 * time.Millisecond)
-
-	testMsg := []byte(`{"event":"message","room":"test-room","content":"hi"}`)
-	hub.Broadcast("test-room", testMsg)
-
-	time.Sleep(20 * time.Millisecond)
-
-	for i, fe := range entries {
-		fe.mu.Lock()
-		if len(fe.received) == 0 {
-			t.Errorf("client %d received no messages", i)
+// 126 and 65536 are the first sizes that need a longer head.
+func TestMessagesOfEverySize(t *testing.T) {
+	for _, size := range []int{0, 1, 125, 126, 65535, 65536} {
+		sent := strings.Repeat("x", size)
+		server, client := pair()
+		go client.Say(sent)
+		if got, err := server.Read(); got != sent || err != nil {
+			t.Errorf("to the server, %d bytes: got %d, %v", size, len(got), err)
 		}
-		fe.mu.Unlock()
-		close(fe.c.sendBuf)
-	}
-}
-
-// ── Backpressure test ─────────────────────────────────────────────────────────
-
-// TestBackpressureDropsSlowClient verifies that a full sendBuf causes drops.
-func TestBackpressureDropsSlowClient(t *testing.T) {
-	hub := NewHub(100)
-
-	conn := newTestConn()
-	slowClient := newClient("slow", "slow-user", conn, hub)
-	_ = hub.Register(slowClient)
-	hub.JoinRoom(slowClient, "stress-room")
-
-	// Drain presence messages first.
-	for len(slowClient.sendBuf) > 0 {
-		<-slowClient.sendBuf
-	}
-
-	// Fill the buffer to capacity.
-	for i := 0; i < sendBufCap; i++ {
-		slowClient.Send([]byte("msg"))
-	}
-
-	initialDrops := hub.Stats().DroppedMessages
-	hub.Broadcast("stress-room", []byte("overflow"))
-	time.Sleep(5 * time.Millisecond)
-
-	drops := hub.Stats().DroppedMessages - initialDrops
-	if drops == 0 {
-		t.Error("expected DroppedMessages to increment for full buffer client")
-	}
-}
-
-// ── Stats test ────────────────────────────────────────────────────────────────
-
-func TestStatsIncrement(t *testing.T) {
-	hub := NewHub(100)
-	conn := newTestConn()
-	c := newClient("s1", "user1", conn, hub)
-	if err := hub.Register(c); err != nil {
-		t.Fatal(err)
-	}
-	stats := hub.Stats()
-	if stats.TotalConnected != 1 {
-		t.Errorf("TotalConnected = %d, want 1", stats.TotalConnected)
-	}
-}
-
-// ── Presence test ─────────────────────────────────────────────────────────────
-
-// TestPresenceJoinLeave checks that presence events are broadcast on join/leave.
-func TestPresenceJoinLeave(t *testing.T) {
-	hub := NewHub(100)
-
-	connA := newTestConn()
-	cA := newClient("cA", "alice", connA, hub)
-	_ = hub.Register(cA)
-	hub.JoinRoom(cA, "chat")
-
-	connB := newTestConn()
-	cB := newClient("cB", "bob", connB, hub)
-	_ = hub.Register(cB)
-	hub.JoinRoom(cB, "chat")
-
-	time.Sleep(10 * time.Millisecond)
-
-	// Drain A's buffer and look for a presence event mentioning bob.
-	found := false
-	for len(cA.sendBuf) > 0 {
-		msg := <-cA.sendBuf
-		if bytes.Contains(msg, []byte("bob")) && bytes.Contains(msg, []byte("presence")) {
-			found = true
+		go server.Write([]byte(sent))
+		if got, err := client.Read(); got != sent || err != nil {
+			t.Errorf("to the client, %d bytes: got %d, %v", size, len(got), err)
 		}
 	}
-	if !found {
-		t.Error("expected presence event with bob on client A's buffer")
-	}
+}
 
-	hub.LeaveRoom(cB)
-	time.Sleep(10 * time.Millisecond)
+// countWrites is a line that only counts.
+type countWrites struct {
+	net.Conn
+	n int
+}
 
-	foundLeft := false
-	for len(cA.sendBuf) > 0 {
-		msg := <-cA.sendBuf
-		if bytes.Contains(msg, []byte("left")) {
-			foundLeft = true
-		}
-	}
-	if !foundLeft {
-		t.Error("expected 'left' presence event on client A's buffer after bob left")
+func (c *countWrites) Write(b []byte) (int, error) { c.n++; return len(b), nil }
+
+// Two goroutines write to one line. The line keeps every Write whole, but
+// between two of them another one may slip in. So a frame has to be one Write.
+func TestAFrameIsOneWrite(t *testing.T) {
+	line := &countWrites{}
+	conn := &Conn{conn: line}
+	conn.Write([]byte("tea?"))
+	conn.Ping()
+	if line.n != 2 {
+		t.Errorf("two frames took %d writes", line.n)
 	}
 }
 
-// ── Ring buffer tests ─────────────────────────────────────────────────────────
-
-func TestRingBufferWraps(t *testing.T) {
-	rb := newRingBuffer(5)
-	for i := 0; i < 10; i++ {
-		rb.Append([]byte{byte(i)})
-	}
-	if rb.Len() != 5 {
-		t.Errorf("ring buffer len = %d, want 5", rb.Len())
-	}
-	msgs := rb.Since(0)
-	if len(msgs) != 5 {
-		t.Errorf("Since(0) returned %d messages, want 5", len(msgs))
-	}
-}
-
-func TestRingBufferSince(t *testing.T) {
-	rb := newRingBuffer(100)
-	for i := 0; i < 10; i++ {
-		rb.Append([]byte{byte(i)})
-	}
-	msgs := rb.Since(5)
-	if len(msgs) != 5 {
-		t.Errorf("Since(5) returned %d messages, want 5 (seqnos 6-10)", len(msgs))
-	}
-}
-
-// ── Reconnect token tests ─────────────────────────────────────────────────────
-
-func TestReconnectTokenRoundtrip(t *testing.T) {
-	ts := newTokenStore()
-	token, err := ts.Issue("alice", "lobby", 42)
-	if err != nil {
-		t.Fatalf("Issue: %v", err)
-	}
-	claims, err := ts.Verify(token)
-	if err != nil {
-		t.Fatalf("Verify: %v", err)
-	}
-	if claims.UserID != "alice" || claims.RoomID != "lobby" || claims.LastSeq != 42 {
-		t.Errorf("claims mismatch: %+v", claims)
-	}
-}
-
-func TestExpiredTokenRejected(t *testing.T) {
-	ts := newTokenStore()
-	_, err := ts.Verify("not.a.valid.token")
-	if err == nil {
-		t.Error("expected error for invalid token, got nil")
-	}
-}
-
-func TestSequenceNumberOrdering(t *testing.T) {
-	rb := newRingBuffer(100)
-	var last uint64
-	for i := 0; i < 20; i++ {
-		seqno := rb.Append([]byte{byte(i)})
-		if seqno <= last {
-			t.Errorf("seqno %d is not greater than previous %d", seqno, last)
-		}
-		last = seqno
-	}
-}
-
-// ── Concurrent broadcast test ─────────────────────────────────────────────────
-
-func TestConcurrentBroadcast(t *testing.T) {
-	hub := NewHub(200)
-
-	for i := 0; i < 10; i++ {
-		conn := newTestConn()
-		c := newClient(string(rune('a'+i)), string(rune('a'+i)), conn, hub)
-		_ = hub.Register(c)
-		hub.JoinRoom(c, "concurrent-room")
+// What the gateway says to frames that break the rules.
+func TestBrokenFrames(t *testing.T) {
+	long := []byte{0x81, 0x80 | 127, 0, 0, 0, 0, 0, 1, 0, 1} // 65537 bytes
+	negative := []byte{0x81, 0x80 | 127, 0xFF, 0, 0, 0, 0, 0, 0, 0}
+	for name, c := range map[string]struct {
+		bytes []byte
+		want  string
+	}{
+		"no mask":                      {[]byte{0x81, 1, 'x'}, "1002 a client has to mask its frames"},
+		"a reserved bit":               {raw(0xC1, "x"), "1002 a reserved bit is set"},
+		"binary":                       {raw(0x82, "x"), "1003 only text is spoken here"},
+		"an unknown kind":              {raw(0x83, "x"), "1003 only text is spoken here"},
+		"a piece without a start":      {raw(0x80, "x"), "1002 the pieces of a message are out of order"},
+		"a start inside a message":     {append(raw(0x01, "x"), raw(0x81, "y")...), "1002 the pieces of a message are out of order"},
+		"a ping in pieces":             {raw(0x09, "x"), "1002 a control frame has to be short and whole"},
+		"a long ping":                  {append([]byte{0x89, 0x80 | 126, 0, 126, 0, 0, 0, 0}, make([]byte, 126)...), "1002 a control frame has to be short and whole"},
+		"too long":                     {long, "1009 the message is too long"},
+		"a length with the top bit":    {negative, "1009 the message is too long"},
+		"too long in two pieces":       {append(append([]byte{0x01, 0x80 | 126, 0xFF, 0xFF, 0, 0, 0, 0}, make([]byte, 65535)...), raw(0x80, "yy")...), "1009 the message is too long"},
+		"bytes that are not text":      {raw(0x81, "\xff"), "1007 this is not text"},
+		"half a letter in two frames":  {append(raw(0x01, "\xc3"), raw(0x80, "x")...), "1007 this is not text"},
+		"a goodbye gets its echo back": {raw(0x88, "\x03\xe8bye"), "1000 bye"},
+	} {
+		server, client := pair()
+		go client.conn.Write(c.bytes)
+		answer := make(chan error)
 		go func() {
-			for range c.sendBuf {
-			}
+			_, err := client.Read()
+			answer <- err
 		}()
+		if message, err := server.Read(); err == nil {
+			t.Errorf("%s: the server takes it: %q", name, message)
+			continue
+		}
+		if got := (<-answer).Error(); got != "the gateway hangs up: "+c.want {
+			t.Errorf("%s:\ngot  %s\nwant %s", name, got, c.want)
+		}
 	}
-
-	var wg sync.WaitGroup
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < 50; j++ {
-				hub.Broadcast("concurrent-room", []byte("msg"))
-			}
-		}()
-	}
-	wg.Wait()
 }
 
-// ── Test helpers ──────────────────────────────────────────────────────────────
-
-// testConn is a minimal net.Conn that discards writes and blocks reads.
-// It is used so test clients do not need a real TCP connection.
-type testConn struct{}
-
-func newTestConn() net.Conn { return &testConn{} }
-
-func (t *testConn) Read(b []byte) (int, error) {
-	// Block until the test ends — unit tests don't drive readPump.
-	time.Sleep(time.Hour)
-	return 0, nil
+// A message may come in pieces, and a ping may come between two of them. A
+// letter may be cut in the middle.
+func TestAMessageInPieces(t *testing.T) {
+	server, client := pair()
+	go func() {
+		client.conn.Write(raw(0x01, "caf\xc3"))
+		client.conn.Write(raw(0x89, "still there?"))
+		client.conn.Write(raw(0x80, "\xa9"))
+	}()
+	pongs := make(chan Frame, 1)
+	go func() {
+		f, _ := ReadFrame(client.in)
+		pongs <- f
+	}()
+	if got, err := server.Read(); got != "café" || err != nil {
+		t.Errorf("got %q, %v", got, err)
+	}
+	if f := <-pongs; f.Kind != pong || string(f.Body) != "still there?" {
+		t.Errorf("the ping got %+v", f)
+	}
 }
-func (t *testConn) Write(b []byte) (int, error)       { return len(b), nil }
-func (t *testConn) Close() error                       { return nil }
-func (t *testConn) LocalAddr() net.Addr                { return &net.TCPAddr{} }
-func (t *testConn) RemoteAddr() net.Addr               { return &net.TCPAddr{} }
-func (t *testConn) SetDeadline(tt time.Time) error     { return nil }
-func (t *testConn) SetReadDeadline(tt time.Time) error { return nil }
-func (t *testConn) SetWriteDeadline(tt time.Time) error { return nil }
+
+func TestHandshake(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := Upgrade(w, r)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		message, _ := conn.Read()
+		conn.Write([]byte("I heard " + message))
+	}))
+	defer server.Close()
+
+	for _, c := range []struct {
+		upgrade, connection, version, status string
+	}{
+		{"websocket", "Upgrade", "13", "101 Switching Protocols"},
+		{"WebSocket", "keep-alive, upgrade", "13", "101 Switching Protocols"},
+		{"websocket", "keep-alive", "13", "400 Bad Request"},
+		{"", "", "13", "400 Bad Request"},
+		{"websocket", "Upgrade", "8", "426 Upgrade Required"},
+	} {
+		line, err := net.Dial("tcp", server.Listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: " + c.upgrade + "\r\nConnection: " + c.connection +
+			"\r\nSec-WebSocket-Key: a2V5\r\nSec-WebSocket-Version: " + c.version + "\r\n\r\n"
+		// The first message comes in the same packet as the request.
+		line.Write(append([]byte(request), raw(0x81, "tea?")...))
+
+		in := bufio.NewReader(line)
+		answer, err := http.ReadResponse(in, nil)
+		if err != nil || answer.Status != c.status {
+			t.Errorf("%+v: got %v, %v", c, answer.Status, err)
+		}
+		if answer.StatusCode == http.StatusSwitchingProtocols {
+			if f, err := ReadFrame(in); string(f.Body) != "I heard tea?" || err != nil {
+				t.Errorf("%+v: got %q, %v", c, f.Body, err)
+			}
+		}
+		line.Close()
+	}
+}
+
+// Time is not real in a bubble: 40 seconds pass at once.
+func TestSilence(t *testing.T) {
+	for name, c := range map[string]struct {
+		phone func(line net.Conn)
+		pings int     // how many the server sends, one every 30 seconds
+		hours float64 // how long the server stays on the line
+	}{
+		"says nothing": {
+			func(line net.Conn) { io.Copy(io.Discard, line) },
+			119, 40. / 3600},
+		"answers every ping": {
+			func(line net.Conn) {
+				client := &Client{conn: line, in: bufio.NewReader(line)}
+				client.Read()
+			},
+			119, 1},
+		// The server is stuck: nobody takes its pong. The time limit is for
+		// writing too, or it would be stuck for ever.
+		"sends pings and reads nothing": {
+			func(line net.Conn) { line.Write(raw(0x89, "")) },
+			0, 40. / 3600},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server, client := pair()
+				server.HangUpAfter(40 * time.Second)
+				go c.phone(client.conn)
+				go func() {
+					for range c.pings {
+						time.Sleep(30 * time.Second)
+						if server.Ping() != nil {
+							return
+						}
+					}
+				}()
+				begin := time.Now()
+				_, err := server.Read()
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Errorf("got %v", err)
+				}
+				after := time.Since(begin)
+				want := time.Duration(c.hours * float64(time.Hour))
+				if after < want-time.Second || after > want+20*time.Second {
+					t.Errorf("hung up after %v, want about %v", after, want)
+				}
+				server.Close()
+				client.conn.Close()
+				time.Sleep(time.Minute) // the goroutine with the pings notices it too
+			})
+		})
+	}
+}

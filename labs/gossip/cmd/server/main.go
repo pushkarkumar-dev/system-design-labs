@@ -1,202 +1,121 @@
-// Gossip Protocol HTTP Server
+// One node of the cluster, with a small HTTP API next to it. The Java client in
+// java-integration/ talks to it.
 //
-// Wraps a SWIM gossip node (v2 — piggybacking) in a simple HTTP API.
-// This server is the integration target for the Java Spring Boot client.
+//	GET  /members   the list of this node
+//	GET  /health    how many of them are alive
+//	POST /join      {"addr":"127.0.0.1:7946"}
+//	GET  /stats     what this node has sent so far
 //
-// Routes:
-//
-//	GET  /members        — list all known members with status and last-seen time
-//	GET  /health         — liveness check: {"status":"ok","aliveCount":N}
-//	POST /join           — join the cluster: {"addr":"host:port"}
-//	GET  /stats          — gossip metrics: round count, messages sent, member count
-//
-// The gossip node listens on a UDP port (--gossip-port, default 7946).
-// The HTTP API listens on --http-port (default 8080).
-//
-// Usage:
+// A cluster of three on one machine:
 //
 //	go run ./cmd/server --http-port 8080 --gossip-addr 127.0.0.1:7946
 //	go run ./cmd/server --http-port 8081 --gossip-addr 127.0.0.1:7947 --join 127.0.0.1:7946
+//	go run ./cmd/server --http-port 8082 --gossip-addr 127.0.0.1:7948 --join 127.0.0.1:7946
+//
+// Stop one of them and look at /members of another one.
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
-	"time"
 
 	"dev.pushkar/gossip/pkg/swim"
 )
 
-// ── Server state ──────────────────────────────────────────────────────────────
+func main() {
+	httpPort := flag.Int("http-port", 8080, "port of the HTTP API")
+	gossipAddr := flag.String("gossip-addr", "127.0.0.1:7946", "UDP address of this node, also its name")
+	joinAddr := flag.String("join", "", "UDP address of a node that is in the cluster already")
+	version := flag.String("version", "v3", "v0, v1, v2 or v3. All nodes of a cluster need the same one")
+	flag.Parse()
 
-type server struct {
-	node *swim.PiggybackNode
-}
+	node, err := swim.Listen(*version, *gossipAddr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if *joinAddr != "" {
+		if err := node.Join(*joinAddr); err != nil {
+			log.Fatal(err)
+		}
+	}
+	go node.Run(context.Background())
 
-// ── Request / Response types ──────────────────────────────────────────────────
-
-type memberResponse struct {
-	Addr        string `json:"addr"`
-	Status      string `json:"status"`
-	LastSeen    string `json:"lastSeen"`
-	Incarnation uint64 `json:"incarnation"`
-}
-
-type healthResponse struct {
-	Status     string `json:"status"`
-	AliveCount int    `json:"aliveCount"`
-	TotalCount int    `json:"totalCount"`
-}
-
-type joinRequest struct {
-	Addr string `json:"addr"`
+	addr := fmt.Sprintf("127.0.0.1:%d", *httpPort)
+	log.Printf("node %s (%s), HTTP API on %s", node.Addr(), *version, addr)
+	log.Fatal(http.ListenAndServe(addr, routes(node, *version)))
 }
 
 type statsResponse struct {
-	RoundCount   int64  `json:"roundCount"`
-	MessagesSent int64  `json:"messagesSent"`
+	SelfAddr     string `json:"selfAddr"`
+	Version      string `json:"version"`
+	MessagesSent int    `json:"messagesSent"`
+	BytesSent    int    `json:"bytesSent"`
+	SendErrors   int    `json:"sendErrors"`
 	MemberCount  int    `json:"memberCount"`
 	AliveCount   int    `json:"aliveCount"`
 	SuspectCount int    `json:"suspectCount"`
 	DeadCount    int    `json:"deadCount"`
-	SelfAddr     string `json:"selfAddr"`
 }
 
-// ── Handlers ──────────────────────────────────────────────────────────────────
-
-// GET /members
-func (s *server) members(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	members := s.node.Members()
-	resp := make([]memberResponse, 0, len(members))
-	for _, m := range members {
-		resp = append(resp, memberResponse{
-			Addr:        m.Addr,
-			Status:      m.Status.String(),
-			LastSeen:    m.LastSeen.Format(time.RFC3339),
-			Incarnation: m.Incarnation,
-		})
-	}
-	writeJSON(w, resp)
-}
-
-// GET /health
-func (s *server) health(w http.ResponseWriter, r *http.Request) {
-	members := s.node.Members()
-	alive := 0
-	for _, m := range members {
-		if m.Status == swim.StatusAlive {
-			alive++
-		}
-	}
-	writeJSON(w, healthResponse{
-		Status:     "ok",
-		AliveCount: alive,
-		TotalCount: len(members),
-	})
-}
-
-// POST /join  body: {"addr":"127.0.0.1:7947"}
-func (s *server) join(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var req joinRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
-		return
-	}
-	if req.Addr == "" {
-		http.Error(w, "addr is required", http.StatusBadRequest)
-		return
-	}
-	s.node.Join(req.Addr)
-	writeJSON(w, map[string]string{"status": "joined", "peer": req.Addr})
-}
-
-// GET /stats
-func (s *server) stats(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	rounds, messages := s.node.Stats()
-	members := s.node.Members()
-	var alive, suspect, dead int
-	for _, m := range members {
-		switch m.Status {
-		case swim.StatusAlive:
-			alive++
-		case swim.StatusSuspect:
-			suspect++
-		case swim.StatusDead:
-			dead++
-		}
-	}
-	writeJSON(w, statsResponse{
-		RoundCount:   rounds,
-		MessagesSent: messages,
-		MemberCount:  len(members),
-		AliveCount:   alive,
-		SuspectCount: suspect,
-		DeadCount:    dead,
-	})
-}
-
-// ── Routing ───────────────────────────────────────────────────────────────────
-
-func (s *server) routes() http.Handler {
+func routes(node *swim.Process, version string) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/members", s.members)
-	mux.HandleFunc("/health", s.health)
-	mux.HandleFunc("/join", s.join)
-	mux.HandleFunc("/stats", s.stats)
+	mux.HandleFunc("GET /members", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, node.Members())
+	})
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		count := countByStatus(node)
+		writeJSON(w, map[string]any{
+			"status":     "ok",
+			"aliveCount": count[swim.Alive],
+			"totalCount": len(node.Members()),
+		})
+	})
+	mux.HandleFunc("POST /join", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Addr string `json:"addr"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Addr == "" {
+			http.Error(w, `want {"addr":"host:port"}`, http.StatusBadRequest)
+			return
+		}
+		if err := node.Join(body.Addr); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, map[string]string{"status": "joined", "peer": body.Addr})
+	})
+	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, _ *http.Request) {
+		count, sent := countByStatus(node), node.Stats()
+		writeJSON(w, statsResponse{
+			SelfAddr:     node.Addr(),
+			Version:      version,
+			MessagesSent: sent.Messages,
+			BytesSent:    sent.Bytes,
+			SendErrors:   sent.Failed,
+			MemberCount:  count[swim.Alive] + count[swim.Suspect] + count[swim.Dead],
+			AliveCount:   count[swim.Alive],
+			SuspectCount: count[swim.Suspect],
+			DeadCount:    count[swim.Dead],
+		})
+	})
 	return mux
 }
 
-// ── Main ──────────────────────────────────────────────────────────────────────
-
-func main() {
-	httpPort  := flag.Int("http-port", 8080, "HTTP API port")
-	gossipAddr := flag.String("gossip-addr", "127.0.0.1:7946", "UDP gossip listen address")
-	joinAddr  := flag.String("join", "", "Peer gossip address to join on startup")
-	flag.Parse()
-
-	node, err := swim.NewPiggybackNode(*gossipAddr)
-	if err != nil {
-		log.Fatalf("create gossip node on %s: %v", *gossipAddr, err)
+func countByStatus(node *swim.Process) map[swim.Status]int {
+	count := map[swim.Status]int{}
+	for _, m := range node.Members() {
+		count[m.Status]++
 	}
-
-	if *joinAddr != "" {
-		node.Join(*joinAddr)
-		log.Printf("joining cluster via peer %s", *joinAddr)
-	}
-
-	node.Start()
-	log.Printf("gossip node started on %s", *gossipAddr)
-
-	srv := &server{node: node}
-	addr := fmt.Sprintf(":%d", *httpPort)
-	log.Printf("HTTP API starting on %s", addr)
-	log.Printf("endpoints: GET /members  GET /health  POST /join  GET /stats")
-
-	if err := http.ListenAndServe(addr, srv.routes()); err != nil {
-		log.Fatalf("HTTP server failed: %v", err)
-	}
+	return count
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-func writeJSON(w http.ResponseWriter, v any) {
+func writeJSON(w http.ResponseWriter, body any) {
 	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		log.Printf("json encode error: %v", err)
+	if err := json.NewEncoder(w).Encode(body); err != nil {
+		log.Printf("answer not sent: %v", err)
 	}
 }

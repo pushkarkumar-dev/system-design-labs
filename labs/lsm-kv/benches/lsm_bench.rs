@@ -1,93 +1,64 @@
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use tempfile::TempDir;
+//! How long a get and a put take in each version.
+//!
+//! The files were just written, so they come from the memory of the operating
+//! system and not from the disk. Each get still opens its files and checks the
+//! records, so more files take more time.
 
-use lsm_kv::{v0, v1};
+use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use lsm_kv::{open, Options, Store};
+use tempfile::tempdir;
 
-/// Benchmark: sequential puts into the in-memory memtable (v0).
-/// This is the pure write path with no I/O — measures BTreeMap insert
-/// throughput which approximates the hot write path of any LSM store.
-fn bench_sequential_puts(c: &mut Criterion) {
-    let mut group = c.benchmark_group("lsm-sequential-puts");
-    group.throughput(Throughput::Elements(1));
+const KEYS: usize = 20_000;
 
-    group.bench_function("v0-memtable", |b| {
-        let mut lsm = v0::Lsm::new();
-        let mut counter = 0u64;
-        b.iter(|| {
-            let key = format!("key:{:016}", counter);
-            let val = format!("value:{:064}", counter);
-            lsm.put(black_box(key.as_bytes()), black_box(val.as_bytes()));
-            counter += 1;
-        });
-    });
-
-    group.finish();
+fn key(i: usize) -> String {
+    format!("user:{i:08}")
 }
 
-/// Benchmark: random gets after flushing a batch of keys to SSTable (v1).
-/// This measures the full read path: memtable miss + SSTable sparse-index
-/// lookup + sequential scan within a block.
-fn bench_random_gets(c: &mut Criterion) {
-    let n = 1_000u64;
-    let mut group = c.benchmark_group("lsm-random-gets");
-    group.throughput(Throughput::Elements(1));
+/// 20,000 keys in the order 0, 7, 14, …, so every sorted file covers all of them.
+fn load(store: &mut dyn Store) {
+    for i in 0..KEYS {
+        store.put(key(i * 7 % KEYS).as_bytes(), format!("{i:064}").as_bytes()).unwrap();
+    }
+}
 
-    group.bench_with_input(
-        BenchmarkId::new("v1-post-flush", n),
-        &n,
-        |b, &count| {
-            let dir = TempDir::new().unwrap();
-            let mut lsm = v1::Lsm::open(dir.path()).unwrap();
-            for i in 0..count {
-                let key = format!("key:{:016}", i);
-                let val = format!("value:{:064}", i);
-                lsm.put(key.as_bytes(), val.as_bytes()).unwrap();
-            }
-            lsm.flush().unwrap();
-
-            let mut i = 0u64;
-            b.iter(|| {
-                let key = format!("key:{:016}", i % count);
-                let _ = lsm.get(black_box(key.as_bytes())).unwrap();
-                i += 1;
+fn gets(c: &mut Criterion) {
+    let mut group = c.benchmark_group("lsm-get");
+    group.sample_size(20);
+    for version in 0..=3 {
+        let dir = tempdir().unwrap();
+        let mut store = open(version, dir.path(), Options { sync: false, ..Options::default() }).unwrap();
+        load(&mut *store);
+        for (what, end) in [("there", ""), ("not-there", "x")] {
+            let mut i = 0;
+            group.bench_function(BenchmarkId::new(format!("v{version}"), what), |b| {
+                b.iter(|| {
+                    i = (i + 7919) % KEYS;
+                    let found = store.get(black_box((key(i) + end).as_bytes())).unwrap();
+                    assert_eq!(found.is_some(), end.is_empty());
+                });
             });
-        },
-    );
-
-    group.finish();
-}
-
-/// Benchmark: mixed workload — 80% reads, 20% writes, all in-memory.
-/// Approximates a cache-heavy read workload against a hot memtable.
-fn bench_mixed_workload(c: &mut Criterion) {
-    let n = 10_000u64;
-    let mut group = c.benchmark_group("lsm-mixed");
-    group.throughput(Throughput::Elements(1));
-
-    group.bench_function("v0-80pct-read-20pct-write", |b| {
-        let mut lsm = v0::Lsm::new();
-        // Pre-populate
-        for i in 0..n {
-            let key = format!("key:{:016}", i);
-            lsm.put(key.as_bytes(), b"initial-value");
         }
-        let mut counter = n;
-        b.iter(|| {
-            if counter % 5 == 0 {
-                // 20%: write new key
-                let key = format!("key:{:016}", counter);
-                lsm.put(black_box(key.as_bytes()), black_box(b"new-value".as_ref()));
-            } else {
-                // 80%: read existing key
-                let key = format!("key:{:016}", counter % n);
-                let _ = lsm.get(black_box(key.as_bytes()));
-            }
-            counter += 1;
-        });
-    });
-
+    }
     group.finish();
 }
 
-criterion_group!(benches, bench_sequential_puts, bench_random_gets, bench_mixed_workload);
+/// With flushes and merges in it. Only the first one waits for the disk.
+fn puts(c: &mut Criterion) {
+    let mut group = c.benchmark_group("lsm-put");
+    group.sample_size(20);
+    for (version, sync) in [(3, true), (1, false), (2, false), (3, false)] {
+        let dir = tempdir().unwrap();
+        let mut store = open(version, dir.path(), Options { sync, ..Options::default() }).unwrap();
+        let mut i = 0;
+        group.bench_function(BenchmarkId::new(format!("v{version}"), format!("sync-{sync}")), |b| {
+            b.iter(|| {
+                i += 1;
+                store.put(black_box(key(i).as_bytes()), black_box(&[7; 64])).unwrap();
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, gets, puts);
 criterion_main!(benches);

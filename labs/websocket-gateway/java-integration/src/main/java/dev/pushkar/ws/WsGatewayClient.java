@@ -1,81 +1,102 @@
 package dev.pushkar.ws;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.client.standard.StandardWebSocketClient;
+import org.springframework.web.socket.handler.ConcurrentWebSocketSessionDecorator;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
+import org.springframework.web.util.UriComponentsBuilder;
 
 import java.io.IOException;
-import java.net.URI;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.CountDownLatch;
+import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 /**
- * Spring WebSocket client connecting to the Go WebSocket pub/sub gateway.
+ * One phone in one room of the Go gateway (v3).
  *
- * <p>Uses {@link StandardWebSocketClient} (backed by the JDK HTTP client's
- * WebSocket implementation in Java 11+) — no additional WebSocket library needed.
- *
- * <p>This class is intentionally kept under 55 lines of functional code to show
- * the minimal surface area required for the pub/sub join-and-receive pattern.
+ * <p>It remembers its token and the last message that it has seen. After a lost
+ * line, {@link #comeBack} brings both, and the gateway sends what is missing.
  */
-public class WsGatewayClient extends TextWebSocketHandler {
+public class WsGatewayClient extends TextWebSocketHandler implements AutoCloseable {
 
-    private final String gatewayUrl;
-    private final String userID;
-    private WebSocketSession session;
+    /** What happens in the room. Fields that an event does not have are null or 0. */
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public record Event(String event, long number, String user, String text, List<String> here, String token) {}
 
-    private final List<String> received = new CopyOnWriteArrayList<>();
-    private final CountDownLatch connected = new CountDownLatch(1);
+    private final WsGatewayProperties gateway;
+    private final Consumer<Event> listener;
+    private final ObjectMapper json = new ObjectMapper();
 
-    public WsGatewayClient(String gatewayUrl, String userID) {
-        this.gatewayUrl = gatewayUrl;
-        this.userID = userID;
+    private volatile WebSocketSession line;
+    private volatile String token;
+    private volatile long seen = -1;
+
+    public WsGatewayClient(WsGatewayProperties gateway, Consumer<Event> listener) {
+        this.gateway = gateway;
+        this.listener = listener;
     }
 
-    /** Connect and return once the WebSocket handshake completes. */
-    public void connect() throws Exception {
-        var wsClient = new StandardWebSocketClient();
-        wsClient.execute(this, gatewayUrl + "?user=" + userID);
-        if (!connected.await(5, TimeUnit.SECONDS)) {
-            throw new IllegalStateException("WebSocket connect timeout for user=" + userID);
+    public void join(String room, String user) throws IOException {
+        seen = -1;
+        connect(Map.of("room", room, "user", user));
+    }
+
+    /** The same phone on a new line. */
+    public void comeBack() throws IOException {
+        connect(Map.of("token", token, "seen", seen));
+    }
+
+    public void say(String text) throws IOException {
+        line.sendMessage(new TextMessage(text));
+    }
+
+    private void connect(Map<String, ?> ask) throws IOException {
+        close();
+        var url = UriComponentsBuilder.fromUri(gateway.url());
+        ask.keySet().forEach(name -> url.queryParam(name, "{" + name + "}"));
+        var full = url.encode().buildAndExpand(ask).toUri(); // "a&b" is a fine name for a room
+        try {
+            new StandardWebSocketClient().execute(this, null, full)
+                    .get(gateway.timeout().toMillis(), TimeUnit.MILLISECONDS);
+        } catch (ExecutionException | TimeoutException e) {
+            throw new IOException("the gateway does not let us in", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted", e);
         }
     }
 
-    /** Join a named pub/sub room. */
-    public void joinRoom(String room) throws IOException {
-        send("{\"action\":\"join\",\"room\":\"" + room + "\"}");
+    /**
+     * A plain session does not allow two threads to send at once. This one has a
+     * queue, like the phones in v1: 5 seconds and 64 KB, then it gives up.
+     */
+    @Override
+    public void afterConnectionEstablished(WebSocketSession session) {
+        line = new ConcurrentWebSocketSessionDecorator(session, 5_000, 64 << 10);
     }
 
-    /** Broadcast a text message to the current room. */
-    public void sendMessage(String content) throws IOException {
-        send("{\"action\":\"message\",\"content\":\"" + content + "\"}");
+    @Override
+    protected void handleTextMessage(WebSocketSession session, TextMessage message) throws IOException {
+        var event = json.readValue(message.getPayload(), Event.class);
+        if (event.token() != null) {
+            token = event.token();
+            return;
+        }
+        // A number that jumps means that something is missing. Then `seen` stays
+        // where it is, and comeBack() gets the rest.
+        boolean next = event.event().equals("message") && event.number() == seen + 1;
+        if (seen < 0 || next) seen = event.number();
+        listener.accept(event);
     }
 
-    /** Returns a snapshot of all messages received since connect(). */
-    public List<String> getReceived() { return new ArrayList<>(received); }
-
-    /** Gracefully close the WebSocket session. */
+    @Override
     public void close() throws IOException {
-        if (session != null && session.isOpen()) session.close();
-    }
-
-    @Override
-    public void afterConnectionEstablished(WebSocketSession s) {
-        this.session = s;
-        connected.countDown();
-    }
-
-    @Override
-    protected void handleTextMessage(WebSocketSession s, TextMessage message) {
-        received.add(message.getPayload());
-    }
-
-    private void send(String json) throws IOException {
-        if (session == null || !session.isOpen()) throw new IOException("not connected");
-        session.sendMessage(new TextMessage(json));
+        if (line != null) line.close();
     }
 }

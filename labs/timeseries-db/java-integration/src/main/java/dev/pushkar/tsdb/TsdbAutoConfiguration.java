@@ -1,25 +1,24 @@
 package dev.pushkar.tsdb;
 
+import io.micrometer.core.instrument.Clock;
+import org.springframework.boot.actuate.autoconfigure.metrics.CompositeMeterRegistryAutoConfiguration;
+import org.springframework.boot.actuate.autoconfigure.metrics.MetricsAutoConfiguration;
+import org.springframework.boot.actuate.autoconfigure.metrics.export.simple.SimpleMetricsExportAutoConfiguration;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 
 /**
- * Spring Boot auto-configuration for the TSDB Micrometer integration.
+ * Adds the registry to an application. Spring Boot then sends all its own metrics there too.
  *
- * <p>Any Spring Boot application that has this module on the classpath and
- * sets {@code tsdb.base-url} in {@code application.yml} gets:
- * <ul>
- *   <li>A {@link TsdbClient} bean wired to the configured URL</li>
- *   <li>A {@link TsdbMicrometerRegistry} bean that automatically pushes all
- *       registered meters to the TSDB on every {@code push-interval} tick</li>
- * </ul>
- *
- * <p>{@code @ConditionalOnMissingBean} lets the application override either
- * bean by declaring its own — standard Spring Boot customization contract.
+ * <p>Spring Boot finds this class through the file
+ * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}. It has to
+ * run before Boot looks which registries there are, as the registries that come with Boot do.
  */
-@AutoConfiguration
+@AutoConfiguration(
+        after = MetricsAutoConfiguration.class,
+        before = {CompositeMeterRegistryAutoConfiguration.class, SimpleMetricsExportAutoConfiguration.class})
 @EnableConfigurationProperties(TsdbProperties.class)
 public class TsdbAutoConfiguration {
 
@@ -31,8 +30,7 @@ public class TsdbAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public TsdbMicrometerRegistry tsdbMicrometerRegistry(
-            TsdbClient client, TsdbProperties props) {
-        return new TsdbMicrometerRegistry(client, props);
+    public TsdbMicrometerRegistry tsdbMicrometerRegistry(TsdbClient client, TsdbProperties props, Clock clock) {
+        return new TsdbMicrometerRegistry(client, props, clock);
     }
 }

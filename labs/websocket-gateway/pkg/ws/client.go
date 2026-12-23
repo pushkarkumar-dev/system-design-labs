@@ -1,210 +1,91 @@
 package ws
 
 import (
-	"encoding/json"
+	"bufio"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
-	"log"
+	"io"
 	"net"
-	"sync/atomic"
-	"time"
+	"net/http"
 )
 
-const (
-	// sendBufCap is the capacity of each client's outbound channel.
-	// If the channel is full, the message is dropped for this client.
-	sendBufCap = 256
-
-	// writeDeadline is how long the server waits for a write to complete.
-	writeDeadline = 10 * time.Second
-
-	// pingInterval is how often the server sends a WebSocket ping frame.
-	pingInterval = 30 * time.Second
-
-	// pongTimeout is how long the server waits for a pong response.
-	pongTimeout = 10 * time.Second
-)
-
-// Client represents a single connected WebSocket client.
+// Client is the other end, for the demo and the tests.
+//
+// A client has to mask what it sends, with a new random key for every frame.
+// That way a page in a browser cannot choose the bytes on the wire. Without the
+// mask it could write bytes that an old proxy takes for an HTTP answer and puts
+// into its cache, for everybody.
 type Client struct {
-	id      string
-	userID  string
-	roomID  string
-	conn    net.Conn
-	hub     *Hub
-	sendBuf chan []byte
-
-	// lastSeq is the last message sequence number ACKed by this client.
-	// Used for replay on reconnect.
-	lastSeq atomic.Uint64
-
-	// pongReceived signals that the client responded to the last ping.
-	pongReceived chan struct{}
+	conn net.Conn
+	in   *bufio.Reader
 }
 
-// newClient allocates a Client for the given connection.
-func newClient(id, userID string, conn net.Conn, hub *Hub) *Client {
-	return &Client{
-		id:           id,
-		userID:       userID,
-		conn:         conn,
-		hub:          hub,
-		sendBuf:      make(chan []byte, sendBufCap),
-		pongReceived: make(chan struct{}, 1),
+// Dial does the handshake on an open connection. When the server says no, its
+// status is in the error.
+func Dial(conn net.Conn, path string) (*Client, error) {
+	key := base64.StdEncoding.EncodeToString(random(16))
+	_, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: gateway\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+		"Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", path, key)
+	if err != nil {
+		return nil, err
 	}
-}
-
-// Send enqueues a message for this client. If sendBuf is full, the message is
-// dropped and hub.stats.DroppedMessages is incremented.
-func (c *Client) Send(msg []byte) {
-	select {
-	case c.sendBuf <- msg:
-	default:
-		atomic.AddInt64(&c.hub.stats.DroppedMessages, 1)
+	in := bufio.NewReader(conn)
+	answer, err := http.ReadResponse(in, nil)
+	if err != nil {
+		return nil, err
 	}
+	if answer.StatusCode != http.StatusSwitchingProtocols {
+		return nil, fmt.Errorf("the gateway says %s", answer.Status)
+	}
+	if answer.Header.Get("Sec-WebSocket-Accept") != Accept(key) {
+		return nil, fmt.Errorf("the other side does not speak WebSocket")
+	}
+	return &Client{conn: conn, in: in}, nil
 }
 
-// readPump reads WebSocket frames from the connection in a dedicated goroutine.
-// It handles ping frames (echo pong), close frames, and dispatches text/binary
-// frames to the hub. On any error or close, it deregisters the client from the hub.
-func (c *Client) readPump() {
-	defer func() {
-		c.hub.Unregister(c)
-		c.conn.Close()
-	}()
+// Say sends a message.
+func (c *Client) Say(message string) error { return c.send(text, []byte(message)) }
 
+// Goodbye ends the connection politely.
+func (c *Client) Goodbye() error { return c.send(hangUp, binary.BigEndian.AppendUint16(nil, 1000)) }
+
+// Read returns the next message. It answers pings on the way.
+func (c *Client) Read() (string, error) {
 	for {
-		frame, err := ReadFrame(c.conn)
+		f, err := ReadFrame(c.in)
 		if err != nil {
-			return
+			return "", err
 		}
-
-		switch frame.Opcode {
-		case OpcodeText, OpcodeBinary:
-			atomic.AddInt64(&c.hub.stats.TotalMessages, 1)
-			c.hub.Dispatch(c, frame.Payload)
-
-		case OpcodeClose:
-			// Send close echo and exit cleanly.
-			_ = WriteFrame(c.conn, OpcodeClose, CloseFrame(1000, ""))
-			return
-
-		case OpcodePing:
-			// Respond with pong containing the same payload.
-			if err := c.writeFrameDirect(OpcodePong, frame.Payload); err != nil {
-				return
+		switch f.Kind {
+		case text:
+			return string(f.Body), nil
+		case ping:
+			if err := c.send(pong, f.Body); err != nil {
+				return "", err
 			}
-
-		case OpcodePong:
-			// Signal the heartbeat goroutine.
-			select {
-			case c.pongReceived <- struct{}{}:
-			default:
+		case hangUp:
+			if len(f.Body) < 2 {
+				return "", io.EOF
 			}
+			return "", fmt.Errorf("the gateway hangs up: %d %s", binary.BigEndian.Uint16(f.Body), f.Body[2:])
 		}
 	}
 }
 
-// writePump drains sendBuf and writes frames to the connection in a dedicated
-// goroutine. It also runs the ping/pong heartbeat timer. On write error or
-// pong timeout, the connection is closed and the goroutine exits.
-func (c *Client) writePump() {
-	pingTicker := time.NewTicker(pingInterval)
-	defer func() {
-		pingTicker.Stop()
-		c.conn.Close()
-	}()
-
-	for {
-		select {
-		case msg, ok := <-c.sendBuf:
-			if !ok {
-				// Channel closed; send close frame and exit.
-				_ = c.writeFrameDirect(OpcodeClose, CloseFrame(1000, ""))
-				return
-			}
-			if err := c.writeFrameDirect(OpcodeText, msg); err != nil {
-				return
-			}
-
-		case <-pingTicker.C:
-			// Send a ping and wait for pong within pongTimeout.
-			if err := c.writeFrameDirect(OpcodePing, nil); err != nil {
-				return
-			}
-			timer := time.NewTimer(pongTimeout)
-			select {
-			case <-c.pongReceived:
-				timer.Stop()
-			case <-timer.C:
-				// Pong timeout: connection is half-open or dead.
-				log.Printf("ws: client %s pong timeout, closing", c.id)
-				return
-			}
-		}
+func (c *Client) send(kind byte, body []byte) error {
+	mask := random(4)
+	frame := append(head(kind, len(body), 0x80), mask...)
+	for i, b := range body {
+		frame = append(frame, b^mask[i%4])
 	}
+	_, err := c.conn.Write(frame)
+	return err
 }
 
-// writeFrameDirect writes a frame directly to the TCP connection with a deadline.
-func (c *Client) writeFrameDirect(opcode byte, payload []byte) error {
-	if err := c.conn.SetWriteDeadline(time.Now().Add(writeDeadline)); err != nil {
-		return err
-	}
-	return WriteFrame(c.conn, opcode, payload)
-}
-
-// clientMessage is the JSON envelope for messages sent by clients.
-type clientMessage struct {
-	Action  string `json:"action"` // "join", "leave", "message", "ack"
-	Room    string `json:"room,omitempty"`
-	Content string `json:"content,omitempty"`
-	SeqNo   uint64 `json:"seqno,omitempty"` // for ACK
-}
-
-// serverMessage is the JSON envelope the server sends to clients.
-type serverMessage struct {
-	Event   string `json:"event"`
-	Room    string `json:"room,omitempty"`
-	User    string `json:"user,omitempty"`
-	Content string `json:"content,omitempty"`
-	SeqNo   uint64 `json:"seqno,omitempty"`
-	Members []string `json:"members,omitempty"`
-}
-
-func marshalServerMsg(msg serverMessage) []byte {
-	b, _ := json.Marshal(msg)
+func random(size int) []byte {
+	b := make([]byte, size)
+	rand.Read(b)
 	return b
 }
-
-func parseClientMsg(data []byte) (clientMessage, error) {
-	var m clientMessage
-	if err := json.Unmarshal(data, &m); err != nil {
-		return clientMessage{}, fmt.Errorf("invalid JSON: %w", err)
-	}
-	return m, nil
-}
-
-// SendBuf returns the client's outbound channel (exposed for benchmark tests).
-func (c *Client) SendBuf() chan []byte { return c.sendBuf }
-
-// NewTestClient creates a minimal Client suitable for benchmarks and unit tests.
-// It uses a no-op connection that discards all writes.
-func NewTestClient(id int, hub *Hub) *Client {
-	conn := &noopConn{}
-	clientID := fmt.Sprintf("bench-%d", id)
-	return newClient(clientID, clientID, conn, hub)
-}
-
-// noopConn is a net.Conn that discards all writes and blocks reads.
-type noopConn struct{}
-
-func (n *noopConn) Read(b []byte) (int, error) {
-	// Block forever — test clients never need to receive raw frames.
-	select {}
-}
-func (n *noopConn) Write(b []byte) (int, error)        { return len(b), nil }
-func (n *noopConn) Close() error                        { return nil }
-func (n *noopConn) LocalAddr() net.Addr                 { return &net.TCPAddr{} }
-func (n *noopConn) RemoteAddr() net.Addr                { return &net.TCPAddr{} }
-func (n *noopConn) SetDeadline(t time.Time) error       { return nil }
-func (n *noopConn) SetReadDeadline(t time.Time) error   { return nil }
-func (n *noopConn) SetWriteDeadline(t time.Time) error  { return nil }

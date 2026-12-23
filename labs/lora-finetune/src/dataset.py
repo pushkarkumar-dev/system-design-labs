@@ -1,220 +1,104 @@
-# dataset.py — Instruction dataset format and tokenization for LoRA fine-tuning.
-#
-# The standard instruction-following format used by Alpaca, Llama-Instruct, etc.:
-#
-#   Below is an instruction that describes a task, paired with an input
-#   that provides further context. Write a response that appropriately
-#   completes the request.
-#
-#   ### Instruction:
-#   {instruction}
-#
-#   ### Input:
-#   {input}
-#
-#   ### Response:
-#   {output}
-#
-# For LoRA fine-tuning, we mask the loss on instruction+input tokens so the
-# model only learns to generate the response. Without this masking, the model
-# would be penalized for predicting instruction tokens it was never supposed
-# to generate — the gradient signal would be noisy and slower to converge.
+"""Examples for the training: a prompt, and the answer the model should give.
+
+The model reads the prompt but does not learn to write it. That is what the
+labels are for: -100 means "this word does not count".
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
+
+import torch
+
+IGNORE = -100       # PyTorch's cross_entropy leaves these labels out
 
 
-# ---------------------------------------------------------------------------
-# Data format
-# ---------------------------------------------------------------------------
-
-@dataclass
-class InstructionSample:
-    """A single instruction-following training example."""
-    instruction: str
-    output: str
-    input: str = ""     # optional context (empty string = no input)
-
-    def format_prompt(self) -> str:
-        """
-        Format the instruction+input part of the training example.
-        This part is masked during loss computation (labels = -100).
-        """
-        if self.input.strip():
-            return (
-                f"### Instruction:\n{self.instruction}\n\n"
-                f"### Input:\n{self.input}\n\n"
-                f"### Response:\n"
-            )
-        else:
-            return (
-                f"### Instruction:\n{self.instruction}\n\n"
-                f"### Response:\n"
-            )
-
-    def format_full(self) -> str:
-        """
-        Format the complete training example (prompt + output).
-        Used for tokenization — then we mask the prompt portion.
-        """
-        return self.format_prompt() + self.output
+@dataclass(frozen=True)
+class Example:
+    prompt: str
+    answer: str
 
 
-@dataclass
-class TokenizedSample:
-    """
-    A tokenized instruction sample with loss masking applied.
-
-    input_ids: full sequence (prompt + output) as token IDs
-    labels:    same as input_ids but with prompt portion set to -100
-               PyTorch cross-entropy ignores index -100 when computing loss
-
-    The loss is computed ONLY on output tokens. This ensures the model
-    learns to generate responses, not to memorize instructions.
-    """
-    input_ids: list[int]
+@dataclass(frozen=True)
+class Row:
+    """One example as numbers. ids and labels have the same length."""
+    ids: list[int]
     labels: list[int]
-    prompt_len: int         # number of tokens in the prompt (masked)
-    output_len: int         # number of tokens in the output (trained on)
-
-    @property
-    def total_len(self) -> int:
-        return len(self.input_ids)
 
 
-# ---------------------------------------------------------------------------
-# Tokenization
-# ---------------------------------------------------------------------------
+def instruction_prompt(instruction: str, input: str = "") -> str:
+    """The form that the Alpaca data set made popular.
 
-def tokenize_sample(
-    sample: InstructionSample,
-    tokenizer,
-    max_length: int = 512,
-) -> TokenizedSample:
+    Ask the model later in exactly the form it was trained on.
     """
-    Tokenize an instruction sample and apply loss masking.
-
-    Steps:
-    1. Tokenize the full text (prompt + output)
-    2. Tokenize just the prompt to find where it ends
-    3. Set labels to -100 for all prompt tokens
-    4. Truncate to max_length if needed
-
-    The -100 masking is how PyTorch's CrossEntropyLoss ignores positions:
-        loss = CrossEntropyLoss(ignore_index=-100)(logits, labels)
-
-    Args:
-        sample: the instruction-following sample to tokenize
-        tokenizer: HuggingFace tokenizer
-        max_length: truncate sequences longer than this
-
-    Returns:
-        TokenizedSample with input_ids and labels
-    """
-    full_text = sample.format_full()
-    prompt_text = sample.format_prompt()
-
-    # Tokenize full sequence
-    full_enc = tokenizer(
-        full_text,
-        truncation=True,
-        max_length=max_length,
-        add_special_tokens=True,
-    )
-    full_ids = full_enc["input_ids"]
-
-    # Tokenize just the prompt to find the cutoff point
-    prompt_enc = tokenizer(
-        prompt_text,
-        truncation=True,
-        max_length=max_length,
-        add_special_tokens=True,
-    )
-    prompt_len = len(prompt_enc["input_ids"])
-
-    # Ensure we don't mask more than the full sequence
-    prompt_len = min(prompt_len, len(full_ids))
-
-    # Create labels: -100 for prompt tokens, actual token IDs for output tokens
-    labels = [-100] * prompt_len + full_ids[prompt_len:]
-
-    # Truncate labels to same length as input_ids (in case of rounding)
-    labels = labels[:len(full_ids)]
-
-    output_len = len(full_ids) - prompt_len
-
-    return TokenizedSample(
-        input_ids=full_ids,
-        labels=labels,
-        prompt_len=prompt_len,
-        output_len=output_len,
-    )
+    context = f"### Input:\n{input}\n\n" if input.strip() else ""
+    return f"### Instruction:\n{instruction}\n\n{context}### Response:\n"
 
 
-def tokenize_dataset(
-    samples: list[InstructionSample],
-    tokenizer,
-    max_length: int = 512,
-) -> list[TokenizedSample]:
-    """Tokenize a list of instruction samples."""
-    return [tokenize_sample(s, tokenizer, max_length) for s in samples]
+def to_row(example: Example, tokenizer, max_length: int) -> Row:
+    prompt = list(tokenizer.encode(example.prompt))
+    answer = list(tokenizer.encode(example.answer, add_special_tokens=False))
+    # The end mark is part of the answer. Without it the model never learns to stop.
+    answer.append(tokenizer.eos_token_id)
+
+    ids = prompt + answer
+    labels = [IGNORE] * len(prompt) + answer
+    return Row(ids[:max_length], labels[:max_length])
 
 
-# ---------------------------------------------------------------------------
-# Example dataset (used for testing without external data)
-# ---------------------------------------------------------------------------
+def to_rows(examples: list[Example], tokenizer, max_length: int = 256) -> list[Row]:
+    """Leaves out an example whose prompt already fills max_length: nothing in it would count."""
+    rows = [to_row(example, tokenizer, max_length) for example in examples]
+    rows = [row for row in rows if words_that_count(torch.tensor([row.labels]))]
+    if not rows:
+        raise ValueError(f"no example has a word of its answer within {max_length} tokens")
+    return rows
 
-def get_example_dataset() -> list[InstructionSample]:
-    """
-    Small example dataset for unit tests and demonstration.
 
-    These 10 samples cover basic instruction-following tasks.
-    In production, you'd use a larger dataset (Alpaca 52k, FLAN, etc.)
-    """
+def words_that_count(labels: torch.Tensor) -> int:
+    """The first word of a text is never guessed: there is nothing before it."""
+    return int((labels[:, 1:] != IGNORE).sum())
+
+
+def make_batch(rows: list[Row], pad_id: int) -> dict[str, torch.Tensor]:
+    """Rows of one length. The filling is on the right, and it does not count."""
+    longest = max(len(row.ids) for row in rows)
+
+    def fill(numbers: list[int], filling: int) -> list[int]:
+        return numbers + [filling] * (longest - len(numbers))
+
+    return {
+        "input_ids": torch.tensor([fill(row.ids, pad_id) for row in rows]),
+        "attention_mask": torch.tensor([fill([1] * len(row.ids), 0) for row in rows]),
+        "labels": torch.tensor([fill(row.labels, IGNORE) for row in rows]),
+    }
+
+
+def get_example_dataset() -> list[Example]:
+    """Ten small examples, to try the lab on GPT-2. Real data sets have thousands."""
     return [
-        InstructionSample(
-            instruction="Explain what a transformer is in one sentence.",
-            output="A transformer is a neural network architecture that uses attention mechanisms to process sequences in parallel, enabling effective learning of long-range dependencies.",
-        ),
-        InstructionSample(
-            instruction="What is the capital of France?",
-            output="The capital of France is Paris.",
-        ),
-        InstructionSample(
-            instruction="Write a Python function to compute the factorial of n.",
-            output="def factorial(n):\n    if n <= 1:\n        return 1\n    return n * factorial(n - 1)",
-        ),
-        InstructionSample(
-            instruction="Translate the following English text to Spanish.",
-            input="The weather is beautiful today.",
-            output="El tiempo está hermoso hoy.",
-        ),
-        InstructionSample(
-            instruction="Summarize the following text in one sentence.",
-            input="LoRA fine-tuning works by adding small trainable matrices to frozen base model layers. Instead of updating all parameters, only the low-rank matrices A and B are trained.",
-            output="LoRA fine-tuning adds small trainable low-rank matrices to a frozen model, training only those matrices instead of all parameters.",
-        ),
-        InstructionSample(
-            instruction="What does LoRA stand for?",
-            output="LoRA stands for Low-Rank Adaptation, a parameter-efficient fine-tuning method for large language models.",
-        ),
-        InstructionSample(
-            instruction="Explain the difference between supervised and unsupervised learning.",
-            output="Supervised learning trains on labeled data where the correct output is known, while unsupervised learning discovers patterns in unlabeled data without predefined outputs.",
-        ),
-        InstructionSample(
-            instruction="Convert the following decimal number to binary.",
-            input="42",
-            output="42 in binary is 101010.",
-        ),
-        InstructionSample(
-            instruction="What is gradient descent?",
-            output="Gradient descent is an optimization algorithm that iteratively moves model parameters in the direction of the negative gradient of the loss function, minimizing the training loss.",
-        ),
-        InstructionSample(
-            instruction="List three advantages of using attention mechanisms in neural networks.",
-            output="1. Attention mechanisms capture long-range dependencies without the recurrence bottleneck of RNNs.\n2. They enable parallel computation across all sequence positions.\n3. They provide interpretable weights showing which parts of the input the model focuses on.",
-        ),
+        Example(instruction_prompt(instruction, context), answer)
+        for instruction, context, answer in [
+            ("Explain what a transformer is in one sentence.", "",
+             "A transformer is a neural network that uses attention to let every word look at the words before it."),
+            ("What is the capital of France?", "",
+             "The capital of France is Paris."),
+            ("Write a Python function to compute the factorial of n.", "",
+             "def factorial(n):\n    if n <= 1:\n        return 1\n    return n * factorial(n - 1)"),
+            ("Translate the following English text to Spanish.", "The weather is beautiful today.",
+             "El tiempo está hermoso hoy."),
+            ("Summarize the following text in one sentence.",
+             "LoRA adds two small matrices next to a layer of a frozen model. Only these two are trained.",
+             "LoRA trains two small matrices beside a frozen layer instead of the layer itself."),
+            ("What does LoRA stand for?", "",
+             "LoRA stands for Low-Rank Adaptation."),
+            ("Explain the difference between supervised and unsupervised learning.", "",
+             "Supervised learning has the right answer for every example, unsupervised learning finds patterns without answers."),
+            ("Convert the following decimal number to binary.", "42",
+             "42 in binary is 101010."),
+            ("What is gradient descent?", "",
+             "Gradient descent changes the weights a little at a time in the direction that makes the loss smaller."),
+            ("Name one advantage of attention.", "",
+             "Every word can look at every earlier word directly."),
+        ]
     ]

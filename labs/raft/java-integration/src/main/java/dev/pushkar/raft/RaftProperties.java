@@ -6,8 +6,6 @@ import java.time.Duration;
 import java.util.List;
 
 /**
- * Configuration properties for the Raft cluster client.
- *
  * <pre>
  * raft:
  *   node-urls:
@@ -15,17 +13,17 @@ import java.util.List;
  *     - http://localhost:8081
  *     - http://localhost:8082
  *   command-timeout: 5s
- *   leader-cache-ttl: 10s
  * </pre>
  */
 @ConfigurationProperties(prefix = "raft")
 public record RaftProperties(
-        /** Base URLs of all nodes in the cluster. */
+        /** All nodes of the cluster. */
         List<String> nodeUrls,
-        /** Per-command HTTP timeout. */
-        Duration commandTimeout,
-        /** How long to trust a cached leader URL before re-querying. */
-        Duration leaderCacheTtl) {
+        /**
+         * How long to wait for an answer, and how long to look for a leader. It has
+         * to be longer than the 3 seconds after which the server says "unknown".
+         */
+        Duration commandTimeout) {
 
     public RaftProperties {
         if (nodeUrls == null || nodeUrls.isEmpty()) {
@@ -33,9 +31,6 @@ public record RaftProperties(
         }
         if (commandTimeout == null) {
             commandTimeout = Duration.ofSeconds(5);
-        }
-        if (leaderCacheTtl == null) {
-            leaderCacheTtl = Duration.ofSeconds(10);
         }
     }
 }

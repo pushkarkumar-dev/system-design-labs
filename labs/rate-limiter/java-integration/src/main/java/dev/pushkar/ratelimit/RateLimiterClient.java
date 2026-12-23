@@ -1,85 +1,40 @@
 package dev.pushkar.ratelimit;
 
-import org.springframework.http.MediaType;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
-import java.time.Instant;
+import java.time.Duration;
 
-/**
- * Thin HTTP client for the Go rate limiter service.
- *
- * <p>Two operations:
- * <ul>
- *   <li>{@link #check(String, String)} — check and record a request; returns allow/deny + metadata
- *   <li>{@link #getStatus(String)} — observe current bucket state without recording a request
- * </ul>
- *
- * <p>Uses Spring Framework 6.1's {@link RestClient} (not the deprecated RestTemplate).
- * Hard cap: this class is 60 lines by design. Retry, circuit-breaking, and
- * fallback logic live in {@link RateLimitInterceptor}, not here.
- */
+/** Thin HTTP client for the Go rate limiter. */
 public class RateLimiterClient {
 
     private final RestClient http;
-    private final String defaultTier;
 
-    public RateLimiterClient(String baseUrl, String defaultTier) {
-        this.http = RestClient.builder()
-                .baseUrl(baseUrl)
-                .defaultHeader("Accept", MediaType.APPLICATION_JSON_VALUE)
-                .build();
-        this.defaultTier = defaultTier;
+    public RateLimiterClient(String serviceUrl, Duration timeout) {
+        // Without a timeout, a limiter that hangs makes every request hang.
+        var requests = new SimpleClientHttpRequestFactory();
+        requests.setConnectTimeout(timeout);
+        requests.setReadTimeout(timeout);
+        this.http = RestClient.builder().baseUrl(serviceUrl).requestFactory(requests).build();
     }
 
     /**
-     * Check whether {@code key} is under its rate limit and record the request.
+     * Asks about one request. The server counts it when the answer is yes.
      *
-     * @param key  rate limit key (API key, user ID, or IP address)
-     * @param tier service tier ("free", "basic", "premium"); null uses the configured default
-     * @return result with allowed=true if the request should proceed
-     * @throws RestClientException on network or server errors
+     * @throws RestClientException when there is no answer
      */
-    public RateLimitResult check(String key, String tier) {
-        String t = (tier != null && !tier.isEmpty()) ? tier : defaultTier;
+    public Answer check(String key, String tier) {
         return http.get()
-                .uri("/check?key={key}&tier={tier}", key, t)
+                .uri("/check?key={key}&tier={tier}", key, tier)
                 .retrieve()
-                .body(RateLimitResult.class);
+                // 429 is an answer and not a failure. Without this line it is
+                // an exception, like a server that is gone.
+                .onStatus(status -> status.value() == 429, (request, response) -> {})
+                .body(Answer.class);
     }
 
-    /**
-     * Observe the current bucket state for {@code key} without recording a request.
-     * Useful for dashboards and the {@code /status} endpoint.
-     */
-    public BucketStatus getStatus(String key) {
-        return http.get()
-                .uri("/status?key={key}", key)
-                .retrieve()
-                .body(BucketStatus.class);
-    }
-
-    // ── Response types (Java 16+ records — concise, immutable DTOs) ─────────
-
-    /**
-     * Result of a rate limit check.
-     *
-     * @param allowed   true if the request should proceed
-     * @param remaining requests remaining in the current window (-1 if unknown)
-     * @param resetAt   when the window resets (null for token bucket mode)
-     */
-    public record RateLimitResult(
-        boolean allowed,
-        long remaining,
-        Instant resetAt
-    ) {}
-
-    /**
-     * Current state of the rate limit bucket for a key.
-     *
-     * @param count current request count in the window
-     * @param limit the configured limit for this key/tier
-     * @param mode  which algorithm is active ("token-bucket", "sliding-window", "distributed")
-     */
-    public record BucketStatus(long count, long limit, String mode) {}
+    /** The server writes {@code retry_after}, in seconds. Without the annotation Java reads 0. */
+    public record Answer(boolean allowed, int remaining, @JsonProperty("retry_after") int retryAfter) {}
 }

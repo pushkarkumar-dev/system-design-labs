@@ -1,119 +1,82 @@
 package dev.pushkar.clocks;
 
+import java.util.function.LongSupplier;
+
 /**
- * Hybrid Logical Clock (HLC) — Java port of the Go v2 implementation.
+ * The time of day and a small counter, as in {@code pkg/v3} of the Go code.
  *
- * <p>HLC combines physical wall time with a logical counter to give timestamps
- * that are both human-readable (close to real time) and monotonically increasing
- * (unlike raw NTP, which can jump backwards).
- *
- * <p>CockroachDB uses HLC for all transaction timestamps. At commit time,
- * CockroachDB waits if its HLC is ahead of local wall time (because receiving
- * a message from a faster-clocked node can push the HLC ahead). This
- * "HLC wait" prevents causality violations.
- *
- * <p>Algorithm:
- * <ul>
- *   <li>now()    — if wall time advanced: wallMs = wNow, counter = 0.
- *                  Else: counter++.</li>
- *   <li>receive(msg) — newWall = max(local.wall, msg.wall, wNow).
- *                      Adjust counter based on which wall dominates.</li>
- * </ul>
- *
- * <p>This Java port uses {@code System.currentTimeMillis()} for wall time,
- * identical to Go's {@code time.Now().UnixMilli()}.
+ * <p>A stamp follows the clock on the wall, but it is never smaller than one
+ * that is known here already. So an answer has a higher stamp than its question,
+ * also when a clock is wrong or is set back.
  */
 public class HybridLogicalClock {
 
-    /** An immutable HLC timestamp. */
-    public record Timestamp(long wall, int counter)
-            implements Comparable<Timestamp> {
+    /** How far a message may be ahead of the clock on the wall here: one minute. */
+    public static final long MAX_AHEAD = 60_000;
 
-        /** Returns true if this timestamp is strictly less than other. */
+    /** The counter has 16 bits in Go, so it must not get larger here. */
+    static final int MAX_COUNTER = 65_535;
+
+    /** One stamp. The counter counts the events for which the time did not move. */
+    public record Timestamp(long wall, int counter) implements Comparable<Timestamp> {
+
         public boolean isLessThan(Timestamp other) {
-            if (this.wall != other.wall) {
-                return this.wall < other.wall;
-            }
-            return this.counter < other.counter;
+            return compareTo(other) < 0;
+        }
+
+        /** The smallest stamp after this one. With a full counter, the time goes up by one. */
+        Timestamp next() {
+            return counter >= MAX_COUNTER ? new Timestamp(wall + 1, 0) : new Timestamp(wall, counter + 1);
         }
 
         @Override
         public int compareTo(Timestamp other) {
-            if (this.wall != other.wall) {
-                return Long.compare(this.wall, other.wall);
-            }
-            return Integer.compare(this.counter, other.counter);
+            int byWall = Long.compare(wall, other.wall);
+            return byWall != 0 ? byWall : Integer.compare(counter, other.counter);
         }
     }
 
-    private long wallMs;
-    private int counter;
-
-    // Injectable for testing — null means use System.currentTimeMillis()
-    private final java.util.function.LongSupplier wallClock;
+    private final LongSupplier wallClock;
+    private Timestamp last = new Timestamp(0, 0);
 
     public HybridLogicalClock() {
-        this.wallClock = System::currentTimeMillis;
+        this(System::currentTimeMillis);
     }
 
-    /** Constructor for testing with a custom wall clock source. */
-    HybridLogicalClock(java.util.function.LongSupplier wallClock) {
+    /** The clock on the wall is passed in, so a test can set it back. */
+    public HybridLogicalClock(LongSupplier wallClock) {
         this.wallClock = wallClock;
     }
 
-    /**
-     * Generates a new HLC timestamp for a local event.
-     * Always returns a timestamp strictly greater than the previous one.
-     *
-     * @return new HLC timestamp
-     */
+    /** Something happens here. The stamp is higher than all before it. */
     public synchronized Timestamp now() {
-        long wNow = wallClock.getAsLong();
-        if (wNow > wallMs) {
-            wallMs = wNow;
-            counter = 0;
-        } else {
-            counter++;
-        }
-        return new Timestamp(wallMs, counter);
+        last = later(new Timestamp(wallClock.getAsLong(), 0), last.next());
+        return last;
     }
 
     /**
-     * Updates the HLC upon receiving a message with the given HLC timestamp.
-     * Sets the clock to the max of local, incoming, and wall time; adjusts counter.
+     * A message arrives. The stamp is higher than the one of the message, and higher than all
+     * before it.
      *
-     * @param msg the HLC timestamp from the received message
-     * @return the new local HLC timestamp (always &ge; msg)
+     * @throws IllegalArgumentException when the message is too far ahead. Taking it would carry
+     *         this clock along, and everybody who hears from it
      */
     public synchronized Timestamp receive(Timestamp msg) {
-        long wNow = wallClock.getAsLong();
-
-        long newWall = Math.max(wallMs, Math.max(msg.wall(), wNow));
-
-        int newCounter;
-        if (newWall == wallMs && newWall == msg.wall()) {
-            // Both clocks have the same wall time — take max counter + 1
-            newCounter = Math.max(counter, msg.counter()) + 1;
-        } else if (newWall == wallMs) {
-            // Local clock dominates — just increment local counter
-            newCounter = counter + 1;
-        } else if (newWall == msg.wall()) {
-            // Incoming message leads — use its counter + 1
-            newCounter = msg.counter() + 1;
-        } else {
-            // Wall clock advanced past both — reset counter
-            newCounter = 0;
+        long now = wallClock.getAsLong();
+        if (msg.wall() > now + MAX_AHEAD) {
+            throw new IllegalArgumentException("the message is " + (msg.wall() - now)
+                    + " ms ahead of the clock here, and " + MAX_AHEAD + " is the limit");
         }
-
-        wallMs = newWall;
-        counter = newCounter;
-        return new Timestamp(wallMs, counter);
+        last = later(new Timestamp(now, 0), later(last.next(), msg.next()));
+        return last;
     }
 
-    /**
-     * Returns the current HLC timestamp without advancing it.
-     */
+    private static Timestamp later(Timestamp a, Timestamp b) {
+        return a.compareTo(b) >= 0 ? a : b;
+    }
+
+    /** The last stamp. Asking for it does not move the clock. */
     public synchronized Timestamp timestamp() {
-        return new Timestamp(wallMs, counter);
+        return last;
     }
 }

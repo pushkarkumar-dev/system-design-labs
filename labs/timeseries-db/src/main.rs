@@ -1,16 +1,27 @@
-//! TSDB HTTP server — exposes v2 (multi-tier) TSDB over a REST API.
+//! The store (v3) as a small HTTP server.
 //!
 //! Routes:
-//!   POST /insert                 body: InsertRequest (JSON) → {"ok": true}
-//!   GET  /query?metric=&start=&end=&resolution=  → [{"timestamp":..,"value":..}]
-//!   GET  /metrics                → ["cpu", "mem", ...]
-//!   GET  /health                 → {"status":"ok","total_metrics":N}
+//!   POST /insert   body: [{"metric":"cpu","timestamp":1700000000000,"value":0.5}, …]
+//!                  → {"inserted":1,"late":0}
+//!   GET  /query?metric=cpu&start=…&end=…            → [{"timestamp":1700000000000,"value":0.5}]
+//!   GET  /chart?metric=cpu&start=…&end=…&step=60000
+//!                  → {"bars":[{"timestamp":…,"count":6,"average":0.5,"min":0.4,"max":0.6}],"read":1}
+//!   GET  /metrics  → ["cpu"]
+//!   GET  /health   → {"status":"ok","metrics":1}
+//!
+//! All times are milliseconds since 1970. `late` counts the points that were
+//! refused because their metric has a newer one. Points older than a day are
+//! deleted, once a minute. A time after the year 9999 is answered with status 400.
 //!
 //! Usage:
-//!   cargo run --bin tsdb-server -- --port 8080
+//!   cargo run --release -- --port 8080
+//!
+//! Everything is in memory: after a restart the store is empty. The server
+//! listens on this computer only: there is no login.
 
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
     extract::{Query, State},
@@ -19,108 +30,101 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use tracing_subscriber::EnvFilter;
 
-use timeseries_db::v2::{Resolution, SharedTsdb, Tsdb};
+use timeseries_db::{v3::Store, Point};
 
-type AppState = SharedTsdb;
+type Shared = Arc<Mutex<Store>>;
 
-#[derive(Deserialize)]
-struct InsertRequest {
-    metric: String,
-    timestamp: i64,
-    value: f64,
-}
-
-#[derive(Serialize)]
-struct InsertResponse {
-    ok: bool,
-}
+/// The end of the year 9999. A time after that is a mistake, often microseconds.
+const LATEST: i64 = 253_402_300_799_999;
 
 #[derive(Deserialize)]
-struct QueryParams {
-    metric: String,
-    start: i64,
-    end: i64,
-    resolution: Option<String>,
-}
+struct NewPoint { metric: String, timestamp: i64, value: f64 }
+#[derive(Serialize)]
+struct Inserted { inserted: usize, late: usize }
+
+#[derive(Deserialize)]
+struct Range { metric: String, start: i64, end: i64 }
+#[derive(Serialize)]
+struct Found { timestamp: i64, value: f64 }
+
+#[derive(Deserialize)]
+struct ChartOf { metric: String, start: i64, end: i64, step: i64 }
+#[derive(Serialize)]
+struct Chart { bars: Vec<ChartBar>, read: usize }
+#[derive(Serialize)]
+struct ChartBar { timestamp: i64, count: u64, average: f64, min: f64, max: f64 }
 
 #[derive(Serialize)]
-struct HealthResponse {
-    status: &'static str,
-    total_metrics: usize,
+struct Health { status: &'static str, metrics: usize }
+
+/// The value after `--name`, or the default.
+fn arg<T: FromStr>(name: &str, default: T) -> T {
+    std::env::args().skip_while(|a| a != name).nth(1).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::from_default_env()
-                .add_directive("timeseries_db=info".parse().unwrap()),
-        )
-        .init();
-
-    let port: u16 = std::env::args()
-        .skip_while(|a| a != "--port")
-        .nth(1)
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8080);
-
-    let db: AppState = Tsdb::shared();
-
-    // Start background compactor: runs every 60 seconds
-    timeseries_db::v2::spawn_compactor(Arc::clone(&db), Duration::from_secs(60));
-
+    let port: u16 = arg("--port", 8080);
+    let store = Shared::default();
+    tokio::spawn(expire_every_minute(store.clone()));
     let app = Router::new()
-        .route("/insert",  post(insert_handler))
-        .route("/query",   get(query_handler))
-        .route("/metrics", get(metrics_handler))
-        .route("/health",  get(health_handler))
-        .with_state(db);
+        .route("/insert", post(insert))
+        .route("/query", get(query))
+        .route("/chart", get(chart))
+        .route("/metrics", get(metrics))
+        .route("/health", get(health))
+        .with_state(store);
 
-    let addr = format!("0.0.0.0:{port}");
-    tracing::info!("TSDB server listening on http://{addr}");
-
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.expect("failed to listen");
+    println!("listening on http://127.0.0.1:{port}");
     axum::serve(listener, app).await.unwrap();
 }
 
-async fn insert_handler(
-    State(db): State<AppState>,
-    Json(req): Json<InsertRequest>,
-) -> Result<Json<InsertResponse>, StatusCode> {
-    let mut locked = db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    locked.insert(&req.metric, req.timestamp, req.value);
-    Ok(Json(InsertResponse { ok: true }))
+async fn expire_every_minute(store: Shared) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+        store.lock().unwrap().expire(now);
+    }
 }
 
-async fn query_handler(
-    State(db): State<AppState>,
-    Query(params): Query<QueryParams>,
-) -> Result<Json<Vec<timeseries_db::DataPoint>>, StatusCode> {
-    let resolution = match params.resolution.as_deref() {
-        Some("minute") => Resolution::Minute,
-        Some("hour")   => Resolution::Hour,
-        _              => Resolution::Raw,
-    };
-    let locked = db.lock().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let pts = locked.query(&params.metric, params.start, params.end, resolution);
-    Ok(Json(pts))
+async fn insert(State(store): State<Shared>, Json(points): Json<Vec<NewPoint>>) -> Result<Json<Inserted>, StatusCode> {
+    if points.iter().any(|point| !(0..=LATEST).contains(&point.timestamp)) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let mut store = store.lock().unwrap();
+    let mut done = Inserted { inserted: 0, late: 0 };
+    for NewPoint { metric, timestamp: time, value } in points {
+        match store.insert(&metric, Point { time, value }) {
+            Ok(()) => done.inserted += 1,
+            Err(_) => done.late += 1,
+        }
+    }
+    Ok(Json(done))
 }
 
-async fn metrics_handler(
-    State(db): State<AppState>,
-) -> Json<Vec<String>> {
-    let locked = db.lock().unwrap();
-    Json(locked.metrics())
+async fn query(State(store): State<Shared>, Query(range): Query<Range>) -> Json<Vec<Found>> {
+    let points = store.lock().unwrap().points(&range.metric, range.start, range.end);
+    Json(points.iter().map(|point| Found { timestamp: point.time, value: point.value }).collect())
 }
 
-async fn health_handler(
-    State(db): State<AppState>,
-) -> Json<HealthResponse> {
-    let locked = db.lock().unwrap();
-    Json(HealthResponse {
-        status: "ok",
-        total_metrics: locked.metrics().len(),
-    })
+async fn chart(State(store): State<Shared>, Query(of): Query<ChartOf>) -> Json<Chart> {
+    let (bars, read) = store.lock().unwrap().chart(&of.metric, of.start.max(0), of.end, of.step);
+    let bars = bars.iter().map(|bar| ChartBar {
+        timestamp: bar.time,
+        count: bar.summary.count,
+        average: bar.summary.average(),
+        min: bar.summary.min,
+        max: bar.summary.max,
+    });
+    Json(Chart { bars: bars.collect(), read })
+}
+
+async fn metrics(State(store): State<Shared>) -> Json<Vec<String>> {
+    Json(store.lock().unwrap().names())
+}
+
+async fn health(State(store): State<Shared>) -> Json<Health> {
+    Json(Health { status: "ok", metrics: store.lock().unwrap().names().len() })
 }

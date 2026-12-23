@@ -1,144 +1,120 @@
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+//! Run with: cargo bench
+//!
+//! The records have a key of 20 bytes and a value of 68, the pages 4,096 bytes.
+
+use std::fs::File;
+use std::io;
+use std::path::Path;
+
+use btree_kv::disk::Disk;
+use btree_kv::tree::Tree;
+use btree_kv::{v0, v1, v2, v3};
+use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
 use tempfile::TempDir;
 
-use btree_kv::{v0, v1, v2};
+const PAGE: usize = 4096;
+const RECORDS: u64 = 50_000;
 
-/// Benchmark: sequential inserts into the in-memory B+Tree (v0).
-/// Measures pure tree split/insert throughput with no I/O.
-fn bench_sequential_insert(c: &mut Criterion) {
-    let mut group = c.benchmark_group("btree-sequential-insert");
-    group.throughput(Throughput::Elements(1));
-
-    group.bench_function("v0-in-memory", |b| {
-        let mut tree = v0::BTree::new();
-        let mut counter = 0u64;
-        b.iter(|| {
-            let key = format!("key:{:016}", counter);
-            let val = format!("val:{:064}", counter);
-            tree.insert(black_box(key.into_bytes()), black_box(val.into_bytes()));
-            counter += 1;
-        });
-    });
-
-    group.finish();
+/// Key and value number `i`. The keys come in a mixed order, so that the inserts
+/// go to all parts of the tree and not only to its right end.
+fn record(i: u64) -> (Vec<u8>, Vec<u8>) {
+    let mixed = i.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (format!("key:{mixed:016x}").into_bytes(), format!("val:{i:064}").into_bytes())
 }
 
-/// Benchmark: random gets against the in-memory B+Tree (v0).
-/// Pre-populates 10k keys, then measures lookup throughput.
-fn bench_random_get(c: &mut Criterion) {
-    let n = 10_000u64;
-    let mut group = c.benchmark_group("btree-random-get");
+/// v0 waits for nothing. v1 waits for the disk once for each insert, v2 and v3 twice.
+fn insert(c: &mut Criterion) {
+    let dir = TempDir::new().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let trees: [(&str, Box<dyn Tree>); 4] = [
+        ("v0-memory", Box::new(v0::BTree::new(PAGE))),
+        ("v1-file", Box::new(v1::BTree::open(&path("v1.db"), PAGE).unwrap())),
+        ("v2-log", Box::new(v2::BTree::open(&path("v2.db"), PAGE).unwrap())),
+        ("v3-free-pages", Box::new(v3::BTree::open(&path("v3.db"), PAGE).unwrap())),
+    ];
+    let mut group = c.benchmark_group("btree-insert");
     group.throughput(Throughput::Elements(1));
-
-    group.bench_function("v0-in-memory", |b| {
-        let mut tree = v0::BTree::new();
-        for i in 0..n {
-            let key = format!("key:{:016}", i);
-            let val = format!("val:{:064}", i);
-            tree.insert(key.into_bytes(), val.into_bytes());
-        }
-        let mut i = 0u64;
-        b.iter(|| {
-            let key = format!("key:{:016}", i % n);
-            let _ = tree.get(black_box(key.as_bytes()));
-            i += 1;
-        });
-    });
-
-    group.finish();
-}
-
-/// Benchmark: range scan of 100 consecutive keys (v1 page-cached).
-/// Measures the leaf-list traversal — the O(end - start) range scan.
-fn bench_range_scan(c: &mut Criterion) {
-    let n = 1_000u64;
-    let mut group = c.benchmark_group("btree-range-scan");
-    group.throughput(Throughput::Elements(100)); // 100 keys per range
-
-    group.bench_with_input(
-        BenchmarkId::new("v1-page-cached-100keys", n),
-        &n,
-        |b, &count| {
-            let dir = TempDir::new().unwrap();
-            let path = dir.path().join("btree.db");
-            let mut tree = v1::BTree::open(&path).unwrap();
-            for i in 0..count {
-                let key = format!("key:{:016}", i);
-                let val = format!("val:{:032}", i);
-                tree.insert(key.into_bytes(), val.into_bytes()).unwrap();
-            }
-            let mut i = 0u64;
+    for (name, mut tree) in trees {
+        let mut i = 0;
+        group.bench_function(name, |b| {
             b.iter(|| {
-                let start = format!("key:{:016}", (i * 100) % (count.saturating_sub(100)));
-                let end   = format!("key:{:016}", (i * 100) % (count.saturating_sub(100)) + 99);
-                let _ = tree.range(black_box(start.as_bytes()), black_box(end.as_bytes())).unwrap();
+                let (key, value) = record(i);
+                tree.insert(black_box(&key), black_box(&value)).unwrap();
                 i += 1;
-            });
-        },
-    );
-
-    group.finish();
-}
-
-/// Benchmark: inserts with WAL overhead (v2).
-fn bench_insert_with_wal(c: &mut Criterion) {
-    let mut group = c.benchmark_group("btree-insert-wal");
-    group.throughput(Throughput::Elements(1));
-
-    group.bench_function("v2-wal-protected", |b| {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("btree.db");
-        let mut tree = v2::BTree::open(&path).unwrap();
-        let mut counter = 0u64;
-        b.iter(|| {
-            let key = format!("key:{:016}", counter);
-            let val = format!("val:{:064}", counter);
-            tree.insert(black_box(key.into_bytes()), black_box(val.into_bytes())).unwrap();
-            counter += 1;
+            })
         });
-    });
-
+    }
     group.finish();
 }
 
-/// Benchmark: mixed 80% read / 20% write workload (v0 in-memory).
-fn bench_mixed_workload(c: &mut Criterion) {
-    let n = 10_000u64;
-    let mut group = c.benchmark_group("btree-mixed-80-20");
+/// A file that does not wait for the disk, only to fill a tree quickly.
+struct NoSync(File);
+
+impl Disk for NoSync {
+    fn size(&self) -> io::Result<u64> {
+        self.0.size()
+    }
+    fn read_at(&self, at: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.0.read_at(at, bytes)
+    }
+    fn write_at(&mut self, at: u64, bytes: &[u8]) -> io::Result<()> {
+        self.0.write_at(at, bytes)
+    }
+    fn set_size(&mut self, size: u64) -> io::Result<()> {
+        self.0.set_size(size)
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn filled(path: &Path) -> [(&'static str, Box<dyn Tree>); 2] {
+    let file = File::options().read(true).write(true).create(true).truncate(true).open(path).unwrap();
+    let mut memory = v0::BTree::new(PAGE);
+    let mut on_disk = v1::BTree::on(Box::new(NoSync(file)), PAGE).unwrap();
+    for (key, value) in (0..RECORDS).map(record) {
+        memory.insert(&key, &value).unwrap();
+        on_disk.insert(&key, &value).unwrap();
+    }
+    [("v0-memory", Box::new(memory)), ("v1-file", Box::new(on_disk))]
+}
+
+/// The file was just written, so the operating system still has all of it in
+/// memory. These are numbers for a warm cache, not for reads from the disk.
+fn read(c: &mut Criterion) {
+    let dir = TempDir::new().unwrap();
+    let trees = filled(&dir.path().join("tree.db"));
+
+    let mut group = c.benchmark_group("btree-get");
     group.throughput(Throughput::Elements(1));
-
-    group.bench_function("v0-in-memory", |b| {
-        let mut tree = v0::BTree::new();
-        for i in 0..n {
-            let key = format!("key:{:016}", i);
-            let val = format!("val:{:064}", i);
-            tree.insert(key.into_bytes(), val.into_bytes());
-        }
-        let mut counter = n;
-        b.iter(|| {
-            if counter % 5 == 0 {
-                // 20% writes
-                let key = format!("key:{:016}", counter);
-                let val = format!("val:{:064}", counter);
-                tree.insert(black_box(key.into_bytes()), black_box(val.into_bytes()));
-            } else {
-                // 80% reads
-                let key = format!("key:{:016}", counter % n);
-                let _ = tree.get(black_box(key.as_bytes()));
-            }
-            counter += 1;
+    for (name, tree) in &trees {
+        let mut i = 0;
+        group.bench_function(*name, |b| {
+            b.iter(|| {
+                let (key, _) = record(i * 7919 % RECORDS);
+                assert!(tree.get(black_box(&key)).unwrap().is_some());
+                i += 1;
+            })
         });
-    });
+    }
+    group.finish();
 
+    // 1/500 of all possible keys: about 100 records.
+    let mut group = c.benchmark_group("btree-range-100-records");
+    for (name, tree) in &trees {
+        let mut i = 0;
+        group.bench_function(*name, |b| {
+            b.iter(|| {
+                let from = u64::MAX / 500 * (i % 499);
+                let to = from + u64::MAX / 500;
+                let (from, to) = (format!("key:{from:016x}"), format!("key:{to:016x}"));
+                i += 1;
+                tree.range(black_box(from.as_bytes()), black_box(to.as_bytes())).unwrap()
+            })
+        });
+    }
     group.finish();
 }
 
-criterion_group!(
-    benches,
-    bench_sequential_insert,
-    bench_random_get,
-    bench_range_scan,
-    bench_insert_with_wal,
-    bench_mixed_workload,
-);
+criterion_group!(benches, insert, read);
 criterion_main!(benches);

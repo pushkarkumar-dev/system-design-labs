@@ -1,112 +1,72 @@
 package dev.pushkar.raft;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.boot.CommandLineRunner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.context.annotation.Bean;
 
 import java.time.Duration;
-import java.util.List;
-import java.util.Map;
 
 /**
- * Demonstration application: connects to a running 3-node Raft cluster,
- * submits 100 SET commands through the Java client, then verifies all nodes
- * have identical state.
+ * Writes to a cluster while its leader falls over, and then counts what is left.
  *
- * <p>Before running, start the Go cluster:
+ * <p>Start the cluster first, in {@code labs/raft}:
  * <pre>
- *   cd labs/raft
- *   go run ./cmd/server --nodes=3 --base-port=8080
+ *   go run ./cmd/server --nodes 3 --base-port 8080
  * </pre>
- *
- * <p>Then run this application:
+ * Then this, in {@code labs/raft/java-integration}:
  * <pre>
- *   cd labs/raft/java-integration
  *   mvn spring-boot:run
  * </pre>
  */
 @SpringBootApplication
-public class RaftDemoApplication implements CommandLineRunner {
-
-    private static final Logger log = LoggerFactory.getLogger(RaftDemoApplication.class);
-
-    private final RaftClusterService cluster;
-    private final List<RaftClient> clients;
-
-    public RaftDemoApplication(RaftClusterService cluster, List<RaftClient> clients) {
-        this.cluster = cluster;
-        this.clients = clients;
-    }
+public class RaftDemoApplication {
 
     public static void main(String[] args) {
-        SpringApplication.run(RaftDemoApplication.class, args);
+        System.exit(SpringApplication.exit(SpringApplication.run(RaftDemoApplication.class, args)));
     }
 
-    @Override
-    public void run(String... args) throws Exception {
-        System.out.println("\n=== Raft Java Client Demo ===\n");
+    @Bean
+    CommandLineRunner demo(RaftClusterService cluster) {
+        return args -> {
+            RaftClient leader = cluster.waitForLeader(Duration.ofSeconds(5));
+            System.out.println("The leader is " + leader.baseUrl());
 
-        // 1. Wait for leader election.
-        System.out.print("Waiting for leader election... ");
-        String leaderUrl = cluster.waitForLeader(Duration.ofSeconds(5));
-        System.out.println("leader at " + leaderUrl);
+            int confirmed = write(cluster, 1, 50);
+            System.out.println("The leader is switched off now.");
+            leader.stop();
+            confirmed += write(cluster, 51, 100);
+            leader.start();
+            System.out.println("Confirmed commands: " + confirmed);
 
-        // 2. Submit 100 SET commands.
-        System.out.println("Submitting 100 SET commands through Java client...");
-        int successCount = 0;
-        for (int i = 0; i < 100; i++) {
-            try {
-                cluster.execute(String.format("SET key%d value%d", i, i));
-                successCount++;
-            } catch (Exception e) {
-                log.warn("Command {} failed: {}", i, e.getMessage());
-            }
-        }
-        System.out.printf("  %d / 100 commands accepted%n%n", successCount);
-
-        // Give the cluster time to replicate.
-        Thread.sleep(500);
-
-        // 3. Verify all nodes have an identical commit index.
-        System.out.println("Verifying consistency across all nodes:");
-        int maxCommit = 0;
-        for (RaftClient client : clients) {
-            try {
-                RaftClient.NodeState state = client.getState();
-                System.out.printf("  node %d  state=%-10s  term=%d  commitIndex=%d%n",
-                        state.id(), state.state(), state.term(), state.commitIndex());
-                maxCommit = Math.max(maxCommit, state.commitIndex());
-            } catch (Exception e) {
-                System.out.printf("  node @ %s  UNREACHABLE%n", client.baseUrl());
-            }
-        }
-
-        boolean consistent = clients.stream().allMatch(c -> {
-            try {
-                return c.getState().commitIndex() == maxCommit;
-            } catch (Exception e) {
-                return false;
-            }
-        });
-        System.out.printf("%nConsistency check: %s%n", consistent ? "PASS" : "FAIL");
-
-        // 4. Print the first few log entries from the leader.
-        System.out.println("\nFirst 5 log entries from leader:");
-        try {
-            cluster.findLeader().ifPresent(leader -> {
-                List<RaftClient.LogEntry> entries = leader.getLog();
-                entries.stream().limit(5).forEach(e ->
-                        System.out.printf("  [term=%d] %s%n", e.term(), e.command()));
-                if (entries.size() > 5) {
-                    System.out.printf("  ... and %d more%n", entries.size() - 5);
+            int there = 0;
+            for (int i = 1; i <= 100; i++) {
+                if (("value" + i).equals(cluster.execute("GET key" + i).value())) {
+                    there++;
                 }
-            });
-        } catch (Exception e) {
-            log.warn("Could not read log: {}", e.getMessage());
-        }
+            }
+            System.out.println("Still there:        " + there);
 
-        System.out.println("\nDemo complete.");
+            Thread.sleep(500); // the old leader catches up
+            for (RaftClient node : cluster.nodes()) {
+                RaftClient.NodeState s = node.getState();
+                System.out.printf("node %d  %-9s term %d  safe up to %d%n", s.id(), s.state(), s.term(), s.commitIndex());
+            }
+        };
+    }
+
+    /** SET can be sent again when nobody knows how it ended: twice is as good as once. */
+    private static int write(RaftClusterService cluster, int from, int to) {
+        int confirmed = 0;
+        for (int i = from; i <= to; i++) {
+            String command = "SET key" + i + " value" + i;
+            try {
+                cluster.execute(command);
+            } catch (UnknownOutcomeException e) {
+                cluster.execute(command);
+            }
+            confirmed++;
+        }
+        return confirmed;
     }
 }

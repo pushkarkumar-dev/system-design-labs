@@ -9,16 +9,15 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.Mockito.*;
 
 /**
- * Unit tests for {@link BTreeService}.
- *
- * <p>Uses Mockito to stub {@link BTreeClient} so no Rust server is required.
- * Tests verify the write-through caching behavior — the critical correctness
- * property: cache must never serve stale data after a put or delete.
+ * The cache in {@link BTreeService}, with a mocked client. The one thing that
+ * matters: after a put or a delete, no read gives the old value.
  */
 @ExtendWith(MockitoExtension.class)
 class BTreeServiceTest {
@@ -49,8 +48,6 @@ class BTreeServiceTest {
     void put_populates_cache_so_get_avoids_http() {
         service.put("cached-key", "cached-value");
 
-        // Even if the client would return a different value, cache wins
-        when(client.get(any())).thenReturn(Optional.of("wrong-value"));
         var result = service.get("cached-key");
 
         assertThat(result).contains("cached-value");
@@ -150,13 +147,13 @@ class BTreeServiceTest {
 
     @Test
     void health_up_when_client_responds() {
-        var status = new BTreeClient.HealthStatus("ok", "v2");
+        var status = new BTreeClient.HealthStatus("ok", "v3");
         when(client.health()).thenReturn(status);
 
         var health = service.health();
         assertThat(health.getStatus().getCode()).isEqualTo("UP");
-        assertThat(health.getDetails()).containsKey("engine");
-        assertThat(health.getDetails()).containsKey("cacheHitRate");
+        assertThat(health.getDetails()).containsEntry("engine", "v3");
+        assertThat(health.getDetails()).containsEntry("readsFromCache", "0 of 0");
     }
 
     @Test
@@ -170,11 +167,68 @@ class BTreeServiceTest {
     // ── cache stats ───────────────────────────────────────────────────────────
 
     @Test
-    void cache_hit_rate_increases_after_cache_hits() {
+    void cache_hits_are_counted() {
         when(client.get("k")).thenReturn(Optional.of("v"));
+        assertThat(service.cacheHits()).isEqualTo("0 of 0"); // Caffeine's own hit rate says 100% here
         service.get("k"); // miss
         service.get("k"); // hit
 
-        assertThat(service.cacheHitRate()).isGreaterThan(0.0);
+        assertThat(service.cacheHits()).isEqualTo("1 of 2");
+    }
+
+    // ── two threads, and errors ───────────────────────────────────────────────
+
+    /**
+     * Before: delete() emptied the cache first and called the server second. A read
+     * in between put the old value back, and it stayed there for ten minutes.
+     */
+    @Test
+    void a_read_during_a_delete_does_not_bring_the_old_value_back() throws InterruptedException {
+        var onServer = new AtomicReference<>("old");
+        when(client.get("k")).thenAnswer(call -> Optional.ofNullable(onServer.get()));
+        var reader = new Thread(() -> service.get("k"));
+        doAnswer(call -> {
+            reader.start();
+            waitUntilItIsDoneOrStuck(reader);
+            onServer.set(null);
+            return null;
+        }).when(client).delete("k");
+
+        service.delete("k");
+        reader.join();
+
+        assertThat(service.get("k")).isEmpty();
+    }
+
+    /** Before: a slow read could overwrite the value of a put that came after it. */
+    @Test
+    void a_slow_read_does_not_bring_the_old_value_back() throws InterruptedException {
+        var writer = new Thread(() -> service.put("k", "new"));
+        when(client.get("k")).thenAnswer(call -> {
+            writer.start(); // the server has answered, and the answer is on its way
+            waitUntilItIsDoneOrStuck(writer);
+            return Optional.of("old");
+        });
+
+        service.get("k");
+        writer.join();
+
+        assertThat(service.get("k")).contains("new");
+    }
+
+    @Test
+    void after_a_failed_write_the_server_is_asked_again() {
+        service.put("k", "old");
+        doThrow(new RuntimeException("the answer got lost")).when(client).put("k", "new");
+        assertThatThrownBy(() -> service.put("k", "new")).hasMessage("the answer got lost");
+
+        when(client.get("k")).thenReturn(Optional.of("new")); // it had arrived
+        assertThat(service.get("k")).contains("new");
+    }
+
+    private static void waitUntilItIsDoneOrStuck(Thread thread) {
+        while (thread.getState() == Thread.State.RUNNABLE) {
+            Thread.onSpinWait();
+        }
     }
 }

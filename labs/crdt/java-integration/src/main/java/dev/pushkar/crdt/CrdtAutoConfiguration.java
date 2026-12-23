@@ -1,23 +1,29 @@
 package dev.pushkar.crdt;
 
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
 
 /**
- * Spring auto-configuration for the CRDT demo integration.
+ * Gives the application a {@link ShoppingList} of its own and a {@link ListClient} to sync it.
  *
- * <p>Wires {@link CrdtProperties} and {@link CrdtClient} into the application context.
- * In a real Spring Boot auto-configuration this would live in
+ * <p>Spring Boot finds this class through the file
  * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}.
- * Here it is a plain {@code @Configuration} for simplicity.
  */
-@Configuration
+@AutoConfiguration
 @EnableConfigurationProperties(CrdtProperties.class)
 public class CrdtAutoConfiguration {
 
     @Bean
-    public CrdtClient crdtClient(CrdtProperties props) {
-        return new CrdtClient(props.baseUrl());
+    @ConditionalOnMissingBean
+    public ShoppingList shoppingList(CrdtProperties props) {
+        return new ShoppingList(props.phone());
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public ListClient listClient(CrdtProperties props) {
+        return new ListClient(props.baseUrl());
     }
 }

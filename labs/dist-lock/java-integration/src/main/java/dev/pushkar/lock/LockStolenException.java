@@ -1,23 +1,12 @@
 package dev.pushkar.lock;
 
 /**
- * Thrown when the aspect detects that the distributed lock was stolen —
- * i.e., the storage server rejected a write because the fencing token is stale.
- *
- * <p>This exception wraps the underlying cause and provides the resource name
- * and the stale token for diagnostic logging.
+ * The database has turned away an old token: the lock ran out, and somebody else has had it.
+ * What this worker has read is out of date. It has to start again from the beginning.
  */
 public class LockStolenException extends RuntimeException {
 
-    private final String resource;
-    private final long token;
-
-    public LockStolenException(String resource, long token, Throwable cause) {
-        super(String.format("Lock stolen: resource=%s token=%d — fencing token rejected by storage", resource, token), cause);
-        this.resource = resource;
-        this.token = token;
+    public LockStolenException(String key, long token, Throwable cause) {
+        super("token " + token + " for " + key + " is too old", cause);
     }
-
-    public String getResource() { return resource; }
-    public long getToken() { return token; }
 }

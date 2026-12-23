@@ -1,348 +1,365 @@
-// Tests for the SWIM gossip protocol implementation.
-//
-// Test categories:
-//
-//  1. v0 dissemination: a key-value gossip reaches all N nodes within 3 seconds
-//     (10-node cluster, fanout=3).
-//
-//  2. v1 failure detection: a stopped node is detected within 5 probe cycles
-//     (~5 seconds with ProbeInterval=1s).
-//
-//  3. v1 false positive rate: with simulated 10% packet loss the indirect probe
-//     keeps false positives well below 5%.
-//
-//  4. v2 incarnation: a revived node (same addr, bumped incarnation) overrides
-//     a stale Dead announcement.
-package swim_test
+package swim
 
 import (
+	"encoding/json"
 	"fmt"
-	"net"
+	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
-
-	"dev.pushkar/gossip/pkg/swim"
 )
 
-// findFreePorts returns n available UDP ports on loopback.
-func findFreePorts(t *testing.T, n int) []string {
+var versions = []string{"v0", "v1", "v2", "v3"}
+
+// cluster starts some nodes and waits until everybody knows everybody.
+func cluster(t *testing.T, version string, size int, seed uint64) *Sim {
 	t.Helper()
-	addrs := make([]string, 0, n)
-	conns := make([]*net.UDPConn, 0, n)
-	for i := 0; i < n; i++ {
-		conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-		if err != nil {
-			t.Fatalf("find free port: %v", err)
-		}
-		addrs = append(addrs, conn.LocalAddr().String())
-		conns = append(conns, conn)
+	s := NewSim(version, size, seed)
+	if _, ok := s.RunUntil(30*time.Second, s.AllRight); !ok {
+		t.Fatalf("%s, seed %d: after 30 seconds not everybody knows everybody", version, seed)
 	}
-	// Release ports before handing them to the nodes.
-	for _, c := range conns {
-		c.Close()
-	}
-	return addrs
+	return s
 }
 
-// ── Test 1: v0 dissemination ─────────────────────────────────────────────────
-
-// TestDisseminationReachesAllNodes verifies that gossip from a single seed
-// reaches all 10 nodes within 3 seconds (fanout=3, interval=500ms).
-//
-// Expected: ~4-6 gossip rounds = 2-3 seconds. Hard deadline = 3s.
-func TestDisseminationReachesAllNodes(t *testing.T) {
-	const nodeCount = 10
-	addrs := findFreePorts(t, nodeCount)
-
-	nodes := make([]*swim.GossipNode, nodeCount)
-	var err error
-	for i := 0; i < nodeCount; i++ {
-		nodes[i], err = swim.NewGossipNode(addrs[i])
-		if err != nil {
-			t.Fatalf("create node %d: %v", i, err)
-		}
+// waitFor lets time pass until all others have a node on their list like this.
+func waitFor(t *testing.T, s *Sim, limit time.Duration, about string, status Status) time.Duration {
+	t.Helper()
+	others := len(s.running())
+	if s.nodes[about].up {
+		others--
 	}
-
-	// Bootstrap: node 0 knows all others; all others know node 0 (seed topology).
-	for i := 1; i < nodeCount; i++ {
-		nodes[0].Join(addrs[i])
-		nodes[i].Join(addrs[0])
+	took, ok := s.RunUntil(limit, func() bool { return s.Count(about, status) == others })
+	if !ok {
+		t.Fatalf("%s: after %v only %d of %d nodes have %s as %s",
+			s.version, limit, s.Count(about, status), others, about, status)
 	}
-
-	for _, n := range nodes {
-		n.Start()
-	}
-	t.Cleanup(func() {
-		for _, n := range nodes {
-			n.Stop()
-		}
-	})
-
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		allSeen := true
-		for _, n := range nodes {
-			members := n.Members()
-			if len(members) < nodeCount {
-				allSeen = false
-				break
-			}
-		}
-		if allSeen {
-			t.Logf("all %d nodes have full membership view", nodeCount)
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	// Report coverage at deadline.
-	for i, n := range nodes {
-		t.Logf("node %d (%s): %d/%d members", i, addrs[i], len(n.Members()), nodeCount)
-	}
-	t.Fatalf("dissemination did not reach all nodes within 3 seconds")
+	return took
 }
 
-// ── Test 2: SWIM failure detection ───────────────────────────────────────────
-
-// TestDeadNodeDetectedWithinProbeCycles verifies that a stopped node
-// is detected as Dead within 5 probe cycles.
-func TestDeadNodeDetectedWithinProbeCycles(t *testing.T) {
-	const nodeCount = 5
-	addrs := findFreePorts(t, nodeCount)
-
-	nodes := make([]*swim.SWIMNode, nodeCount)
-	var err error
-	for i := 0; i < nodeCount; i++ {
-		nodes[i], err = swim.NewSWIMNode(addrs[i])
-		if err != nil {
-			t.Fatalf("create SWIM node %d: %v", i, err)
+func TestEverybodyKnowsEverybody(t *testing.T) {
+	for _, version := range versions {
+		for seed := range uint64(5) {
+			s := cluster(t, version, 12, seed)
+			waitFor(t, s, 15*time.Second, s.Add(), Alive) // one more
 		}
 	}
+}
 
-	// Fully connected bootstrap.
-	for i := 0; i < nodeCount; i++ {
-		for j := 0; j < nodeCount; j++ {
-			if i != j {
-				nodes[i].Join(addrs[j])
+// ── v0 ──────────────────────────────────────────────────────────────────────
+
+func TestV0ADeadNodeStaysOnTheLists(t *testing.T) {
+	s := cluster(t, "v0", 8, 1)
+	dead := s.Addrs()[3]
+	s.Crash(dead)
+	s.Run(10 * time.Minute)
+	if n := s.Count(dead, Alive); n != 7 {
+		t.Errorf("v0 cannot find a dead node, but only %d of 7 still have it", n)
+	}
+}
+
+// ── v1 ──────────────────────────────────────────────────────────────────────
+
+func TestADeadNodeIsFound(t *testing.T) {
+	for _, version := range versions[1:] {
+		for seed := range uint64(5) {
+			s := cluster(t, version, 8, seed)
+			dead := s.Addrs()[3]
+			s.Crash(dead)
+			took := waitFor(t, s, 40*time.Second, dead, Dead)
+			if version != "v1" && took < SuspectTime {
+				t.Errorf("%s: dead after %v, but a suspect has %v to object", version, took, SuspectTime)
 			}
 		}
 	}
+}
 
-	for _, n := range nodes {
-		n.Start()
-	}
-	t.Cleanup(func() {
-		for i := 1; i < nodeCount; i++ { // node 0 is already stopped below
-			nodes[i].Stop()
+// In a big cluster more nodes ask, so somebody notices a dead node just as fast.
+func TestABigClusterIsNotSlower(t *testing.T) {
+	mean := func(size int) time.Duration {
+		var sum time.Duration
+		for seed := range uint64(20) {
+			s := cluster(t, "v1", size, seed)
+			dead := s.Addrs()[size/2]
+			s.Crash(dead)
+			took, _ := s.RunUntil(time.Minute, func() bool { return s.Count(dead, Dead) > 0 })
+			sum += took
 		}
-	})
+		return sum / 20
+	}
+	small, big := mean(5), mean(40)
+	if big > small+time.Second {
+		t.Errorf("the first one notices after %v with 5 nodes and after %v with 40", small, big)
+	}
+}
 
-	// Let cluster stabilize.
-	time.Sleep(1500 * time.Millisecond)
+// Only the line between two nodes is broken. The helpers can still reach both.
+func TestOneBrokenLineDoesNoHarm(t *testing.T) {
+	for _, version := range versions[1:] {
+		s := cluster(t, version, 8, 1)
+		a, b := s.Addrs()[2], s.Addrs()[5]
+		s.Reach = func(from, to string) bool {
+			return !(from == a && to == b || from == b && to == a)
+		}
+		s.RunUntil(5*time.Minute, func() bool { return !s.AllRight() })
+		if !s.AllRight() {
+			t.Errorf("%s: %d lists have %s as gone, %d have %s", version,
+				s.Count(a, Suspect)+s.Count(a, Dead), a, s.Count(b, Suspect)+s.Count(b, Dead), b)
+		}
+	}
+}
 
-	// Stop node 0 (simulates crash).
-	nodes[0].Stop()
-	t.Logf("node 0 (%s) stopped — waiting for detection", addrs[0])
+func TestV1APauseMeansDeadForEver(t *testing.T) {
+	s := cluster(t, "v1", 8, 1)
+	slow := s.Addrs()[3]
+	s.Pause(slow)
+	waitFor(t, s, 30*time.Second, slow, Dead)
+	s.Resume(slow)
+	s.Run(10 * time.Minute)
+	if n := s.Count(slow, Dead); n != 7 {
+		t.Errorf("v1 has no way back, but only %d of 7 have the node as dead", n)
+	}
+}
 
-	// 5 probe cycles × 1s interval + buffer = 7 seconds deadline.
-	deadline := time.Now().Add(7 * time.Second)
-	for time.Now().Before(deadline) {
-		detected := 0
-		for i := 1; i < nodeCount; i++ {
-			members := nodes[i].Members()
-			if m, ok := members[addrs[0]]; ok {
-				if m.Status == swim.StatusDead {
-					detected++
+// ── v2 and v3 ───────────────────────────────────────────────────────────────
+
+func TestASuspectObjects(t *testing.T) {
+	for _, version := range versions[2:] {
+		for seed := range uint64(10) {
+			s := cluster(t, version, 8, seed)
+			slow := s.Addrs()[3]
+			s.Pause(slow)
+			s.RunUntil(30*time.Second, func() bool { return s.Count(slow, Suspect) > 0 })
+			s.Run(time.Second)
+			s.Resume(slow)
+			s.RunUntil(20*time.Second, func() bool {
+				if s.Count(slow, Dead) > 0 {
+					t.Fatalf("%s, seed %d: dead, although it was away for a moment only", version, seed)
 				}
+				return false
+			})
+			if s.Count(slow, Alive) != 7 {
+				t.Errorf("%s, seed %d: not everybody has it as alive again", version, seed)
 			}
-		}
-		if detected >= nodeCount/2+1 {
-			t.Logf("node 0 declared Dead by majority (%d/%d nodes)", detected, nodeCount-1)
-			return
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-
-	for i := 1; i < nodeCount; i++ {
-		if m, ok := nodes[i].Members()[addrs[0]]; ok {
-			t.Logf("node %d sees node 0 as: %s", i, m.Status)
-		}
-	}
-	t.Fatalf("dead node was not detected within 5 probe cycles")
-}
-
-// ── Test 3: Incarnation numbers handle revived nodes ─────────────────────────
-
-// TestIncarnationNumberHandlesRevivedNode verifies that a node that re-joins
-// with a higher incarnation number overrides a stale Dead announcement.
-func TestIncarnationNumberHandlesRevivedNode(t *testing.T) {
-	const nodeCount = 3
-	addrs := findFreePorts(t, nodeCount)
-
-	node1, err := swim.NewPiggybackNode(addrs[0])
-	if err != nil {
-		t.Fatalf("create node 0: %v", err)
-	}
-	node2, err := swim.NewPiggybackNode(addrs[1])
-	if err != nil {
-		t.Fatalf("create node 1: %v", err)
-	}
-
-	// Two-node cluster: 0 and 1.
-	node1.Join(addrs[1])
-	node2.Join(addrs[0])
-
-	node1.Start()
-	node2.Start()
-	t.Cleanup(func() {
-		node1.Stop()
-		node2.Stop()
-	})
-
-	// Let them discover each other.
-	time.Sleep(1500 * time.Millisecond)
-
-	members1 := node1.Members()
-	if _, ok := members1[addrs[1]]; !ok {
-		t.Fatalf("node 0 does not know node 1 after bootstrap")
-	}
-
-	// Directly inject a Dead event for node 1 into node 0's membership.
-	// (In production this arrives via gossip; we inject it directly for test speed.)
-	node1.InjectDead(addrs[1])
-
-	// Verify node 1 is seen as Dead by node 0.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if m, ok := node1.Members()[addrs[1]]; ok && m.Status == swim.StatusDead {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-
-	m, ok := node1.Members()[addrs[1]]
-	if !ok || m.Status != swim.StatusDead {
-		t.Fatalf("expected node 1 to be Dead in node 0's view, got: %v", m)
-	}
-
-	// Node 1 is still running — it will hear the Suspect/Dead rumor and refute
-	// it by bumping its incarnation. After a gossip round, node 0 should see
-	// node 1 as Alive again.
-	deadline = time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if m, ok := node1.Members()[addrs[1]]; ok && m.Status == swim.StatusAlive {
-			t.Logf("node 1 refuted Dead with incarnation=%d — now Alive in node 0's view", m.Incarnation)
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	t.Fatalf("node 1 did not refute Dead status within deadline")
-}
-
-// ── Test 4: Gossip round count grows monotonically ───────────────────────────
-
-// TestGossipRoundCountGrows verifies the stats counter increments each gossip interval.
-func TestGossipRoundCountGrows(t *testing.T) {
-	addrs := findFreePorts(t, 2)
-
-	n0, err := swim.NewGossipNode(addrs[0])
-	if err != nil {
-		t.Fatalf("create node: %v", err)
-	}
-	n0.Join(addrs[1])
-
-	n1, err := swim.NewGossipNode(addrs[1])
-	if err != nil {
-		t.Fatalf("create peer: %v", err)
-	}
-	n1.Join(addrs[0])
-
-	n0.Start()
-	n1.Start()
-	t.Cleanup(func() {
-		n0.Stop()
-		n1.Stop()
-	})
-
-	// Wait at least 3 gossip intervals.
-	time.Sleep(1800 * time.Millisecond)
-
-	rounds, messages := n0.Stats()
-	t.Logf("node 0 stats: rounds=%d, messages=%d", rounds, messages)
-
-	if rounds < 2 {
-		t.Errorf("expected at least 2 gossip rounds in 1.8s, got %d", rounds)
-	}
-	if messages < rounds {
-		t.Errorf("expected messages >= rounds, got messages=%d rounds=%d", messages, rounds)
-	}
-}
-
-// ── Test 5: Piggyback event decay ─────────────────────────────────────────────
-
-// TestPiggybackEventDecay verifies that an event is not propagated indefinitely:
-// after log2(N)+2 transmissions it should be removed from the queue.
-func TestPiggybackEventDecay(t *testing.T) {
-	addrs := findFreePorts(t, 4)
-
-	nodes := make([]*swim.PiggybackNode, 4)
-	var err error
-	for i := 0; i < 4; i++ {
-		nodes[i], err = swim.NewPiggybackNode(addrs[i])
-		if err != nil {
-			t.Fatalf("create node %d: %v", i, err)
-		}
-	}
-
-	// Fully connected.
-	for i := 0; i < 4; i++ {
-		for j := 0; j < 4; j++ {
-			if i != j {
-				nodes[i].Join(addrs[j])
+			if self, _ := s.Says(slow, slow); self.Incarnation == 0 {
+				t.Errorf("%s, seed %d: it did not object", version, seed)
 			}
 		}
 	}
-
-	for _, n := range nodes {
-		n.Start()
-	}
-	t.Cleanup(func() {
-		for _, n := range nodes {
-			n.Stop()
-		}
-	})
-
-	time.Sleep(2 * time.Second)
-
-	// All nodes should have seen each other.
-	for i, n := range nodes {
-		members := n.Members()
-		if len(members) < 4 {
-			t.Errorf("node %d only knows %d members after 2s", i, len(members))
-		}
-	}
-	t.Logf("4-node cluster with piggybacking: all members visible after 2s")
 }
 
-// ── Test 6: Stats endpoint format ─────────────────────────────────────────────
-
-// TestNodeStatsFormat verifies that Stats() returns consistent values.
-func TestNodeStatsFormat(t *testing.T) {
-	addrs := findFreePorts(t, 1)
-	n, err := swim.NewGossipNode(addrs[0])
-	if err != nil {
-		t.Fatalf("create node: %v", err)
+// A node was away for so long that everybody has it as dead, and nobody talks
+// about it any more. It still has to find its way back.
+func TestALongPause(t *testing.T) {
+	for _, version := range versions[2:] {
+		for seed := range uint64(5) {
+			s := cluster(t, version, 8, seed)
+			slow := s.Addrs()[3]
+			s.Pause(slow)
+			s.Run(2 * time.Minute)
+			if n := s.Count(slow, Dead); n != 7 {
+				t.Fatalf("%s, seed %d: only %d of 7 have it as dead", version, seed, n)
+			}
+			s.Resume(slow)
+			if _, ok := s.RunUntil(30*time.Second, s.AllRight); !ok {
+				t.Errorf("%s, seed %d: it is back, but not on all lists", version, seed)
+			}
+		}
 	}
-	n.Start()
-	t.Cleanup(n.Stop)
+}
 
-	time.Sleep(600 * time.Millisecond)
-
-	rounds, messages := n.Stats()
-	// Solo node sends gossip rounds but has no peers to message.
-	if rounds < 1 {
-		t.Errorf("expected at least 1 round, got %d", rounds)
+// A node crashes and starts again with an empty memory. It does not know that the
+// others have called it dead, and not which number it had.
+func TestARestartedNodeIsWelcome(t *testing.T) {
+	for _, version := range versions[2:] {
+		for seed := range uint64(5) {
+			s := cluster(t, version, 8, seed)
+			node := s.Addrs()[3]
+			for range 3 { // three times, so its number is higher than 0 and 1
+				s.Crash(node)
+				waitFor(t, s, 40*time.Second, node, Dead)
+				s.Restart(node)
+				waitFor(t, s, 30*time.Second, node, Alive)
+			}
+			if _, ok := s.RunUntil(30*time.Second, s.AllRight); !ok {
+				t.Errorf("%s, seed %d: the node itself does not know everybody", version, seed)
+			}
+		}
 	}
-	_ = messages
-	_ = fmt.Sprintf("rounds=%d messages=%d", rounds, messages)
+}
+
+// The network falls into two halves. Each calls the other one dead. When the
+// line works again, they have to find each other.
+func TestTwoHalvesFindEachOther(t *testing.T) {
+	for _, version := range versions[2:] {
+		for seed := range uint64(5) {
+			s := cluster(t, version, 8, seed)
+			left := s.Addrs()[:4]
+			s.Reach = func(from, to string) bool {
+				return slices.Contains(left, from) == slices.Contains(left, to)
+			}
+			s.Run(2 * time.Minute)
+			if n := s.Count(left[0], Dead); n != 4 {
+				t.Fatalf("%s, seed %d: %d of 4 have the other half as dead", version, seed, n)
+			}
+			s.Reach = nil
+			if _, ok := s.RunUntil(time.Minute, s.AllRight); !ok {
+				t.Errorf("%s, seed %d: the halves do not find each other", version, seed)
+			}
+		}
+	}
+}
+
+// Every tenth message gets lost. Nobody may be called dead for that.
+func TestLostMessages(t *testing.T) {
+	for _, version := range versions[2:] {
+		for seed := range uint64(5) {
+			s := cluster(t, version, 8, seed)
+			s.Loss = 0.1
+			s.RunUntil(5*time.Minute, func() bool {
+				for _, addr := range s.Addrs() {
+					if s.Count(addr, Dead) > 0 {
+						t.Fatalf("%s, seed %d: %s runs, but is dead on a list", version, seed, addr)
+					}
+				}
+				return false
+			})
+		}
+	}
+}
+
+// Which line wins, the old one or the new one?
+func TestV2WhichLineWins(t *testing.T) {
+	line := func(status Status, incarnation uint64) Member {
+		return Member{"cache.02:7946", status, incarnation}
+	}
+	for _, c := range []struct {
+		old, heard Member
+		wins       bool
+	}{
+		{line(Alive, 1), line(Alive, 1), false},
+		{line(Alive, 1), line(Suspect, 1), true},
+		{line(Suspect, 1), line(Alive, 1), false}, // an old list
+		{line(Suspect, 1), line(Suspect, 1), false},
+		{line(Suspect, 1), line(Alive, 2), true}, // it objects
+		{line(Suspect, 1), line(Dead, 1), true},
+		{line(Dead, 1), line(Suspect, 1), false},
+		{line(Dead, 1), line(Alive, 1), false},
+		{line(Dead, 1), line(Alive, 2), true},  // it is back
+		{line(Alive, 2), line(Dead, 1), false}, // an old rumour
+	} {
+		n := NewSuspectNode("cache.01:7946", func(string, Message) {}, rand.New(rand.NewPCG(1, 1)))
+		n.hear(time.Time{}, c.old)
+		if got := n.hear(time.Time{}, c.heard); got != c.wins {
+			t.Errorf("on the list %v, heard %v: wins %v, want %v", c.old, c.heard, got, c.wins)
+		}
+	}
+}
+
+// The five seconds of a suspect begin when we hear of it. Hearing it again must
+// not start them again, or nobody would ever be dead.
+func TestV2TheTimeOfASuspectRunsOnce(t *testing.T) {
+	n := NewSuspectNode("cache.01:7946", func(string, Message) {}, rand.New(rand.NewPCG(1, 1)))
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	suspect := Member{"cache.02:7946", Suspect, 0}
+	for range 49 {
+		n.Receive(now, Message{From: "cache.03:7946", Kind: "list", News: []Member{suspect}})
+		n.Tick(now)
+		now = now.Add(100 * time.Millisecond)
+	}
+	if m, _ := n.Member(suspect.Addr); m.Status != Suspect {
+		t.Fatalf("after 4.9 s it is %s", m.Status)
+	}
+	n.Tick(now.Add(100 * time.Millisecond))
+	if m, _ := n.Member(suspect.Addr); m.Status != Dead {
+		t.Errorf("after 5 s it is still %s", m.Status)
+	}
+}
+
+// ── v3 ──────────────────────────────────────────────────────────────────────
+
+// When nothing happens, nobody has news. And a message does not grow with the
+// cluster, as it does in v2.
+func TestV3MessagesStaySmall(t *testing.T) {
+	weigh := func(version string, size int) (perMessage, longest int) {
+		s := cluster(t, version, size, 1)
+		s.Run(20 * time.Second) // the news of the start die out
+		s.Weigh = true
+		sent := s.Sent
+		s.Run(10 * time.Second)
+		return s.Bytes / (s.Sent - sent), s.Longest
+	}
+	for _, size := range []int{10, 60} {
+		all, _ := weigh("v2", size)
+		news, longest := weigh("v3", size)
+		t.Logf("%d nodes: %d bytes for a message in v2, %d in v3, the longest %d", size, all, news, longest)
+		if longest > 1400 {
+			t.Errorf("%d nodes: a message has %d bytes and does not fit into a packet", size, longest)
+		}
+		if size == 60 && news*5 > all {
+			t.Errorf("%d nodes: %d bytes in v3, but want much less than the %d of v2", size, news, all)
+		}
+	}
+}
+
+func TestV3NewsAreForgotten(t *testing.T) {
+	s := cluster(t, "v3", 12, 1)
+	s.Crash(s.Addrs()[3])
+	s.Run(time.Minute)
+	for _, addr := range s.running() {
+		if n := s.nodes[addr].Node.(*PiggybackNode); len(n.rumors) > 0 {
+			t.Errorf("%s still has %d news, although nothing has happened for long", addr, len(n.rumors))
+		}
+	}
+}
+
+// ── What travels over the network ───────────────────────────────────────────
+
+func TestMessageAsJSON(t *testing.T) {
+	for want, m := range map[string]Message{
+		`{"kind":"ping","seq":7}`: {From: "x", Kind: "ping", Seq: 7},
+		`{"kind":"ask","seq":7,"target":"cache.03:7946"}`: {
+			Kind: "ask", Seq: 7, Target: "cache.03:7946",
+		},
+		`{"kind":"list","news":[{"addr":"cache.02:7946","status":"suspect","incarnation":3}]}`: {
+			Kind: "list", News: []Member{{"cache.02:7946", Suspect, 3}},
+		},
+	} {
+		got, err := json.Marshal(m)
+		if err != nil || string(got) != want {
+			t.Errorf("got  %s (%v)\nwant %s", got, err, want)
+		}
+		var back Message
+		if err := json.Unmarshal(got, &back); err != nil || fmt.Sprint(back.News) != fmt.Sprint(m.News) {
+			t.Errorf("%s comes back as %v (%v)", want, back, err)
+		}
+	}
+	var m Member
+	if json.Unmarshal([]byte(`{"addr":"a:1","status":"zombie"}`), &m) == nil {
+		t.Error("a zombie is no status")
+	}
+}
+
+func TestNoSuchVersion(t *testing.T) {
+	if _, err := New("v9", "a:1", nil, nil); err == nil {
+		t.Error("want an error")
+	}
+}
+
+// What a hundred servers send while nothing happens. The page shows these two
+// numbers.
+func TestWhatItCostsWhenNothingHappens(t *testing.T) {
+	for _, c := range []struct {
+		version  string
+		at, most int
+	}{{"v2", 33_000, 37_000}, {"v3", 700, 1300}} {
+		s := cluster(t, c.version, 100, 1)
+		s.Run(20 * time.Second)
+		s.Weigh = true
+		s.Run(10 * time.Second)
+		each := s.Bytes / 10 / 100
+		t.Logf("%s: %d bytes a second from every one of 100 servers", c.version, each)
+		if each < c.at || each > c.most {
+			t.Errorf("%s: %d bytes a second, the page says %d to %d", c.version, each, c.at, c.most)
+		}
+	}
 }

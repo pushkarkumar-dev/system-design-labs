@@ -1,0 +1,21 @@
+/* Which lines of the lab the page shows. The lines themselves are read from the Rust files when the site is built. */
+export const CODE = {
+  'v0-search': { file: 'src/v0.rs', after: 'pub fn search(', lines: ['let mut query = Query::new(query);', 'let mut hits = Vec::new();', 'let points = self.points.iter();', 'for (id, point) in points.enumerate() {', 'hits.push(query.measure(id, point));', '}', 'query.answer(closest(hits, k))'] },
+  distance: { file: 'src/lib.rs', after: 'pub fn distance(', lines: ['pub fn distance(a: &[f32], b: &[f32]) -> f32 {', 'a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()', '}'] },
+  'v1-centres': { file: 'src/v1.rs', after: 'pub fn centres(', lines: ['for _ in 0..ROUNDS {', 'let mut groups = vec![Vec::new(); count];', 'for point in points {', 'groups[nearest(&centres, point)].push(point);', '}', 'for (centre, group) in centres.iter_mut().zip(&groups) {', 'if !group.is_empty() {', '*centre = middle(group);', '}', '}'] },
+  'v1-near': { file: 'src/lib.rs', after: 'pub fn near(', lines: ['let mut hits = Vec::new();', 'for (cell, centre) in centres.iter().enumerate() {', 'hits.push(self.measure(cell, centre));', '}', 'closest(hits, open).iter().map(|hit| hit.id).collect()'] },
+  'v1-search': { file: 'src/v1.rs', after: 'pub fn search(', lines: ['for cell in query.near(&self.centres, open) {', 'for &id in &self.cells[cell] {', 'let point = &self.points[id];', 'hits.push(query.measure(id, point));', '}', '}', 'query.answer(closest(hits, k))'] },
+  'v2-search': { file: 'src/v2.rs', after: 'pub fn search(', lines: ['let mut here = query.measure(start, &self.points[start]);', 'for layer in (1..self.links[start].len()).rev() {', 'here = self.walk(&mut query, here, 1, layer)[0];', '}', 'let hits = self.walk(&mut query, here, ef.max(k), 0);', 'query.answer(closest(hits, k))'] },
+  'v2-walk': { file: 'src/v2.rs', after: 'fn walk(&self', lines: ['while let Some(here) = take_closest(&mut open) {', 'let full = best.len() == ef;', 'if full && here.dist > best[ef - 1].dist {', 'break;', '}', 'for &next in &self.links[here.id][layer] {', 'if seen.insert(next) {', 'let hit = query.measure(next, point);', 'open.push(hit);', 'best.push(hit);', 'best = closest(best, ef);'] },
+  'v2-add': { file: 'src/v2.rs', after: 'pub fn add(', lines: ['let top = self.random_layer();', 'for layer in (0..=top.min(highest)).rev() {', 'let near = self.walk(&mut query, here, self.width, layer);', 'for friend in self.choose(near, self.m) {', 'self.link(id, friend, layer);', 'self.link(friend, id, layer);', '}', '}'] },
+  'v2-choose': { file: 'src/v2.rs', after: 'fn choose(', lines: ['while picked.len() < max && !near.is_empty() {', 'let friend = near.remove(0).id;', 'picked.push(friend);', 'near.retain(|hit| !self.closer_to(friend, hit));', '}', 'picked'] },
+  'v3-code': { file: 'src/v3.rs', after: 'pub fn code(', lines: ['let mut code = Vec::new();', 'let size = self.dim / self.words.len();', 'for (piece, words) in point.chunks(size).zip(&self.words) {', 'code.push(nearest(words, piece) as u8);', '}', 'code'] },
+  'v3-add': { file: 'src/v3.rs', after: 'pub fn add(', lines: ['let id = self.count;', 'self.file.seek(SeekFrom::Start((id * self.dim * 4) as u64))?;', 'self.file.write_all(&bytes)?;', 'let cell = nearest(&self.centres, point);', 'let code = self.code(point);', 'self.cells[cell].push((id, code));'] },
+  'v3-search': { file: 'src/v3.rs', after: 'pub fn search(', lines: ['let table = self.table(query);', 'for cell in query.near(&self.centres, open) {', 'for (id, code) in &self.cells[cell] {', 'let dist = add_up(&table, code);', 'rough.push(Hit { id: *id, dist });', 'for hit in closest(rough, again.max(k)) {', 'let point = self.read(hit.id)?;', 'hits.push(query.measure(hit.id, &point));', '}'] },
+};
+export const PIECES = [
+  [['v0-search', 'Measure everything'], ['distance', 'How far is it?']],
+  [['v1-centres', 'Find the middle of twelve cells'], ['v1-near', 'Which cells are close?'], ['v1-search', 'Measure only what is in there']],
+  [['v2-add', 'Link a new text'], ['v2-choose', 'Choose its friends'], ['v2-search', 'From the top floor down'], ['v2-walk', 'Walk along the links']],
+  [['v3-code', 'Two bytes for a text'], ['v3-add', 'The whole vector goes to the disk'], ['v3-search', 'Codes first, then a second look']],
+];

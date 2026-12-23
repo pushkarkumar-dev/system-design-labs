@@ -1,96 +1,90 @@
+// Benchmarks for the versions of the queue. Run them from the root of the repo:
+//
+//	node tools/bench-run.mjs message-queue --machine <name>
+//
+// The numbers belong to one machine, so there are none here.
 package bench_test
 
-// bench_test.go — benchmarks for the message-queue package.
-//
-// Run with:
-//
-//	go test -bench=. -benchmem ./...
-//
-// Results are committed to bench-results.json.
-
 import (
+	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/pushkar1005/system-design-labs/labs/message-queue/pkg/queue"
 )
 
-// BenchmarkSendMessage measures raw enqueue throughput.
-func BenchmarkSendMessage(b *testing.B) {
-	q := queue.NewQueue("bench-send")
-	defer q.Stop()
+const hide = time.Hour
 
-	body := []byte("benchmark payload")
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		q.SendMessage(body)
+func versions() []struct {
+	name string
+	q    queue.Queue
+} {
+	c := queue.RealClock{}
+	return []struct {
+		name string
+		q    queue.Queue
+	}{
+		{"v0", queue.NewPopQueue()},
+		{"v1", queue.NewHidingQueue(hide, c)},
+		{"v2", queue.NewRetryQueue(hide, 3, queue.NewRetryQueue(hide, 0, nil, c), c)},
+		{"v3", queue.NewGroupQueue(hide, 3, queue.NewGroupQueue(hide, 0, nil, c), c)},
 	}
 }
 
-// BenchmarkReceiveMessage measures ReceiveMessage throughput when messages
-// are pre-loaded so the queue is never empty.
-func BenchmarkReceiveMessage(b *testing.B) {
-	q := queue.NewQueue("bench-receive")
-	defer q.Stop()
-
-	// Pre-load enough messages for the benchmark.
-	body := []byte("payload")
-	for i := 0; i < b.N+1000; i++ {
-		q.SendMessage(body)
+// One message goes the whole way: send, receive, delete.
+func BenchmarkOneMessage(b *testing.B) {
+	for _, v := range versions() {
+		b.Run(v.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				v.q.Send("payload")
+				for _, m := range v.q.Receive(1) {
+					v.q.Delete(m.Receipt)
+				}
+			}
+		})
 	}
+}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		msgs := q.ReceiveMessage(1, 30*time.Second)
-		for _, m := range msgs {
-			q.DeleteMessage(m.ReceiptHandle)
-			// Re-enqueue to keep queue non-empty for steady-state throughput.
-			q.SendMessage(body)
+// The same while other workers hold messages. Receive steps over all of them.
+func BenchmarkOneMessageBehindOthers(b *testing.B) {
+	for _, held := range []int{100, 10_000} {
+		b.Run(fmt.Sprintf("held-%d", held), func(b *testing.B) {
+			q := queue.NewHidingQueue(hide, queue.RealClock{})
+			for i := 0; i < held; i++ {
+				q.Send("held")
+			}
+			q.Receive(held)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				q.Send("payload")
+				for _, m := range q.Receive(1) {
+					q.Delete(m.Receipt)
+				}
+			}
+		})
+	}
+}
+
+// From sending a message to the worker that waits for it. An echo worker
+// deletes each message and tells the sender, who then sends the next one.
+func BenchmarkWakeUpAWaitingWorker(b *testing.B) {
+	q := queue.NewHidingQueue(hide, queue.RealClock{})
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	got := make(chan struct{})
+	go func() {
+		for ctx.Err() == nil {
+			for _, m := range queue.ReceiveWait(ctx, q, 1, queue.MaxWait) {
+				q.Delete(m.Receipt)
+				got <- struct{}{}
+			}
 		}
-	}
-}
-
-// BenchmarkDeleteMessage measures raw DeleteMessage throughput.
-func BenchmarkDeleteMessage(b *testing.B) {
-	q := queue.NewQueue("bench-delete")
-	defer q.Stop()
-
-	body := []byte("delete-payload")
-	// Pre-fill and receive to get receipt handles.
-	rhs := make([]string, b.N)
-	for i := 0; i < b.N; i++ {
-		q.SendMessage(body)
-	}
-	msgs := q.ReceiveMessage(b.N, 30*time.Second)
-	for i, m := range msgs {
-		if i < len(rhs) {
-			rhs[i] = m.ReceiptHandle
-		}
-	}
-
-	b.ResetTimer()
-	for i := 0; i < b.N && i < len(rhs); i++ {
-		q.DeleteMessage(rhs[i])
-	}
-}
-
-// BenchmarkLongPollWakeLatency measures the latency from SendMessage to
-// LongPollReceive returning (the sync.Cond broadcast round-trip).
-func BenchmarkLongPollWakeLatency(b *testing.B) {
-	q := queue.NewQueue("bench-longpoll")
-	defer q.Stop()
-
-	body := []byte("wake-payload")
-
+	}()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		done := make(chan struct{})
-		go func() {
-			q.LongPollReceive(1, 30*time.Second, 5*time.Second)
-			close(done)
-		}()
-		time.Sleep(time.Microsecond) // let goroutine park on cond
-		q.SendMessage(body)
-		<-done
+		q.Send("wake up")
+		<-got
 	}
 }

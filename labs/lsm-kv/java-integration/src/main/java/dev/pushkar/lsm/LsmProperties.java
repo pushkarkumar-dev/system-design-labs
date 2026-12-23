@@ -4,26 +4,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 
 import java.time.Duration;
 
-/**
- * Typed configuration for the LSM integration.
- *
- * <p>Bound from {@code application.yml} under the {@code lsm} prefix.
- * Java 17 records + {@code @ConfigurationProperties} give you:
- * <ul>
- *   <li>Immutable config
- *   <li>IDE autocomplete (via spring-boot-configuration-processor)
- *   <li>Bean validation support (add @NotNull / @Min as needed)
- * </ul>
- *
- * <p>Example YAML:
- * <pre>
- * lsm:
- *   base-url: http://localhost:8080
- *   cache:
- *     max-entries: 10000
- *     ttl: 10m
- * </pre>
- */
+/** The settings under {@code lsm} in application.yml, with a default for each. */
 @ConfigurationProperties(prefix = "lsm")
 public record LsmProperties(
         /** Base URL of the Rust LSM server. */
@@ -36,11 +17,9 @@ public record LsmProperties(
     }
 
     /**
-     * @param maxEntries Maximum number of key-value pairs to hold in the local cache.
-     *                   Larger values absorb more LSM read amplification at the cost
-     *                   of heap pressure. Tune based on your working set size.
-     * @param ttl        Cache entry TTL. Should be longer than your typical
-     *                   read-after-write window. Set shorter for volatile keys.
+     * @param maxEntries how many values stay in memory
+     * @param ttl        how long a value stays there. When another process writes
+     *                   the same keys, this is how long a read can be out of date.
      */
     public record CacheProperties(int maxEntries, Duration ttl) {}
 }

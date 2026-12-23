@@ -1,34 +1,25 @@
 package dev.pushkar.raft;
 
+import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
-
-import java.util.List;
 
 /**
- * Auto-configuration for the Raft cluster client.
- *
- * <p>Creates one {@link RaftClient} per configured node URL, then wires them
- * into a {@link RaftClusterService}.  Any bean already declared in the
- * application context takes precedence (via {@link ConditionalOnMissingBean}).
+ * An application with this module on its classpath can inject
+ * {@link RaftClusterService}. Spring Boot finds this class through the file
+ * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}.
  */
-@Configuration
+@AutoConfiguration
 @EnableConfigurationProperties(RaftProperties.class)
 public class RaftAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public List<RaftClient> raftClients(RaftProperties props) {
-        return props.nodeUrls().stream()
-                .map(RaftClient::new)
+    public RaftClusterService raftClusterService(RaftProperties props) {
+        var nodes = props.nodeUrls().stream()
+                .map(url -> new RaftClient(url, props.commandTimeout()))
                 .toList();
-    }
-
-    @Bean
-    @ConditionalOnMissingBean
-    public RaftClusterService raftClusterService(List<RaftClient> clients, RaftProperties props) {
-        return new RaftClusterService(clients, props);
+        return new RaftClusterService(nodes, props);
     }
 }

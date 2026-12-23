@@ -2,13 +2,12 @@ package dev.pushkar.clocks;
 
 import org.junit.jupiter.api.Test;
 
-import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Vector clock test suite — 6 tests covering the core properties.
+ * What two vectors say about two events.
  */
 class VectorClockTest {
 
@@ -92,39 +91,14 @@ class VectorClockTest {
                 "B's own counter should have been incremented after receive");
     }
 
-    // ── Test 4: causal order sort ─────────────────────────────────────────────
+    // ── Test 4: an event is not concurrent with itself ───────────────────────
 
     @Test
-    void causalEventLog_sortsInCausalOrder() {
-        CausalEventLog log = new CausalEventLog();
-
-        // A generates E1
-        CausalEventLog.CausalEvent e1 = log.addEvent("A", "E1");
-
-        // A sends to B
-        log.onReceive("B", e1.vector());
-
-        // B generates E2 (causally after E1)
-        CausalEventLog.CausalEvent e2 = log.addEvent("B", "E2");
-
-        // B sends to C
-        log.onReceive("C", e2.vector());
-
-        // C generates E3 (causally after E2, hence after E1)
-        CausalEventLog.CausalEvent e3 = log.addEvent("C", "E3");
-
-        List<CausalEventLog.CausalEvent> ordered = log.getEventsInCausalOrder();
-
-        assertEquals(3, ordered.size(), "Should have 3 events");
-        assertEquals("E1", ordered.get(0).payload(), "E1 should be first");
-        assertEquals("E2", ordered.get(1).payload(), "E2 should be second");
-        assertEquals("E3", ordered.get(2).payload(), "E3 should be third");
-
-        // Verify causal relationships
-        assertTrue(VectorClock.happensBefore(ordered.get(0).vector(), ordered.get(1).vector()),
-                "E1 happened-before E2");
-        assertTrue(VectorClock.happensBefore(ordered.get(1).vector(), ordered.get(2).vector()),
-                "E2 happened-before E3");
+    void theSameVector_isNotConcurrentWithItself() {
+        Map<String, Long> v = new VectorClock("A").send();
+        assertFalse(VectorClock.isConcurrent(v, v));
+        assertFalse(VectorClock.isConcurrent(v, Map.of("A", 1L, "B", 0L)), "a zero says nothing");
+        assertFalse(VectorClock.happensBefore(v, v));
     }
 
     // ── Test 5: same-node events are always ordered ───────────────────────────

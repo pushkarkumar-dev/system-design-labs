@@ -1,54 +1,69 @@
-//! Quick demo that shows v0 and v1 side by side.
+//! The four versions, one after the other: write, restart, look what is left.
 //! Run with: cargo run --example demo
 
-use std::path::Path;
-use wal::{v0, v1};
+use std::io;
+use std::time::Duration;
 
-fn main() {
-    println!("=== v0 — in-memory WAL ===");
-    {
-        let mut w = v0::Wal::new();
-        let o0 = w.append(b"order:created:user=42");
-        let o1 = w.append(b"order:paid:amount=99.00");
-        let o2 = w.append(b"shipment:dispatched:tracking=XYZ");
-        println!("appended offsets: {o0}, {o1}, {o2}");
+use wal::group::Group;
+use wal::{v0, v1, v2, v3, LogRecord};
 
-        println!("replay from 1:");
-        for r in w.replay(1) {
-            let data = r.decode_data();
-            let text = String::from_utf8_lossy(&data);
-            println!("  [{offset}] {text}", offset = r.offset);
-        }
-        println!("(nothing survives restart — that's v0's job)");
+fn show(records: &[LogRecord]) {
+    let texts: Vec<_> = records
+        .iter()
+        .map(|r| format!("{}: {}", r.offset, String::from_utf8_lossy(&r.decode_data())))
+        .collect();
+    println!("  after a restart: {}", if texts.is_empty() { "nothing".into() } else { texts.join(", ") });
+}
+
+fn main() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("wal-demo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+
+    println!("v0  memory only");
+    let mut log = v0::Wal::new();
+    for data in ["paid 40", "paid 7", "paid 12"] {
+        log.append(data.as_bytes());
     }
+    drop(log);
+    show(&v0::Wal::new().replay(0));
 
-    println!("\n=== v1 — file-backed WAL with recovery ===");
+    println!("v1  a file, and one fsync for every record");
+    let path = dir.join("v1.log");
     {
-        let path = Path::new("/tmp/demo-wal.log");
-
-        // First run: write three records
-        {
-            let (mut w, recovered) = v1::Wal::open(path).expect("open");
-            println!("recovered {n} records on open", n = recovered.len());
-
-            w.append(b"tx:begin:id=1").expect("append");
-            w.append(b"tx:write:key=balance:val=1000").expect("append");
-            w.append(b"tx:commit:id=1").expect("append");
-            println!("wrote 3 records, fsynced after each");
+        let (mut log, _) = v1::Wal::open(&path)?;
+        for data in ["paid 40", "paid 7", "paid 12"] {
+            log.append(data.as_bytes())?;
         }
-
-        // Second run: recovery
-        {
-            let (_, recovered) = v1::Wal::open(path).expect("reopen");
-            println!("after restart, recovered {} records:", recovered.len());
-            for r in &recovered {
-                let data = r.decode_data();
-                let text = String::from_utf8_lossy(&data);
-                println!("  [{offset}] {text}", offset = r.offset);
-            }
-        }
-
-        // Cleanup
-        let _ = std::fs::remove_file(path);
     }
+    // A power cut in the middle of the last record.
+    let size = std::fs::metadata(&path)?.len();
+    std::fs::OpenOptions::new().write(true).open(&path)?.set_len(size - 5)?;
+    println!("  the last record is torn in half");
+    show(&v1::Wal::open(&path)?.1);
+
+    println!("v2  one fsync for a group");
+    let path = dir.join("v2.log");
+    let group = Group::start(v2::Wal::open(&path)?.0, Duration::from_millis(20));
+    std::thread::scope(|threads| {
+        for i in 1..=5 {
+            let group = &group;
+            threads.spawn(move || group.write(format!("writer {i}").as_bytes()).unwrap());
+        }
+    });
+    show(&v1::read_from(&path, 0)?);
+
+    println!("v3  segments and a checkpoint");
+    let folder = dir.join("v3");
+    let (mut log, _) = v3::Wal::open(&folder, 39)?; // a segment is full after three records here
+    for i in 0..8 {
+        log.append(format!("r{i:03}").as_bytes())?;
+        log.commit()?;
+    }
+    println!("  8 records in {} files", log.segment_count());
+    let deleted = log.checkpoint(6)?;
+    println!("  checkpoint at 6: {deleted} files deleted");
+    drop(log);
+    show(&v3::Wal::open(&folder, 39)?.1);
+
+    std::fs::remove_dir_all(&dir)
 }

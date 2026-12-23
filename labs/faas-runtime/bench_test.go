@@ -2,56 +2,57 @@ package bench_test
 
 import (
 	"context"
-	"net/http"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/pushkar1005/system-design-labs/labs/faas-runtime/pkg/faas"
 )
 
-// BenchmarkWarmInvocation measures the throughput of warm invocations —
-// the common case where an instance is already in the pool.
-func BenchmarkWarmInvocation(b *testing.B) {
-	rt := faas.NewRuntimeWithPool(3)
-	rt.Register("noop", func(ctx context.Context, req faas.Request) faas.Response {
-		return faas.Response{StatusCode: http.StatusOK, Body: []byte("ok")}
-	}, 5*time.Second)
+var primes = faas.Primes(2_000_000)
 
-	// Warm up: one cold start to populate the pool.
-	rt.Invoke(context.Background(), "noop", faas.Request{})
-
-	b.ResetTimer()
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			rt.Invoke(context.Background(), "noop", faas.Request{})
-		}
-	})
+func TestMain(m *testing.M) {
+	faas.RoomMain(primes) // a room is this program, started once more
+	os.Exit(m.Run())
 }
 
-// BenchmarkColdStart measures the latency of a cold start (50ms simulated).
-func BenchmarkColdStart(b *testing.B) {
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		rt := faas.NewRuntimeWithPool(0) // maxWarm=0: every call is a cold start
-		rt.Register("fn", func(ctx context.Context, req faas.Request) faas.Response {
-			return faas.Response{StatusCode: http.StatusOK}
-		}, 5*time.Second)
-		rt.Invoke(context.Background(), "fn", faas.Request{})
-	}
-}
-
-// BenchmarkSnapshotRestore measures the latency of restoring from a snapshot (5ms).
-func BenchmarkSnapshotRestore(b *testing.B) {
-	store := faas.NewSnapshotStore()
-	// Pre-populate the snapshot.
-	store.Save("fn", []byte("initialized"))
-
-	pool := faas.NewInstancePool(0) // no warm: force snapshot path
-	pool.Register("fn")
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		inst, _ := pool.AcquireWithSnapshot("fn", store)
-		pool.Release("fn", inst)
+// What the caller waits for, with real processes.
+func BenchmarkACall(b *testing.B) {
+	for _, c := range []struct {
+		name    string
+		version int
+		keep    time.Duration
+	}{
+		{"v0-new-room-with-init", 0, 0},
+		{"v1-free-room", 1, time.Hour},
+		{"v2-new-room-from-a-photo", 2, 0}, // closed at once, so the next call needs a new one
+		{"v3-new-room-from-a-photo", 3, 0},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			runtime, err := faas.NewRuntime(c.version, primes, faas.Processes{}, c.keep)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer runtime.Close()
+			call := func() {
+				if _, err := runtime.Invoke(context.Background(), "1000003"); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if c.keep > 0 {
+				call() // this one opens the room
+			}
+			b.ResetTimer()
+			for range b.N {
+				call()
+				for c.keep == 0 && runtime.Free() > 0 {
+					time.Sleep(10 * time.Microsecond) // until the room is closed
+				}
+			}
+			b.StopTimer()
+			if s := runtime.Stats(); c.version >= 2 && s.Warm > 0 {
+				b.Fatalf("%d calls found a free room: this is not what we wanted to measure", s.Warm)
+			}
+		})
 	}
 }

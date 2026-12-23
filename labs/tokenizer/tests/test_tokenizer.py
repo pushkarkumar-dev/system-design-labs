@@ -1,277 +1,230 @@
-"""
-test_tokenizer.py — Tests for v0, v1, and v2 tokenizers.
+"""One part for each version: what it can do, and the problem it still has.
 
-Run with:
-    cd labs/tokenizer
-    python -m pytest tests/ -v
+    python -m pytest -q
 """
 
-import os
-import sys
-import tempfile
+import random
 
 import pytest
 
-# Allow importing from src/
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from src import BPETokenizer, CharTokenizer, FastBPETokenizer, GPT2BPETokenizer, v3_fast
+from src.v1_bpe import merge, most_frequent, pairs
+from src.v2_gpt2bpe import split
 
-from src.v0_char import CharTokenizer
-from src.v1_bpe import BPETokenizer
-from src.v2_gpt2bpe import GPT2BPETokenizer
+ALL = ["v1", "v2", "v3"]
+
+TEXTS = [
+    "",
+    "hello world",
+    " leading space",
+    "trailing space ",
+    "  two leading and two trailing  ",
+    "multiple   spaces    between",
+    "tabs\tand\nnewlines\r\n\n",
+    "   ",
+    "don't log the catalog, it's 2026!",
+    "café naïve résumé",
+    "日本語のテキスト と 中文 混合",
+    "emoji 🙂 and   symbols ©®™ — ok",
+]
 
 
-# -----------------------------------------------------------------------
-# Fixtures
-# -----------------------------------------------------------------------
-
-TRAIN_TEXT = (
-    "hello world this is a simple test for the bpe tokenizer. "
-    "the cat sat on the mat. the cat sat. sat sat sat. "
-    "aaabdaaabac aaabdaaabac aaabdaaabac aaabdaaabac "
-    "tokenization is compression. common subwords get single tokens. "
-    "hello hello hello world world world test test "
-) * 20  # repeat so we have enough pairs for BPE to find
+def pieces(tokenizer, text: str) -> list[str]:
+    return [tokenizer.token_to_str(i) for i in tokenizer.encode(text)]
 
 
-# -----------------------------------------------------------------------
-# v0 — Character-level tokenizer
-# -----------------------------------------------------------------------
+def learned(tokenizer) -> list[str]:
+    return [tokenizer.token_to_str(i) for i in range(256, tokenizer.vocab_size)]
 
-class TestCharTokenizer:
-    def test_encode_decode_roundtrip(self):
-        """Encoding and then decoding should return the original string."""
+
+# v0: one token for each character
+
+
+class TestCharacters:
+    def test_a_known_text_comes_back(self):
         tok = CharTokenizer()
         tok.train("hello world")
-        text = "hello"
-        tokens = tok.encode(text)
-        decoded = tok.decode(tokens)
-        assert decoded == text
+        assert tok.decode(tok.encode("hello")) == "hello"
 
-    def test_known_characters_map_to_correct_ids(self):
-        """Each character should have a consistent, stable ID."""
-        tok = CharTokenizer()
-        tok.train("abc")
-        vocab = tok.vocab
-        # All chars must be in vocab
-        for ch in "abc":
-            assert ch in vocab
-        # IDs must be distinct
-        ids = [vocab[ch] for ch in "abc"]
-        assert len(set(ids)) == 3
-
-    def test_unknown_character_maps_to_unk(self):
-        """Characters not in training vocab should map to UNK (ID 0)."""
-        tok = CharTokenizer()
-        tok.train("abc")
-        tokens = tok.encode("xyz")
-        # All three characters are unknown -> all should be UNK (0)
-        assert all(t == 0 for t in tokens), f"Expected all UNK, got {tokens}"
-
-    def test_vocab_size(self):
-        """Vocab size should be unique-chars + 1 (for UNK)."""
+    def test_every_character_has_its_own_number(self):
         tok = CharTokenizer()
         tok.train("aabbcc")
-        # unique chars: a, b, c -> 3 chars + UNK = 4
+        assert tok.vocab == {"<UNK>": 0, "a": 1, "b": 2, "c": 3}
         assert tok.vocab_size == 4
+        assert tok.encode("cab") == [3, 1, 2]
 
-    def test_token_count_equals_character_count(self):
-        """Character-level produces exactly one token per character."""
-        tok = CharTokenizer()
-        text = "hello world"
-        tok.train(text)
-        tokens = tok.encode(text)
-        assert len(tokens) == len(text)
+    def test_as_many_tokens_as_characters(self, v0, sample):
+        assert len(v0.encode(sample)) == len(sample)
 
-    def test_requires_training_before_encode(self):
-        """encode() without train() raises RuntimeError."""
-        tok = CharTokenizer()
+    def test_an_unknown_character_is_lost(self, v0):
+        """The problem that v1 solves."""
+        assert v0.encode("🙂") == [0]
+        assert v0.decode(v0.encode("hi 🙂")) == "hi <UNK>"
+
+    def test_training_comes_first(self):
         with pytest.raises(RuntimeError):
-            tok.encode("hello")
+            CharTokenizer().encode("hello")
 
 
-# -----------------------------------------------------------------------
-# v1 — BPE tokenizer
-# -----------------------------------------------------------------------
+# v1: bytes and merges
 
-class TestBPETokenizer:
-    def test_encode_decode_roundtrip(self):
-        """BPE encode+decode should be lossless for ASCII text."""
+
+class TestMerges:
+    def test_the_first_merge_by_hand(self):
+        ids = list(b"aaabdaaabac")
+        counts = {}
+        for left, right in pairs(ids):
+            name = chr(left) + chr(right)
+            counts[name] = counts.get(name, 0) + 1
+        assert counts == {"aa": 4, "ab": 2, "bd": 1, "da": 1, "ba": 1, "ac": 1}
+
         tok = BPETokenizer()
-        tok.train(TRAIN_TEXT, vocab_size=400)
-        text = "hello world"
-        tokens = tok.encode(text)
-        decoded = tok.decode(tokens)
-        assert decoded == text
+        tok.train("aaabdaaabac", vocab_size=257)
+        assert learned(tok) == ["aa"]
+        # "aa" is there 4 times, but the four overlap: only 2 of them can be merged.
+        assert pieces(tok, "aaabdaaabac") == ["aa", "a", "b", "d", "aa", "a", "b", "a", "c"]
 
-    def test_bpe_reduces_token_count_vs_char_level(self):
-        """BPE should produce fewer tokens than character-level on the same text."""
-        char_tok = CharTokenizer()
-        char_tok.train(TRAIN_TEXT)
-        char_tokens = char_tok.encode(TRAIN_TEXT)
+    def test_a_merge_goes_from_left_to_right(self):
+        assert merge([1, 1, 1], (1, 1), 9) == [9, 1]
+        assert merge([1, 1, 1, 1], (1, 1), 9) == [9, 9]
+        assert merge([2, 1], (1, 2), 9) == [2, 1]
 
-        bpe_tok = BPETokenizer()
-        bpe_tok.train(TRAIN_TEXT, vocab_size=400)
-        bpe_tokens = bpe_tok.encode(TRAIN_TEXT)
+    def test_a_tie_always_ends_the_same_way(self):
+        assert most_frequent({(1, 2): 2, (3, 1): 2, (2, 9): 2}) == (3, 1)
 
-        assert len(bpe_tokens) < len(char_tokens), (
-            f"BPE ({len(bpe_tokens)}) should be shorter than char-level ({len(char_tokens)})"
-        )
+    @pytest.mark.parametrize("make", [BPETokenizer, GPT2BPETokenizer, FastBPETokenizer])
+    def test_encode_repeats_the_order_of_the_training(self, make):
+        """In "abcbcbc", bc is there more often than ab. But ab was learned
+        first, so it goes first here too."""
+        tok = make()
+        tok.train("abxabyabzbcxbcy", vocab_size=300)
+        assert learned(tok) == ["ab", "bc"]
+        assert pieces(tok, "abcbcbc") == ["ab", "c", "bc", "bc"]
 
-    def test_vocab_size_is_correct(self):
-        """Trained vocab should have exactly the requested vocab_size entries."""
-        tok = BPETokenizer()
-        tok.train(TRAIN_TEXT, vocab_size=350)
-        # Vocab size may be <= 350 if no more mergeable pairs are found
-        assert tok.vocab_size <= 350
-        assert tok.vocab_size >= 256  # initial 256 bytes always present
-
-    def test_merge_rules_are_ordered(self):
-        """Merge rules must be returned in training order (earliest first)."""
-        tok = BPETokenizer()
-        tok.train(TRAIN_TEXT, vocab_size=300)
-        merges = tok.merges
-        # Each merge assigns an incrementing new_id starting at 256
-        for i, (pair, new_id) in enumerate(merges):
-            assert new_id == 256 + i, f"Merge {i}: expected new_id={256+i}, got {new_id}"
-
-    def test_requires_training_before_encode(self):
-        """encode() without train() raises RuntimeError."""
-        tok = BPETokenizer()
-        with pytest.raises(RuntimeError):
-            tok.encode("hello")
-
-    def test_token_to_bytes_round_trip(self):
-        """token_to_bytes() should recover the original bytes."""
-        tok = BPETokenizer()
-        tok.train(TRAIN_TEXT, vocab_size=350)
-        text = "hello"
-        tokens = tok.encode(text)
-        recovered_bytes = b"".join(tok.token_to_bytes(t) for t in tokens)
-        assert recovered_bytes.decode("utf-8") == text
-
-    def test_vocab_size_gt_256_required(self):
-        """Training with vocab_size <= 256 should raise ValueError."""
-        tok = BPETokenizer()
-        with pytest.raises(ValueError):
-            tok.train(TRAIN_TEXT, vocab_size=256)
-
-
-# -----------------------------------------------------------------------
-# v2 — GPT-2 BPE tokenizer
-# -----------------------------------------------------------------------
-
-class TestGPT2BPETokenizer:
-    def test_encode_decode_roundtrip(self):
-        """GPT-2 BPE encode+decode should be lossless."""
-        tok = GPT2BPETokenizer()
-        tok.train(TRAIN_TEXT, vocab_size=400)
-        text = "hello world"
-        tokens = tok.encode(text)
-        decoded = tok.decode(tokens)
-        assert decoded == text
-
-    def test_space_is_part_of_next_token(self):
-        """
-        GPT-2 pre-tokenization attaches the leading space to the next word.
-        "hello world" splits into pre-tokens ["hello", " world"].
-        The space is *inside* the " world" pre-token, not a separate token.
-        """
-        tok = GPT2BPETokenizer()
-        tok.train(TRAIN_TEXT, vocab_size=400)
-
-        # Encode with and without leading space
-        tokens_with_space = tok.encode(" world")
-        tokens_no_space = tok.encode("world")
-
-        # At the byte level, " world" starts with byte 32 (space)
-        # "world" starts with byte 119 ('w')
-        # The first token ID must differ
-        assert tokens_with_space[0] != tokens_no_space[0], (
-            "Tokens for ' world' and 'world' should differ at position 0 "
-            "because the space is pre-tokenized as part of 'world'"
-        )
-
-    def test_save_and_load_preserves_behavior(self):
-        """save() then load() should produce identical encode/decode results."""
-        tok1 = GPT2BPETokenizer()
-        tok1.train(TRAIN_TEXT, vocab_size=400)
-
-        text = "hello world tokenizer"
-        original_tokens = tok1.encode(text)
-
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
-            path = tmp.name
-
-        try:
-            tok1.save(path)
-
-            tok2 = GPT2BPETokenizer()
-            tok2.load(path)
-
-            loaded_tokens = tok2.encode(text)
-            assert loaded_tokens == original_tokens, (
-                f"Tokens differ after save/load:\n  original={original_tokens}\n  loaded={loaded_tokens}"
-            )
-
-            decoded = tok2.decode(loaded_tokens)
-            assert decoded == text
-        finally:
-            os.unlink(path)
-
-    def test_vocab_size_preserved_after_save_load(self):
-        """Vocab size should be identical before and after save/load."""
-        tok = GPT2BPETokenizer()
-        tok.train(TRAIN_TEXT, vocab_size=400)
-        original_vocab_size = tok.vocab_size
-
-        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
-            path = tmp.name
-
-        try:
-            tok.save(path)
-            tok2 = GPT2BPETokenizer()
-            tok2.load(path)
-            assert tok2.vocab_size == original_vocab_size
-        finally:
-            os.unlink(path)
-
-    def test_empty_string_encodes_to_empty(self):
-        """Encoding an empty string should return an empty list."""
-        tok = GPT2BPETokenizer()
-        tok.train(TRAIN_TEXT, vocab_size=400)
-        tokens = tok.encode("")
-        assert tokens == []
-
-    def test_decode_empty_list_returns_empty_string(self):
-        """Decoding an empty list should return an empty string."""
-        tok = GPT2BPETokenizer()
-        tok.train(TRAIN_TEXT, vocab_size=400)
-        result = tok.decode([])
-        assert result == ""
-
-    @pytest.mark.parametrize("text", [
-        "hello world",
-        " leading space",
-        "trailing space ",
-        "  two leading and two trailing  ",
-        "multiple   spaces    between",
-        "tabs\tand\nnewlines\r\n\n",
-        "   ",
-        "don't log the catalog, it's 2026!",
-        "café naïve résumé",
-        "日本語のテキスト と 中文 混合",
-        "emoji 🙂 and   symbols ©®™ — ok",
-    ])
-    def test_roundtrip_preserves_whitespace_and_unicode(self, text):
-        """decode(encode(text)) == text for every kind of whitespace and non-ASCII text."""
-        tok = GPT2BPETokenizer()
-        tok.train(TRAIN_TEXT, vocab_size=400)
+    @pytest.mark.parametrize("version", ALL)
+    @pytest.mark.parametrize("text", TEXTS)
+    def test_every_text_comes_back(self, version, text, request):
+        tok = request.getfixturevalue(version)
         assert tok.decode(tok.encode(text)) == text
 
-    def test_pretokens_cover_every_character(self):
-        """The pre-tokenizer must not drop characters: its pieces join back to the input."""
-        tok = GPT2BPETokenizer()
-        text = "  hello  world , 42 ünïcode\t\n"
-        pieces = tok._pattern.findall(text)
-        assert "".join(pieces) == text
-        assert tok._pattern.findall("hello world") == ["hello", " world"]
+    @pytest.mark.parametrize("version", ALL)
+    def test_no_text_no_tokens(self, version, request):
+        assert request.getfixturevalue(version).encode("") == []
+
+    @pytest.mark.parametrize("version", ALL)
+    def test_fewer_tokens_than_characters(self, version, sample, request):
+        assert len(request.getfixturevalue(version).encode(sample)) < len(sample) / 2
+
+    @pytest.mark.parametrize("version", ALL)
+    def test_the_vocabulary_has_the_size_that_was_asked_for(self, version, request):
+        tok = request.getfixturevalue(version)
+        assert tok.vocab_size == 400
+        assert [new_id for _, new_id in tok.merges] == list(range(256, 400))
+        assert len(set(tok.vocab.values())) == 400, "every token stands for something else"
+
+    @pytest.mark.parametrize("make", [BPETokenizer, GPT2BPETokenizer, FastBPETokenizer])
+    def test_training_stops_when_no_pair_is_there_twice(self, make):
+        tok = make()
+        tok.train("abcabc", vocab_size=1000)
+        assert tok.decode(tok.encode("abcabc")) == "abcabc"
+        assert tok.vocab_size < 262
+        tok.train("abc", vocab_size=1000)
+        assert tok.vocab_size == 256
+
+    @pytest.mark.parametrize("make", [BPETokenizer, GPT2BPETokenizer, FastBPETokenizer])
+    def test_mistakes_are_reported(self, make):
+        with pytest.raises(RuntimeError):
+            make().encode("hello")
+        with pytest.raises(ValueError):
+            make().train("hello hello", vocab_size=256)
+
+    def test_a_token_that_does_not_exist_is_an_error(self, v1):
+        """It used to disappear without a word."""
+        with pytest.raises(KeyError):
+            v1.decode([104, 999_999])
+
+    def test_a_character_can_be_spread_over_several_tokens(self, v1):
+        ids = v1.encode("🙂")
+        assert len(ids) == 4
+        assert b"".join(v1.token_to_bytes(i) for i in ids).decode() == "🙂"
+        assert "".join(v1.token_to_str(i) for i in ids) == "����", "one by one they are no text"
+        assert v1.decode(ids) == "🙂"
+
+    def test_words_are_glued_to_what_stands_next_to_them(self, v1):
+        """The problem that v2 solves."""
+        with_dog = [piece for piece in learned(v1) if "dog" in piece]
+        assert with_dog == ["dog", " the dog", " the dog ", ". The dog"]
+        assert sum(len(split(piece)) > 1 for piece in learned(v1)) == 56
+
+
+# v2: merges stay inside a word
+
+
+class TestWords:
+    def test_the_space_belongs_to_the_word_after_it(self, v2):
+        assert split("The dog. The dog!") == ["The", " dog", ".", " The", " dog", "!"]
+        assert v2.encode(" dog") != v2.encode("dog")
+
+    @pytest.mark.parametrize("text", TEXTS + ["  hello  world , 42 ünïcode\t\n"])
+    def test_no_character_gets_lost(self, text):
+        assert "".join(split(text)) == text
+
+    def test_english_endings(self):
+        assert split("don't") == ["don", "'t"]
+        assert split("DON'T") == ["DON", "'", "T"], "GPT-2 only knows them in small letters"
+        assert split("don’t") == ["don", "’", "t"], "and only with a straight apostrophe"
+
+    def test_a_word_is_the_same_tokens_everywhere(self, v1, v2):
+        texts = ["The dog. ", " the dog ran", "your dog?", "dog", "a dog, a cat"]
+        assert [p for p in learned(v2) if "dog" in p] == [" dog"]
+        assert all(len(split(piece)) == 1 for piece in learned(v2))
+
+        dogs = {p for text in texts for p in pieces(v1, " " + text) if "dog" in p}
+        assert len(dogs) > 1
+        dogs = {p for text in texts for p in pieces(v2, " " + text) if "dog" in p}
+        assert dogs == {" dog"}
+
+
+# v3: the same tokens, with less work
+
+
+class TestFast:
+    def test_the_same_rules_and_the_same_tokens_as_v2(self, v2, v3, sample):
+        assert v3.merges == v2.merges
+        for text in TEXTS + [sample]:
+            assert v3.encode(text) == v2.encode(text)
+
+    def test_the_same_as_v2_on_random_text(self):
+        """Few letters, so the pairs overlap a lot: "aaaa", "abab"."""
+        rnd = random.Random(7)
+        for _ in range(60):
+            text = "".join(rnd.choice("aab ") for _ in range(120))
+            slow, fast = GPT2BPETokenizer(), FastBPETokenizer()
+            slow.train(text, 290)
+            fast.train(text, 290)
+            assert fast.merges == slow.merges, text
+            other = "".join(rnd.choice("aab ") for _ in range(60))
+            assert fast.encode(other) == slow.encode(other), (text, other)
+
+    def test_training_reads_far_fewer_pairs(self, v2, v3):
+        assert v2.pairs_read == 112_662
+        assert v3.pairs_read == 3_304
+
+    def test_new_rules_empty_the_cache(self, v3, tmp_path):
+        tok = FastBPETokenizer()
+        tok.train("ab ab ab", 300)
+        assert pieces(tok, "abc") == ["ab", "c"]
+        tok.train("bc bc bc", 300)
+        assert pieces(tok, "abc") == ["a", "bc"]
+
+        path = str(tmp_path / "tokenizer.json")
+        v3.save(path)
+        tok.load(path)
+        assert tok.encode("abc") == v3.encode("abc")
+
+    def test_the_cache_does_not_grow_forever(self, monkeypatch):
+        monkeypatch.setattr(v3_fast, "CACHE_SIZE", 3)
+        tok = FastBPETokenizer()
+        tok.train("ab ab ab", 300)
+        assert tok.decode(tok.encode("a b c d e f g")) == "a b c d e f g"
+        assert len(tok.cache) == 3

@@ -9,6 +9,10 @@
 // any #fragment matches an id (or <a name>) in the target page. Prints broken links
 // grouped by page and exits 1 if there are any. Page links without a trailing slash are
 // reported as a warning only (GitHub Pages answers them with a 301).
+//
+// Links to the other sites on the same address (portfolio, DSA, System Design, concepts) are
+// checked too when those repositories lie next to this one. Elsewhere, as in CI, only their
+// first part has to be a known one.
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
@@ -91,6 +95,29 @@ function resolveFile(pathname) {
   return null;
 }
 
+// The other sites on this address: what their paths look like, and where their files lie on the author's computer.
+const NEAR = resolve(opt('--near', '..'));
+const OTHERS = [
+  { path: /^\/ComputerConceptVisualization(\/|$)/, cut: '/ComputerConceptVisualization', dirs: ['ComputerConceptVisualization'], ids: false },
+  { path: /^\/system-design(\/|$)/, cut: '/system-design', dirs: ['pushkar1005.github.io/_site/system-design', 'pushkar1005.github.io/system-design/dist'], ids: true },
+  { path: /^\/dsa\.html$/, cut: '', dirs: ['pushkar1005.github.io/_site', 'pushkar1005.github.io'], ids: false },
+  { path: /^\/(index\.html|blog\.html|blog\/.*)?$/, cut: '', dirs: ['pushkar1005.github.io/_site', 'pushkar1005.github.io'], ids: true },
+];
+let seen = 0, unseen = 0;
+/** What is wrong with a link to one of the other sites: a sentence, '' when it is fine, null when it is none of them. */
+function other(u) {
+  const site = OTHERS.find((o) => o.path.test(u.pathname));
+  if (!site) return null;
+  const dir = site.dirs.map((d) => join(NEAR, d)).find((d) => existsSync(d));
+  if (!dir) { unseen++; return ''; }
+  seen++;
+  const rel = decodeURIComponent(u.pathname.slice(site.cut.length)).replace(/^\//, ''), at = join(dir, rel);
+  const file = [at, join(at, 'index.html'), `${at}.html`].find((f) => existsSync(f) && !statSync(f).isDirectory());
+  if (!file) return `no such page on ${site.cut || 'the portfolio'}`;
+  const frag = decodeURIComponent(u.hash.slice(1));
+  return site.ids && frag && file.endsWith('.html') && !idsOf(file).has(frag) ? `no id="${frag}" on ${u.pathname}` : '';
+}
+
 const broken = new Map();
 const noSlash = [];
 let checked = 0;
@@ -116,10 +143,10 @@ for (const page of pages) {
     try { u = new URL(raw, pageUrl); } catch { addBroken(page, raw, 'unparseable URL'); continue; }
     if (u.origin !== new URL(SITE).origin) continue; // external
     if (!(u.pathname === BASE || u.pathname.startsWith(`${BASE}/`))) {
-      // A full URL to another site on the same host (e.g. the portfolio) is external.
-      // A root-relative "/x" that skips the base path is a bug: it 404s on GitHub Pages.
-      if (/^https?:/i.test(raw)) continue;
-      addBroken(page, raw, `missing the ${BASE} base path`);
+      // Another site on the same address, or a root-relative "/x" that skips the base path: that is a bug, it 404s on GitHub Pages.
+      const wrong = other(u);
+      if (wrong) addBroken(page, raw, wrong);
+      else if (wrong === null && !/^https?:/i.test(raw)) addBroken(page, raw, `missing the ${BASE} base path`);
       continue;
     }
     checked++;
@@ -155,3 +182,5 @@ if (nBroken) {
   process.exit(1);
 }
 console.log(`check-links: ${pages.length} pages, ${checked} internal links checked, 0 broken.`);
+if (seen) console.log(`${seen} links to the other sites on this address checked too.`);
+if (unseen) console.log(`${unseen} links to the other sites on this address not checked: those sites do not lie next to this folder.`);

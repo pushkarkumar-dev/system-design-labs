@@ -2,135 +2,119 @@ package dev.pushkar.tsdb;
 
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
-import io.micrometer.core.instrument.MeterRegistry;
-import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
-import org.junit.jupiter.api.BeforeEach;
+import io.micrometer.core.instrument.MockClock;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
-import org.mockito.Mockito;
-import org.springframework.web.client.RestClientException;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.Map;
 
-import static org.assertj.core.api.Assertions.*;
-import static org.mockito.ArgumentMatchers.*;
-import static org.mockito.Mockito.*;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 
-/**
- * Unit tests for TsdbMicrometerRegistry.
- *
- * Uses a spy-wrapped registry with overridden publish() to avoid starting the
- * background scheduler thread in tests.
- */
+/** What the registry makes out of gauges, counters and timers. The clock is moved by hand. */
 class TsdbMicrometerRegistryTest {
 
-    private TsdbClient mockClient;
-    private TsdbProperties props;
+    private static final Duration STEP = Duration.ofSeconds(10);
 
-    @BeforeEach
-    void setUp() {
-        mockClient = Mockito.mock(TsdbClient.class);
-        props = new TsdbProperties("http://localhost:8080", Duration.ofSeconds(10), 50);
-    }
+    /** A client that keeps the requests instead of sending them. */
+    static class Recorder extends TsdbClient {
+        final List<List<NewPoint>> requests = new ArrayList<>();
 
-    // ── Test 1: publish() calls insertWithTimestamp for each registered gauge ─
+        Recorder() { super("http://localhost"); }
 
-    @Test
-    void publish_calls_insert_for_each_gauge() {
-        TsdbMicrometerRegistry registry = new TsdbMicrometerRegistry(mockClient, props);
-        registry.stop(); // stop the background thread — we'll call publish() manually
-
-        AtomicInteger val1 = new AtomicInteger(42);
-        AtomicInteger val2 = new AtomicInteger(99);
-        Gauge.builder("test.gauge.one", val1, AtomicInteger::get).register(registry);
-        Gauge.builder("test.gauge.two", val2, AtomicInteger::get).register(registry);
-
-        registry.publish();
-
-        // Verify two insert calls happened (one per gauge)
-        verify(mockClient, atLeast(2)).insertWithTimestamp(
-                argThat(name -> name.contains("test_gauge")),
-                anyLong(),
-                anyDouble()
-        );
-    }
-
-    // ── Test 2: batch is chunked at batchSize ─────────────────────────────────
-
-    @Test
-    void publish_respects_batch_size() {
-        int smallBatch = 3;
-        TsdbProperties smallBatchProps =
-                new TsdbProperties("http://localhost:8080", Duration.ofSeconds(10), smallBatch);
-        TsdbMicrometerRegistry registry = new TsdbMicrometerRegistry(mockClient, smallBatchProps);
-        registry.stop();
-
-        // Register 7 gauges — requires ceil(7/3) = 3 batches
-        for (int i = 0; i < 7; i++) {
-            int val = i;
-            Gauge.builder("batch.gauge." + i, () -> (double) val).register(registry);
+        @Override
+        public Inserted insert(List<NewPoint> points) {
+            requests.add(points);
+            return new Inserted(points.size(), 0);
         }
 
+        Map<String, Double> last() {
+            var values = new LinkedHashMap<String, Double>();
+            requests.get(requests.size() - 1).forEach(point -> values.put(point.metric(), point.value()));
+            return values;
+        }
+    }
+
+    private final Recorder client = new Recorder();
+    private final MockClock clock = new MockClock();
+    private final TsdbMicrometerRegistry registry =
+            new TsdbMicrometerRegistry(client, new TsdbProperties(null, STEP), clock);
+
+    @AfterEach
+    void close() {
+        registry.close();
+    }
+
+    /** The old version wrote both into one metric with the same time. */
+    @Test
+    void gauges_with_different_tags_are_different_metrics() {
+        Gauge.builder("jvm.memory.used", () -> 40).tags("area", "heap", "id", "Eden").register(registry);
+        Gauge.builder("jvm.memory.used", () -> 7).tags("area", "nonheap", "id", "Metaspace").register(registry);
+
         registry.publish();
 
-        // All 7 should have been inserted regardless of batching
-        verify(mockClient, times(7)).insertWithTimestamp(
-                argThat(name -> name.startsWith("batch_gauge")),
-                anyLong(),
-                anyDouble()
-        );
+        assertThat(client.last()).containsOnly(
+                Map.entry("jvm.memory.used{area=heap,id=Eden}", 40.0),
+                Map.entry("jvm.memory.used{area=nonheap,id=Metaspace}", 7.0));
     }
 
-    // ── Test 3: failed insert is retried once ─────────────────────────────────
-
     @Test
-    void publish_retries_failed_insert_once() {
-        // First call throws, second succeeds
-        doThrow(new RuntimeException("connection refused"))
-                .doNothing()
-                .when(mockClient).insertWithTimestamp(anyString(), anyLong(), anyDouble());
+    void all_points_of_a_step_go_out_in_one_request_with_one_time() {
+        for (int i = 0; i < 7; i++) {
+            Gauge.builder("queue." + i, () -> 1).register(registry);
+        }
+        registry.publish();
 
-        TsdbMicrometerRegistry registry = new TsdbMicrometerRegistry(mockClient, props);
-        registry.stop();
-
-        AtomicInteger val = new AtomicInteger(1);
-        Gauge.builder("retry.gauge", val, AtomicInteger::get).register(registry);
-
-        // Should not throw even though the first attempt fails
-        assertThatCode(() -> registry.publish()).doesNotThrowAnyException();
-
-        // insertWithTimestamp called twice: once failed + once retry
-        verify(mockClient, times(2)).insertWithTimestamp(eq("retry_gauge"), anyLong(), anyDouble());
+        assertThat(client.requests).hasSize(1);
+        assertThat(client.requests.get(0)).hasSize(7)
+                .allMatch(point -> point.timestamp() == clock.wallTime());
     }
 
-    // ── Test 4: registry respects pushInterval ────────────────────────────────
-
     @Test
-    void registry_uses_configured_push_interval() {
-        Duration customInterval = Duration.ofSeconds(42);
-        TsdbProperties customProps =
-                new TsdbProperties("http://localhost:8080", customInterval, 50);
-        TsdbMicrometerRegistry registry = new TsdbMicrometerRegistry(mockClient, customProps);
-        registry.stop();
+    void a_counter_gives_what_was_added_in_the_last_step() {
+        Counter orders = registry.counter("orders");
+        orders.increment(3);
+        clock.add(STEP);
+        registry.publish();
+        assertThat(client.last()).containsEntry("orders.count", 3.0);
 
-        // The config().step() should reflect the configured interval
-        assertThat(registry.config().step()).isEqualTo(customInterval);
+        clock.add(STEP);
+        registry.publish();
+        assertThat(client.last()).containsEntry("orders.count", 0.0);
     }
 
-    // ── Test 5: metric name sanitization (dots to underscores) ───────────────
+    @Test
+    void a_timer_has_a_count_a_total_and_a_max() {
+        registry.timer("request", "path", "/a").record(Duration.ofMillis(20));
+        registry.timer("request", "path", "/a").record(Duration.ofMillis(30));
+        clock.add(STEP);
+        registry.publish();
+
+        assertThat(client.last()).containsEntry("request.count{path=/a}", 2.0)
+                .containsEntry("request.total{path=/a}", 50.0)
+                .containsKey("request.max{path=/a}");
+    }
 
     @Test
-    void sanitize_converts_dots_and_hyphens_to_underscores() {
-        assertThat(TsdbMicrometerRegistry.sanitize("jvm.memory.used"))
-                .isEqualTo("jvm_memory_used");
-        assertThat(TsdbMicrometerRegistry.sanitize("http.server.requests"))
-                .isEqualTo("http_server_requests");
-        assertThat(TsdbMicrometerRegistry.sanitize("my-custom-metric"))
-                .isEqualTo("my_custom_metric");
-        assertThat(TsdbMicrometerRegistry.sanitize("already_clean"))
-                .isEqualTo("already_clean");
+    void a_value_that_is_not_a_number_is_left_out() {
+        Gauge.builder("unknown", () -> Double.NaN).register(registry);
+        Gauge.builder("known", () -> 1).register(registry);
+        registry.publish();
+        assertThat(client.last()).containsOnlyKeys("known");
+    }
+
+    @Test
+    void when_the_server_is_down_the_application_goes_on() {
+        var broken = new TsdbClient("http://localhost") {
+            @Override
+            public Inserted insert(List<NewPoint> points) { throw new IllegalStateException("no server"); }
+        };
+        var registry = new TsdbMicrometerRegistry(broken, new TsdbProperties(null, STEP), clock);
+        // Closing sends the last step.
+        assertThatCode(registry::close).doesNotThrowAnyException();
     }
 }

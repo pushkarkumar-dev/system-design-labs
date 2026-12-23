@@ -2,255 +2,345 @@ package ring
 
 import (
 	"fmt"
-	"math"
+	"slices"
 	"testing"
 )
 
-// generateKeys creates n deterministic test keys.
-func generateKeys(n int) []string {
+var five = []string{"cache.01", "cache.02", "cache.03", "cache.04", "cache.05"}
+
+func with(r Router, names ...string) Router {
+	for _, name := range names {
+		r.Add(Node{Name: name})
+	}
+	return r
+}
+
+func someKeys(n int) []string {
 	keys := make([]string, n)
-	for i := 0; i < n; i++ {
+	for i := range keys {
 		keys[i] = fmt.Sprintf("key:%d", i)
 	}
 	return keys
 }
 
-// ── TestDistribution ─────────────────────────────────────────────────────────
-// Add 5 nodes, hash 10,000 keys through the vNode ring (100 vNodes/node).
-// Each node should receive 15–25% of keys — within 5pp of the ideal 20%.
-
-func TestDistribution(t *testing.T) {
-	r := NewVNode(100)
-	nodes := []Node{
-		{Name: "node-1", Addr: "10.0.0.1:6379"},
-		{Name: "node-2", Addr: "10.0.0.2:6379"},
-		{Name: "node-3", Addr: "10.0.0.3:6379"},
-		{Name: "node-4", Addr: "10.0.0.4:6379"},
-		{Name: "node-5", Addr: "10.0.0.5:6379"},
+func ownerOfEach(r Router, keys []string) map[string]string {
+	owner := map[string]string{}
+	for _, key := range keys {
+		owner[key] = r.Owner(key)
 	}
-	for _, n := range nodes {
-		r.AddNode(n)
-	}
-
-	keys := generateKeys(10_000)
-	stats := r.Distribution(keys)
-
-	for _, n := range nodes {
-		count := stats.KeysPerNode[n.Name]
-		pct := float64(count) / 10_000.0
-		if pct < 0.15 || pct > 0.25 {
-			t.Errorf("node %s got %.1f%% of keys (want 15–25%%)", n.Name, pct*100)
-		}
-	}
-
-	t.Logf("distribution std dev (CV): %.3f", stats.StdDev)
-	t.Logf("min: %d  max: %d  out of 10,000 keys", stats.Min, stats.Max)
+	return owner
 }
 
-// ── TestAddNode ──────────────────────────────────────────────────────────────
-// Add a 6th node to a 5-node ring.  The remapping rate must be close to the
-// theoretical minimum of 1/6 ≈ 16.7%.  We allow ±5pp tolerance.
-
-func TestAddNode(t *testing.T) {
-	ring := NewManaged(100)
-	for i := 1; i <= 5; i++ {
-		ring.AddNode(Node{
-			Name: fmt.Sprintf("node-%d", i),
-			Addr: fmt.Sprintf("10.0.0.%d:6379", i),
-		})
+func moved(before, after map[string]string) int {
+	n := 0
+	for key := range before {
+		if before[key] != after[key] {
+			n++
+		}
 	}
+	return n
+}
 
-	keys := generateKeys(10_000)
-	stats := ring.AddNodeTracked(
-		Node{Name: "node-6", Addr: "10.0.0.6:6379"},
-		keys,
-	)
+func sum(load map[string]int) int {
+	total := 0
+	for _, n := range load {
+		total += n
+	}
+	return total
+}
 
-	t.Logf("remapped %d / %d keys (%.1f%%, theoretical %.1f%%)",
-		stats.RemappedKeys, stats.TotalKeys,
-		stats.RemapRate*100, stats.Theoretical*100)
-
-	// Allow ±5pp around the theoretical 1/6
-	lo := stats.Theoretical - 0.05
-	hi := stats.Theoretical + 0.05
-	if stats.RemapRate < lo || stats.RemapRate > hi {
-		t.Errorf("remap rate %.3f outside expected range [%.3f, %.3f]",
-			stats.RemapRate, lo, hi)
+// The versions with a ring, each without servers.
+func rings() map[string]func() Router {
+	return map[string]func() Router{
+		"v1": func() Router { return NewRing() },
+		"v2": func() Router { return NewVNodeRing(100) },
+		"v3": func() Router { return NewCopyRing(100, 2) },
 	}
 }
 
-// ── TestRemoveNode ───────────────────────────────────────────────────────────
-// Remove one node from a 5-node ring.  Keys that were on the removed node must
-// now live on a different node (migration happened).  Keys on other nodes must
-// NOT move — the non-owner stability guarantee.
+func all() map[string]func() Router {
+	versions := rings()
+	versions["v0"] = func() Router { return NewRemainder() }
+	return versions
+}
 
-func TestRemoveNode(t *testing.T) {
-	ring := NewManaged(100)
-	nodeNames := []string{"node-1", "node-2", "node-3", "node-4", "node-5"}
-	for i, name := range nodeNames {
-		ring.AddNode(Node{Name: name, Addr: fmt.Sprintf("10.0.0.%d:6379", i+1)})
-	}
-
-	keys := generateKeys(10_000)
-
-	// Record which keys belong to node-3 before removal
-	ownedByRemoved := make([]string, 0)
-	for _, k := range keys {
-		n := ring.GetNode(k)
-		if n != nil && n.Name == "node-3" {
-			ownedByRemoved = append(ownedByRemoved, k)
+// The numbers come from Python's hashlib. A client in any language has to get
+// the same ones, or it looks for its keys on the wrong servers.
+func TestHashIsTheSameEverywhere(t *testing.T) {
+	for text, want := range map[string]uint32{"user:42": 1457184536, "key:0": 3750144898, "": 3558706393} {
+		if got := Hash(text); got != want {
+			t.Errorf("Hash(%q) = %d, want %d", text, got, want)
 		}
 	}
+}
 
-	stats := ring.RemoveNodeTracked("node-3", keys)
-
-	t.Logf("node-3 owned %d keys before removal", len(ownedByRemoved))
-	t.Logf("total remapped: %d / %d (%.1f%%)",
-		stats.RemappedKeys, stats.TotalKeys, stats.RemapRate*100)
-
-	// All keys that were on node-3 must now be elsewhere
-	for _, k := range ownedByRemoved {
-		n := ring.GetNode(k)
-		if n != nil && n.Name == "node-3" {
-			t.Errorf("key %s still routes to removed node-3", k)
+func TestNoServers(t *testing.T) {
+	for name, empty := range all() {
+		if got := empty().Owner("a"); got != "" {
+			t.Errorf("%s: no servers, but the key belongs to %q", name, got)
 		}
 	}
+	if got := NewCopyRing(100, 2).Owners("a"); len(got) != 0 {
+		t.Errorf("v3: no servers, but the key belongs to %v", got)
+	}
+}
 
-	// Keys that weren't on node-3 must not have moved
-	notRemoved := 0
-	for _, k := range keys {
-		wasOnRemoved := false
-		for _, removed := range ownedByRemoved {
-			if k == removed {
-				wasOnRemoved = true
-				break
+func TestAddingAServerTwice(t *testing.T) {
+	keys := someKeys(2_000)
+	for name, empty := range all() {
+		once := ownerOfEach(with(empty(), five...), keys)
+		twice := ownerOfEach(with(empty(), slices.Concat(five, five)...), keys)
+		if n := moved(once, twice); n != 0 {
+			t.Errorf("%s: %d keys moved although no server is new", name, n)
+		}
+	}
+}
+
+// ── v0 ──────────────────────────────────────────────────────────────────────
+
+func TestV0MovesMostKeys(t *testing.T) {
+	keys := someKeys(10_000)
+	r := with(NewRemainder(), five...)
+	before := ownerOfEach(r, keys)
+	r.Add(Node{Name: "cache.06"})
+
+	// 5 of 6 keys move: 8,333 on average.
+	if n := moved(before, ownerOfEach(r, keys)); n < 8_100 || n > 8_600 {
+		t.Errorf("%d of 10,000 keys moved, want about 8,333", n)
+	}
+}
+
+func TestV0TheOrderMatters(t *testing.T) {
+	keys := someKeys(10_000)
+	mine := with(NewRemainder(), "a", "b", "c", "d", "e")
+	yours := with(NewRemainder(), "b", "c", "d", "e", "a")
+	if n := moved(ownerOfEach(mine, keys), ownerOfEach(yours, keys)); n != 10_000 {
+		t.Errorf("%d keys are somewhere else, want all of them", n)
+	}
+}
+
+// ── v1 and everything after it ──────────────────────────────────────────────
+
+func TestOnlyTheNewServerGetsKeys(t *testing.T) {
+	keys := someKeys(10_000)
+	for name, empty := range rings() {
+		r := with(empty(), five...)
+		before := ownerOfEach(r, keys)
+
+		r.Add(Node{Name: "cache.06"})
+		for key, owner := range ownerOfEach(r, keys) {
+			if owner != before[key] && owner != "cache.06" {
+				t.Fatalf("%s: %s moved from %s to %s, but only cache.06 is new", name, key, before[key], owner)
 			}
 		}
-		if !wasOnRemoved {
-			notRemoved++
+
+		r.Remove("cache.06")
+		if n := moved(before, ownerOfEach(r, keys)); n != 0 {
+			t.Errorf("%s: cache.06 came and went, and %d keys are not back", name, n)
 		}
 	}
-
-	// The remapped count should approximately equal the size of ownedByRemoved
-	tolerance := int(float64(len(ownedByRemoved)) * 0.02) // 2% tolerance
-	diff := stats.RemappedKeys - len(ownedByRemoved)
-	if diff < 0 {
-		diff = -diff
-	}
-	if diff > tolerance+5 {
-		t.Errorf("remapped %d keys but node-3 had %d keys (diff=%d, tolerance=%d)",
-			stats.RemappedKeys, len(ownedByRemoved), diff, tolerance)
-	}
-	_ = notRemoved
 }
 
-// ── TestVirtualNodes ─────────────────────────────────────────────────────────
-// Compare distribution uniformity between vNodes=1 and vNodes=100.
-// Expected: std dev (CV) should be dramatically lower with 100 vNodes.
-// The 1/sqrt(N) approximation predicts ~10× improvement (28% → ~4%).
+func TestTheOrderDoesNotMatterOnARing(t *testing.T) {
+	keys := someKeys(10_000)
+	// The hashes of the last two names are the same number, 2909141214.
+	names := append(slices.Clone(five), "node-25148", "node-26591")
+	backwards := slices.Clone(names)
+	slices.Reverse(backwards)
 
-func TestVirtualNodes(t *testing.T) {
-	tests := []struct {
-		vnodesN    int
-		maxStdDev  float64 // coefficient of variation upper bound
-		label      string
-	}{
-		{vnodesN: 1,   maxStdDev: 1.0,  label: "1 vNode"},   // very uneven is expected
-		{vnodesN: 100, maxStdDev: 0.12, label: "100 vNodes"}, // must be much tighter
+	for name, empty := range rings() {
+		mine, yours := with(empty(), names...), with(empty(), backwards...)
+		if n := moved(ownerOfEach(mine, keys), ownerOfEach(yours, keys)); n != 0 {
+			t.Errorf("%s: two clients with the same servers disagree about %d keys", name, n)
+		}
 	}
+}
 
-	keys := generateKeys(10_000)
-	nodeNames := []string{"node-1", "node-2", "node-3", "node-4", "node-5"}
+func TestTwoServersOnTheSamePlace(t *testing.T) {
+	if Hash("node-25148") != Hash("node-26591") {
+		t.Fatal("this test needs two names with the same hash")
+	}
+	keys := someKeys(10_000)
+	r := with(NewRing(), "node-25148", "node-26591", "cache.01")
+	r.Remove("node-25148")
 
-	for _, tc := range tests {
-		t.Run(tc.label, func(t *testing.T) {
-			r := NewVNode(tc.vnodesN)
-			for i, name := range nodeNames {
-				r.AddNode(Node{Name: name, Addr: fmt.Sprintf("10.0.0.%d:6379", i+1)})
+	want := ownerOfEach(with(NewRing(), "node-26591", "cache.01"), keys)
+	if n := moved(want, ownerOfEach(r, keys)); n != 0 {
+		t.Errorf("one of the two left and took the other one's place away: %d keys are wrong", n)
+	}
+}
+
+func TestWhoGetsTheKeysOfADeadServer(t *testing.T) {
+	keys := someKeys(10_000)
+	for name, heirs := range map[string]int{"v1": 1, "v2": 4, "v3": 4} {
+		r := with(rings()[name](), five...)
+		before := ownerOfEach(r, keys)
+		r.Remove("cache.05")
+		after := ownerOfEach(r, keys)
+
+		got := map[string]int{}
+		for _, key := range keys {
+			switch {
+			case before[key] == "cache.05":
+				got[after[key]]++
+			case before[key] != after[key]:
+				t.Fatalf("%s: %s moved, but its server is alive", name, key)
 			}
+		}
+		if len(got) != heirs {
+			t.Errorf("%s: %d servers took over, want %d: %v", name, len(got), heirs, got)
+		}
+	}
+}
 
-			stats := r.Distribution(keys)
-			t.Logf("%s: std dev (CV)=%.3f  min=%d  max=%d",
-				tc.label, stats.StdDev, stats.Min, stats.Max)
+// ── v2 ──────────────────────────────────────────────────────────────────────
 
-			if stats.StdDev > tc.maxStdDev {
-				t.Errorf("%s: std dev %.3f exceeds max %.3f",
-					tc.label, stats.StdDev, tc.maxStdDev)
+// Fifty clusters with other names, so that no lucky ring decides.
+func TestV2IsMuchFairerThanV1(t *testing.T) {
+	keys := someKeys(5_000)
+	var v1, v2 float64
+	for i := range 50 {
+		names := []string{}
+		for j := range 5 {
+			names = append(names, fmt.Sprintf("cluster-%d.cache-%d", i, j))
+		}
+		v1 += Spread(Load(with(NewRing(), names...), names, keys)) / 50
+		v2 += Spread(Load(with(NewVNodeRing(100), names...), names, keys)) / 50
+	}
+	t.Logf("average spread: %.2f with one mark, %.2f with 100", v1, v2)
+	if v1 < 0.6 || v2 > 0.12 {
+		t.Errorf("spread %.2f with one mark and %.2f with 100, want more than 0.6 and less than 0.12", v1, v2)
+	}
+}
+
+func TestV2TakesAFewKeysFromEveryServer(t *testing.T) {
+	keys := someKeys(10_000)
+	r := with(NewVNodeRing(100), five...)
+	before := Load(r, five, keys)
+	r.Add(Node{Name: "cache.06"})
+	after := Load(r, five, keys)
+
+	for _, name := range five {
+		if after[name] >= before[name] {
+			t.Errorf("%s gave nothing to the new server", name)
+		}
+	}
+	// 1 of 6 keys moves: 1,667 on average over many rings.
+	if n := after["cache.06"]; n < 1_300 || n > 2_000 {
+		t.Errorf("%d of 10,000 keys moved, want about 1,667", n)
+	}
+}
+
+func TestV2ABigServerGetsMore(t *testing.T) {
+	keys := someKeys(10_000)
+	r := with(NewVNodeRing(100), five...)
+	r.Add(Node{Name: "cache.01", Weight: 2}) // instead of its 100 marks, not on top of them
+
+	load := Load(r, five, keys)
+	others := float64(sum(load)-load["cache.01"]) / 4
+	if ratio := float64(load["cache.01"]) / others; ratio < 1.6 || ratio > 2.4 {
+		t.Errorf("twice as big, but %.1f times the keys: %v", ratio, load)
+	}
+}
+
+// ── v3 ──────────────────────────────────────────────────────────────────────
+
+func TestV3CopiesAreOnDifferentServers(t *testing.T) {
+	r := NewCopyRing(100, 3)
+	with(r, five...)
+	for _, key := range someKeys(10_000) {
+		owners := r.Owners(key)
+		if len(owners) != 3 || owners[0] != r.Owner(key) {
+			t.Fatalf("%s is on %v, want three servers and %s first", key, owners, r.Owner(key))
+		}
+		if owners[0] == owners[1] || owners[1] == owners[2] || owners[0] == owners[2] {
+			t.Fatalf("%s has two copies on one server: %v", key, owners)
+		}
+	}
+}
+
+func TestV3FewerServersThanCopies(t *testing.T) {
+	r := NewCopyRing(100, 3)
+	with(r, "cache.01", "cache.02")
+	if got := r.Owners("a"); len(got) != 2 {
+		t.Errorf("two servers, and the key is on %v", got)
+	}
+}
+
+func TestV3TheSecondServerIsTheNextOwner(t *testing.T) {
+	keys := someKeys(2_000)
+	for _, dead := range five {
+		before, after := NewCopyRing(100, 2), NewCopyRing(100, 2)
+		with(before, five...)
+		with(after, five...)
+		after.Remove(dead)
+		for _, key := range keys {
+			owners := before.Owners(key)
+			if owners[0] == dead && after.Owner(key) != owners[1] {
+				t.Fatalf("%s: %s dies, the copy is on %s, but %s is asked", key, dead, owners[1], after.Owner(key))
 			}
-		})
-	}
-
-	// The 1 vNode std dev must be significantly worse than 100 vNodes
-	r1 := NewVNode(1)
-	r100 := NewVNode(100)
-	for i, name := range nodeNames {
-		r1.AddNode(Node{Name: name, Addr: fmt.Sprintf("10.0.0.%d:6379", i+1)})
-		r100.AddNode(Node{Name: name, Addr: fmt.Sprintf("10.0.0.%d:6379", i+1)})
-	}
-
-	s1 := r1.Distribution(keys)
-	s100 := r100.Distribution(keys)
-
-	improvement := s1.StdDev / s100.StdDev
-	t.Logf("distribution improvement from 1→100 vNodes: %.1f×  (1vN std=%.3f, 100vN std=%.3f)",
-		improvement, s1.StdDev, s100.StdDev)
-
-	if improvement < 2.0 {
-		t.Errorf("expected at least 2× improvement from vNodes, got %.1f×", improvement)
+		}
 	}
 }
 
-// ── stdDev helper (for verification) ─────────────────────────────────────────
+// ── a cluster with data ─────────────────────────────────────────────────────
 
-func stdDevOf(values []float64) float64 {
-	if len(values) == 0 {
-		return 0
+func full(r Router, keys []string) *Cluster {
+	c := NewCluster(r)
+	for _, name := range five {
+		c.Join(Node{Name: name})
 	}
-	mean := 0.0
-	for _, v := range values {
-		mean += v
+	for _, key := range keys {
+		c.Put(key)
 	}
-	mean /= float64(len(values))
-	variance := 0.0
-	for _, v := range values {
-		d := v - mean
-		variance += d * d
-	}
-	return math.Sqrt(variance / float64(len(values)))
+	return c
 }
 
-// ── Quick sanity checks ───────────────────────────────────────────────────────
+func TestADeadServerTakesItsKeysAlong(t *testing.T) {
+	keys := someKeys(10_000)
+	for _, dead := range five {
+		v2 := full(NewVNodeRing(100), keys)
+		had := v2.Load(keys)[dead]
+		v2.Crash(dead)
+		if n := v2.Missing(keys); n != had {
+			t.Errorf("v2: %s had %d keys and dies, and %d keys are missing", dead, had, n)
+		}
 
-func TestGetNodeEmptyRing(t *testing.T) {
-	r := New()
-	if n := r.GetNode("any-key"); n != nil {
-		t.Errorf("expected nil for empty ring, got %v", n)
-	}
-}
-
-func TestAddDuplicateNode(t *testing.T) {
-	r := NewVNode(10)
-	r.AddNode(Node{Name: "node-1", Addr: "10.0.0.1:6379"})
-	r.AddNode(Node{Name: "node-1", Addr: "10.0.0.1:6379"}) // duplicate
-
-	if r.NodeCount() != 1 {
-		t.Errorf("expected 1 node, got %d", r.NodeCount())
+		v3 := full(NewCopyRing(100, 2), keys)
+		v3.Crash(dead)
+		if n := v3.Missing(keys); n != 0 {
+			t.Errorf("v3: %s dies, and %d keys are missing in spite of the copies", dead, n)
+		}
 	}
 }
 
-func TestBasicRingV0(t *testing.T) {
-	r := New()
-	r.AddNode(Node{Name: "a", Addr: "10.0.0.1:6379"})
-	r.AddNode(Node{Name: "b", Addr: "10.0.0.2:6379"})
-	r.AddNode(Node{Name: "c", Addr: "10.0.0.3:6379"})
-
-	// Same key must always route to the same node (determinism)
-	n1 := r.GetNode("my-cache-key")
-	n2 := r.GetNode("my-cache-key")
-	if n1 == nil || n2 == nil {
-		t.Fatal("unexpected nil node")
+func TestANewServerStartsEmpty(t *testing.T) {
+	keys := someKeys(10_000)
+	v2 := full(NewVNodeRing(100), keys)
+	v2.Join(Node{Name: "cache.06"})
+	if n, its := v2.Missing(keys), v2.Load(keys)["cache.06"]; n != its {
+		t.Errorf("v2: cache.06 answers for %d keys, and %d are missing", its, n)
 	}
-	if n1.Name != n2.Name {
-		t.Errorf("non-deterministic routing: %s vs %s", n1.Name, n2.Name)
+
+	// The server that had the key is now the second one, and it still has it.
+	v3 := full(NewCopyRing(100, 2), keys)
+	v3.Join(Node{Name: "cache.06"})
+	if n := v3.Missing(keys); n != 0 {
+		t.Errorf("v3: %d keys are missing", n)
+	}
+}
+
+func TestServersWithoutKeysCount(t *testing.T) {
+	r := with(NewVNodeRing(100), five...)
+	load := Load(r, five, []string{"a"})
+	if len(load) != 5 {
+		t.Fatalf("five servers, but the load has %d: %v", len(load), load)
+	}
+	// One server has 1 key, four have 0. The average is 0.2, the deviation 0.4.
+	if got := Spread(load); got < 1.99 || got > 2.01 {
+		t.Errorf("Spread = %.2f, want 2", got)
+	}
+	if got := Spread(Load(r, five, nil)); got != 0 {
+		t.Errorf("without keys the spread is %v, want 0", got)
 	}
 }

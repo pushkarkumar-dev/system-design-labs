@@ -1,58 +1,37 @@
 package dev.pushkar.ratelimit;
 
+import org.springframework.boot.autoconfigure.AutoConfiguration;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
-import org.springframework.context.annotation.Configuration;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 
 /**
- * Auto-configuration that wires up the rate limiter components.
+ * Puts the limiter in front of everything under {@code /api}.
  *
- * <p>Beans created:
- * <ul>
- *   <li>{@link RateLimiterClient} — HTTP client for the Go service
- *   <li>{@link RateLimitInterceptor} — Spring MVC interceptor
- *   <li>{@link WebMvcConfigurer} — registers the interceptor with Spring MVC
- * </ul>
- *
- * <p>The interceptor is only registered when {@code rate-limiter.enabled=true}
- * (the default). Setting {@code rate-limiter.enabled=false} in
- * {@code application.yml} or an environment variable removes it entirely,
- * which is useful for local dev without a running Go service.
+ * <p>Spring Boot finds this class through the file
+ * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}.
  */
-@Configuration
+@AutoConfiguration
 @EnableConfigurationProperties(RateLimiterProperties.class)
+@ConditionalOnProperty(name = "rate-limiter.enabled", havingValue = "true", matchIfMissing = true)
 public class RateLimiterAutoConfiguration {
 
     @Bean
+    @ConditionalOnMissingBean
     public RateLimiterClient rateLimiterClient(RateLimiterProperties props) {
-        return new RateLimiterClient(props.serviceUrl(), props.defaultTier());
+        return new RateLimiterClient(props.serviceUrl(), props.timeout());
     }
 
     @Bean
-    public RateLimitInterceptor rateLimitInterceptor(RateLimiterClient client,
-                                                      RateLimiterProperties props) {
-        return new RateLimitInterceptor(client, props);
-    }
-
-    /**
-     * Register the interceptor with Spring MVC.
-     *
-     * <p>We apply it to all paths ({@code /**}) and exclude {@code /actuator/**}
-     * so that health checks and metrics endpoints are never rate-limited.
-     * Add more exclusions here as needed (e.g., {@code /public/**}).
-     */
-    @Bean
-    @ConditionalOnProperty(name = "rate-limiter.enabled", havingValue = "true", matchIfMissing = true)
-    public WebMvcConfigurer rateLimiterMvcConfigurer(RateLimitInterceptor interceptor) {
+    public WebMvcConfigurer rateLimiterMvcConfigurer(RateLimiterClient client, RateLimiterProperties props) {
         return new WebMvcConfigurer() {
             @Override
             public void addInterceptors(InterceptorRegistry registry) {
-                registry.addInterceptor(interceptor)
-                        .addPathPatterns("/**")
-                        .excludePathPatterns("/actuator/**");
+                registry.addInterceptor(new RateLimitInterceptor(client, props.apiKeys()))
+                        .addPathPatterns("/api/**");
             }
         };
     }

@@ -2,22 +2,21 @@ package dev.pushkar.cron;
 
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
-import org.springframework.boot.context.properties.EnableConfigurationProperties;
 
 /**
- * Entry point for the Distributed Cron Spring Boot demo.
+ * Sends a report every 20 seconds. Start it twice, and still one report arrives.
  *
- * Prerequisites:
- *   1. Redis running on localhost:6379 (for ShedLock lease storage)
- *   2. mvn spring-boot:run from this directory
+ * Start the server first, in labs/distributed-cron:
+ *   go run ./cmd/server
  *
- * What to observe:
- *   - Start two instances in separate terminals on different ports (--server.port=8081, 8082)
- *   - Only one instance logs "running on exactly one pod" each minute
- *   - Kill that instance and wait up to lockAtMostFor — the other instance takes over
+ * Then run this two times, in labs/distributed-cron/java-integration:
+ *   mvn spring-boot:run -Dspring-boot.run.arguments=--cron.name=java-1
+ *   mvn spring-boot:run -Dspring-boot.run.arguments=--cron.name=java-2
+ *
+ * And look into the mailbox:
+ *   curl localhost:8080/mails
  */
 @SpringBootApplication
-@EnableConfigurationProperties(CronProperties.class)
 public class CronDemoApplication {
 
     public static void main(String[] args) {

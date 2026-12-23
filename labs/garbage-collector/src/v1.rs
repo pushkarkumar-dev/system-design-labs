@@ -1,403 +1,328 @@
-//! # v1 — Two-Generation Generational GC
+//! # v1 — Generations
 //!
-//! The **generational hypothesis**: most objects die young. In practice, an
-//! object allocated during a function call is likely freed before the function
-//! returns. Only a small fraction of objects survive long enough to be
-//! "promoted" to the tenured generation.
+//! Most new objects are garbage a moment later: the text of one answer, the
+//! list for one page. An object that has been there for a while usually stays.
+//! So v1 keeps two groups. A *small collection* looks at the young objects
+//! only, and it runs often. An object that survived two of them counts as old
+//! and is left alone. A *full collection* looks at everything, like v0, and it
+//! runs rarely.
 //!
-//! This lab implements a two-generation design:
+//! Looking at the young objects only has a trap: sometimes the one arrow to a
+//! young object comes from an old one, and nobody looks there. So every old
+//! object that points to a young one is written down (`remembered`), and a
+//! small collection starts at the roots *and* at these. An arrow from old to
+//! young can come up in two ways:
 //!
-//! - **Nursery** (generation 0): all new objects land here. Collected often
-//!   via `minor_gc()` — fast because most nursery objects are already dead.
-//! - **Tenured** (generation 1): objects that survived `PROMOTION_THRESHOLD`
-//!   minor GC cycles are promoted here. Collected rarely via `major_gc()`.
+//! 1. The program draws it. `link` watches out for that: the *write barrier*.
+//! 2. The arrow was there before, and the object it starts from gets old. No
+//!    `link` runs then, so `survived` has to write it down.
 //!
-//! ## Write barrier and the remembered set
+//! Here an object that gets old stays in its slot and only changes its label.
+//! The JVM copies it to another part of the memory instead, and then has to
+//! change every arrow that points to it.
 //!
-//! Minor GC only traces the nursery. But a tenured object can reference a
-//! nursery object — if we ignore tenured objects, we might miss roots. The
-//! **write barrier** intercepts every pointer store: when a tenured object
-//! writes a reference to a nursery object, it records itself in the
-//! `remembered_set`. The remembered set becomes additional roots for minor GC.
+//! The problem that is left: old garbage waits for a full collection, and in
+//! that one the program stands still as long as in v0. v2 cuts it into pieces.
 
-use crate::{GcHandle, GcStats, GcValue};
+use std::collections::BTreeSet;
+use std::mem::take;
 
-/// Promotion threshold: survive this many minor GCs to graduate to tenured.
-pub const PROMOTION_THRESHOLD: u32 = 2;
+use crate::{remove_one, Handle, Memory, Slots};
 
-/// One object in the generational heap.
-#[derive(Debug, Clone)]
-pub struct GenObject {
-    pub value: GcValue,
-    /// How many minor GC cycles has this object survived?
-    pub age: u32,
-    pub marked: bool,
+/// An object that survived this many small collections is old.
+pub const OLD_AGE: u8 = 2;
+
+pub struct Object {
+    pub name: String,
+    pub refs: Vec<Handle>,
+    marked: bool,
+    age: u8,
+    old: bool,
 }
 
-/// A single-generation flat heap (used for both nursery and tenured).
-pub struct GenHeap {
-    pub objects: Vec<Option<GenObject>>,
-    pub free_list: Vec<usize>,
-    pub roots: Vec<GcHandle>,
+#[derive(Default)]
+pub struct Heap {
+    slots: Slots<Object>,
+    roots: Vec<Handle>,
+    /// All young objects. A small collection sweeps these and nothing else.
+    young: Vec<Handle>,
+    /// The old objects that may point to a young one.
+    remembered: BTreeSet<Handle>,
+    looks: usize,
+    pauses: Vec<usize>,
 }
 
-impl GenHeap {
+impl Heap {
     pub fn new() -> Self {
-        GenHeap {
-            objects: Vec::new(),
-            free_list: Vec::new(),
-            roots: Vec::new(),
-        }
+        Self::default()
     }
 
-    pub fn alloc(&mut self, value: GcValue) -> GcHandle {
-        let obj = GenObject { value, age: 0, marked: false };
-        if let Some(idx) = self.free_list.pop() {
-            self.objects[idx] = Some(obj);
-            idx
+    /// A small collection: the old objects are not looked at.
+    pub fn collect_young(&mut self) {
+        let mut todo = self.roots.clone();
+        for &h in &self.remembered {
+            todo.extend(&self.slots[h].refs);
+            self.looks += 1;
+        }
+        self.mark(todo, true);
+
+        for h in take(&mut self.young) {
+            self.looks += 1;
+            if self.slots[h].marked {
+                self.survived(h);
+            } else {
+                self.slots.delete(h);
+            }
+        }
+        self.forget();
+        self.pauses.push(take(&mut self.looks));
+    }
+
+    /// A young object is still in use. After two times it is old.
+    fn survived(&mut self, h: Handle) {
+        let object = &mut self.slots[h];
+        object.marked = false;
+        object.age += 1;
+        if object.age < OLD_AGE {
+            self.young.push(h);
         } else {
-            let idx = self.objects.len();
-            self.objects.push(Some(obj));
-            idx
+            object.old = true;
+            // Its arrows may lead to young objects.
+            self.remembered.insert(h);
         }
     }
 
-    pub fn get(&self, h: GcHandle) -> Option<&GenObject> {
-        self.objects.get(h)?.as_ref()
+    /// Keep only the old objects that still point to a young one.
+    fn forget(&mut self) {
+        let slots = &self.slots;
+        self.remembered.retain(|&h| slots[h].refs.iter().any(|&to| !slots[to].old));
     }
 
-    pub fn get_mut(&mut self, h: GcHandle) -> Option<&mut GenObject> {
-        self.objects.get_mut(h)?.as_mut()
-    }
+    /// A full collection: everything is looked at, as in v0.
+    pub fn collect_all(&mut self) {
+        self.mark(self.roots.clone(), false);
 
-    pub fn live_count(&self) -> usize {
-        self.objects.iter().filter(|o| o.is_some()).count()
-    }
-
-    pub fn add_root(&mut self, h: GcHandle) {
-        if !self.roots.contains(&h) {
-            self.roots.push(h);
-        }
-    }
-
-    pub fn remove_root(&mut self, h: GcHandle) {
-        self.roots.retain(|&r| r != h);
-    }
-
-    /// Mark reachable objects starting from `start`.
-    pub fn mark_from(&mut self, start: GcHandle) {
-        let mut worklist = vec![start];
-        while let Some(h) = worklist.pop() {
-            if let Some(obj) = self.objects.get_mut(h).and_then(|o| o.as_mut()) {
-                if !obj.marked {
-                    obj.marked = true;
-                    let refs = obj.value.refs.clone();
-                    worklist.extend(refs);
-                }
+        for h in 0..self.slots.len() {
+            self.looks += 1;
+            let Some(object) = self.slots.get_mut(h) else {
+                continue;
+            };
+            if object.marked {
+                object.marked = false;
+                object.old = true;
+            } else {
+                self.slots.delete(h);
             }
         }
+        // All that is left counts as old now. Without young
+        // objects there is no arrow to one either.
+        self.young.clear();
+        self.remembered.clear();
+        self.pauses.push(take(&mut self.looks));
     }
 
-    /// Sweep: free unmarked objects, clear marks on survivors. Returns freed count.
-    pub fn sweep(&mut self) -> usize {
-        let mut freed = 0;
-        for i in 0..self.objects.len() {
-            match &self.objects[i] {
-                Some(o) if !o.marked => {
-                    self.objects[i] = None;
-                    self.free_list.push(i);
-                    freed += 1;
-                }
-                Some(_) => {
-                    self.objects[i].as_mut().unwrap().marked = false;
-                    self.objects[i].as_mut().unwrap().age += 1;
-                }
-                None => {}
+    /// Follow the arrows. With `young_only` it stops at every old object.
+    fn mark(&mut self, mut todo: Vec<Handle>, young_only: bool) {
+        while let Some(h) = todo.pop() {
+            let object = &mut self.slots[h];
+            if object.marked || (young_only && object.old) {
+                continue;
             }
+            object.marked = true;
+            todo.extend(&object.refs);
+            self.looks += 1;
         }
-        freed
     }
 
-    /// Remove and return all objects that have aged past the promotion threshold.
-    pub fn drain_promoted(&mut self) -> Vec<GenObject> {
-        let mut promoted = Vec::new();
-        for slot in self.objects.iter_mut() {
-            if let Some(obj) = slot {
-                if obj.age >= PROMOTION_THRESHOLD {
-                    promoted.push(obj.clone());
-                    *slot = None;
-                    // Note: we don't push to free_list here; alloc will do it naturally
-                    // on the next allocation via the sweep -> free_list path.
-                }
-            }
-        }
-        // Rebuild free list entries for the vacated slots.
-        for (i, slot) in self.objects.iter().enumerate() {
-            if slot.is_none() && !self.free_list.contains(&i) {
-                self.free_list.push(i);
-            }
-        }
-        promoted
+    pub fn is_old(&self, h: Handle) -> bool {
+        self.slots[h].old
+    }
+
+    /// The old objects that a small collection starts from.
+    pub fn remembered(&self) -> impl Iterator<Item = Handle> + '_ {
+        self.remembered.iter().copied()
     }
 }
 
-impl Default for GenHeap {
-    fn default() -> Self {
-        Self::new()
+impl Memory for Heap {
+    fn alloc(&mut self, name: &str) -> Handle {
+        let h = self.slots.put(Object {
+            name: name.into(),
+            refs: Vec::new(),
+            marked: false,
+            age: 0,
+            old: false,
+        });
+        self.young.push(h);
+        h
+    }
+
+    fn link(&mut self, from: Handle, to: Handle) {
+        self.slots[from].refs.push(to);
+        // The write barrier: a small collection
+        // does not look into old objects.
+        if self.is_old(from) && !self.is_old(to) {
+            self.remembered.insert(from);
+        }
+    }
+
+    fn unlink(&mut self, from: Handle, to: Handle) {
+        remove_one(&mut self.slots[from].refs, to);
+    }
+
+    fn add_root(&mut self, h: Handle) {
+        self.roots.push(h);
+    }
+
+    fn remove_root(&mut self, h: Handle) {
+        remove_one(&mut self.roots, h);
+    }
+
+    fn name(&self, h: Handle) -> Option<&str> {
+        self.slots.get(h).map(|object| object.name.as_str())
+    }
+
+    fn count(&self) -> usize {
+        self.slots.used()
+    }
+
+    fn pauses(&self) -> &[usize] {
+        &self.pauses
     }
 }
-
-/// The full two-generation GC heap.
-pub struct GenerationalHeap {
-    pub nursery: GenHeap,
-    pub tenured: GenHeap,
-    /// Tenured handles that point into the nursery.
-    /// Minor GC uses these as additional roots so nursery objects referenced
-    /// only from tenured space are not incorrectly freed.
-    pub remembered_set: Vec<GcHandle>,
-    pub minor_collections: usize,
-    pub major_collections: usize,
-    pub stats: GcStats,
-}
-
-impl GenerationalHeap {
-    pub fn new() -> Self {
-        GenerationalHeap {
-            nursery: GenHeap::new(),
-            tenured: GenHeap::new(),
-            remembered_set: Vec::new(),
-            minor_collections: 0,
-            major_collections: 0,
-            stats: GcStats::default(),
-        }
-    }
-
-    /// Allocate a new object in the nursery.
-    pub fn alloc(&mut self, value: GcValue) -> GcHandle {
-        self.nursery.alloc(value)
-    }
-
-    /// Allocate directly in the tenured generation (for testing long-lived objects).
-    pub fn alloc_tenured(&mut self, value: GcValue) -> GcHandle {
-        self.tenured.alloc(value)
-    }
-
-    /// Add a nursery root.
-    pub fn add_nursery_root(&mut self, h: GcHandle) {
-        self.nursery.add_root(h);
-    }
-
-    /// Add a tenured root.
-    pub fn add_tenured_root(&mut self, h: GcHandle) {
-        self.tenured.add_root(h);
-    }
-
-    /// **Write barrier**: called whenever a tenured object's refs are updated
-    /// to point to a nursery object.
-    ///
-    /// Records the tenured object in the remembered set so that minor GC
-    /// will treat it as an additional root for nursery tracing.
-    pub fn write_barrier_tenured_to_nursery(&mut self, tenured_handle: GcHandle, nursery_handle: GcHandle) {
-        // Update the reference in the tenured object.
-        if let Some(obj) = self.tenured.get_mut(tenured_handle) {
-            if !obj.value.refs.contains(&nursery_handle) {
-                obj.value.refs.push(nursery_handle);
-            }
-        }
-        // Record tenured_handle in the remembered set.
-        if !self.remembered_set.contains(&tenured_handle) {
-            self.remembered_set.push(tenured_handle);
-        }
-    }
-
-    /// **Minor GC**: collect only the nursery.
-    ///
-    /// Roots for minor GC = nursery roots + remembered set (tenured objects
-    /// that point into nursery).
-    ///
-    /// Objects that survive `PROMOTION_THRESHOLD` minor GCs are promoted
-    /// to the tenured generation.
-    pub fn minor_gc(&mut self) {
-        let before = self.nursery.live_count();
-
-        // Mark from nursery roots.
-        let nursery_roots: Vec<GcHandle> = self.nursery.roots.clone();
-        for root in nursery_roots {
-            self.nursery.mark_from(root);
-        }
-
-        // Mark from remembered-set roots (tenured objects pointing to nursery).
-        // We only need to mark the nursery objects these tenured objects reference.
-        let rs: Vec<GcHandle> = self.remembered_set.clone();
-        for tenured_h in rs {
-            if let Some(t_obj) = self.tenured.get(tenured_h) {
-                let nursery_refs: Vec<GcHandle> = t_obj.value.refs.clone();
-                for nr in nursery_refs {
-                    self.nursery.mark_from(nr);
-                }
-            }
-        }
-
-        // Sweep nursery.
-        let freed = self.nursery.sweep();
-
-        // Promote aged-out objects to tenured.
-        let promoted_objs = self.nursery.drain_promoted();
-        for obj in promoted_objs {
-            self.tenured.alloc(obj.value);
-        }
-
-        let after = self.nursery.live_count();
-        self.stats.objects_before += before;
-        self.stats.objects_after += after;
-        self.stats.freed += freed;
-        self.stats.collections += 1;
-        self.minor_collections += 1;
-
-        // Clean up remembered set entries that no longer exist.
-        self.remembered_set.retain(|&h| self.tenured.get(h).is_some());
-    }
-
-    /// **Major GC**: collect both nursery and tenured.
-    pub fn major_gc(&mut self) {
-        // First do a full nursery collection.
-        self.minor_gc();
-
-        let before = self.tenured.live_count();
-
-        // Mark tenured from its own roots.
-        let tenured_roots: Vec<GcHandle> = self.tenured.roots.clone();
-        for root in tenured_roots {
-            self.tenured.mark_from(root);
-        }
-
-        let freed = self.tenured.sweep();
-
-        let after = self.tenured.live_count();
-        self.stats.objects_before += before;
-        self.stats.objects_after += after;
-        self.stats.freed += freed;
-        self.stats.collections += 1;
-        self.major_collections += 1;
-
-        // Clear remembered set — any cross-gen refs re-established after this
-        // will be recorded by future write-barrier calls.
-        self.remembered_set.clear();
-    }
-
-    pub fn nursery_live(&self) -> usize {
-        self.nursery.live_count()
-    }
-
-    pub fn tenured_live(&self) -> usize {
-        self.tenured.live_count()
-    }
-}
-
-impl Default for GenerationalHeap {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// ── Tests ──────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::GcValue;
 
-    #[test]
-    fn nursery_only_collection_does_not_touch_tenured() {
-        let mut heap = GenerationalHeap::new();
-        // Tenured object — should never be freed by minor GC.
-        let t = heap.alloc_tenured(GcValue::new(b"tenured".to_vec()));
-        // Nursery object with no root — should be freed by minor GC.
-        let _n = heap.alloc(GcValue::new(b"nursery-dead".to_vec()));
-
-        assert_eq!(heap.nursery_live(), 1);
-        assert_eq!(heap.tenured_live(), 1);
-
-        heap.minor_gc();
-
-        // Tenured object untouched.
-        assert_eq!(heap.tenured_live(), 1);
-        assert!(heap.tenured.get(t).is_some());
-        // Nursery object freed.
-        assert_eq!(heap.nursery_live(), 0);
+    /// An object that is old and has a root.
+    fn old_object(heap: &mut Heap, name: &str) -> Handle {
+        let h = heap.alloc(name);
+        heap.add_root(h);
+        while !heap.is_old(h) {
+            heap.collect_young();
+        }
+        h
     }
 
     #[test]
-    fn write_barrier_adds_to_remembered_set() {
-        let mut heap = GenerationalHeap::new();
-        let tenured_h = heap.alloc_tenured(GcValue::new(b"old".to_vec()));
-        let nursery_h = heap.alloc(GcValue::new(b"young".to_vec()));
+    fn a_small_collection_deletes_young_garbage() {
+        let mut heap = Heap::new();
+        let cart = heap.alloc("cart");
+        let text = heap.alloc("text of one answer");
+        heap.add_root(cart);
 
-        heap.write_barrier_tenured_to_nursery(tenured_h, nursery_h);
+        heap.collect_young();
+        assert_eq!(heap.name(cart), Some("cart"));
+        assert_eq!(heap.name(text), None);
+    }
 
-        assert!(heap.remembered_set.contains(&tenured_h));
+    /// The program still holds the object, so getting old must not change
+    /// what its handle leads to, and a full collection must not take it.
+    #[test]
+    fn an_object_that_gets_old_keeps_its_handle() {
+        let mut heap = Heap::new();
+        let cart = heap.alloc("cart");
+        heap.add_root(cart);
+
+        heap.collect_young();
+        assert!(!heap.is_old(cart));
+        heap.collect_young();
+        assert!(heap.is_old(cart));
+
+        heap.collect_all();
+        assert_eq!(heap.name(cart), Some("cart"));
+    }
+
+    /// Way 1: the program draws the arrow.
+    #[test]
+    fn the_only_arrow_to_a_young_object_can_come_from_an_old_one() {
+        let mut heap = Heap::new();
+        let shop = old_object(&mut heap, "shop");
+        let cart = heap.alloc("cart");
+        heap.link(shop, cart);
+
+        heap.collect_young();
+        assert_eq!(heap.name(cart), Some("cart"));
+    }
+
+    /// Way 2: the arrow is there, and then the object it starts from gets old.
+    #[test]
+    fn an_object_that_gets_old_keeps_its_young_child() {
+        let mut heap = Heap::new();
+        let cart = heap.alloc("cart");
+        heap.add_root(cart);
+        heap.collect_young();
+        let book = heap.alloc("book");
+        heap.link(cart, book);
+
+        heap.collect_young();
+        assert!(heap.is_old(cart) && !heap.is_old(book));
+        assert_eq!(heap.remembered().collect::<Vec<_>>(), [cart]);
+
+        heap.collect_young();
+        assert_eq!(heap.name(book), Some("book"));
     }
 
     #[test]
-    fn remembered_set_protects_nursery_object_from_minor_gc() {
-        let mut heap = GenerationalHeap::new();
-        let tenured_h = heap.alloc_tenured(GcValue::new(b"old".to_vec()));
-        let nursery_h = heap.alloc(GcValue::new(b"young".to_vec()));
+    fn a_full_collection_does_not_forget_the_young_child_of_an_old_object() {
+        let mut heap = Heap::new();
+        let shop = old_object(&mut heap, "shop");
+        let cart = heap.alloc("cart");
+        heap.link(shop, cart);
 
-        // Tenured -> nursery ref via write barrier.
-        heap.write_barrier_tenured_to_nursery(tenured_h, nursery_h);
-        // nursery_h has no direct root — only reachable via tenured_h.
-
-        heap.minor_gc();
-
-        // nursery_h should be kept alive via the remembered set.
-        assert!(heap.nursery.get(nursery_h).is_some() || heap.tenured.live_count() > 0,
-            "nursery object referenced from tenured must survive minor GC");
+        heap.collect_all();
+        heap.collect_young();
+        assert_eq!(heap.name(cart), Some("cart"));
     }
 
     #[test]
-    fn promotion_after_two_minor_gcs() {
-        let mut heap = GenerationalHeap::new();
-        let h = heap.alloc(GcValue::new(b"survivor".to_vec()));
-        heap.add_nursery_root(h);
+    fn an_old_object_is_forgotten_when_its_child_is_old_too() {
+        let mut heap = Heap::new();
+        let shop = old_object(&mut heap, "shop");
+        let cart = heap.alloc("cart");
+        heap.link(shop, cart);
 
-        // First minor GC — object survives, age = 1.
-        heap.minor_gc();
-        // Object should still be in nursery after first GC (age < PROMOTION_THRESHOLD=2).
-        // Actually age reaches PROMOTION_THRESHOLD on second sweep, promoting it.
-        // After the first GC the object's age is incremented to 1.
-        // After the second GC the age hits PROMOTION_THRESHOLD (2), triggering promotion.
-        assert_eq!(heap.nursery_live(), 1, "object still in nursery after 1st GC");
-
-        // Second minor GC — object age reaches PROMOTION_THRESHOLD, promoted.
-        heap.minor_gc();
-        // After promotion the nursery slot is freed and the object moves to tenured.
-        assert_eq!(heap.tenured_live(), 1, "object should be promoted to tenured after 2 GCs");
+        heap.collect_young();
+        assert_eq!(heap.remembered().count(), 1);
+        heap.collect_young();
+        assert!(heap.is_old(cart));
+        assert_eq!(heap.remembered().count(), 0);
     }
 
+    /// What v1 is good for: the old objects cost nothing.
     #[test]
-    fn major_gc_clears_unreachable_tenured_objects() {
-        let mut heap = GenerationalHeap::new();
-        // Allocate directly in tenured with no root — should be freed by major GC.
-        let dead_t = heap.alloc_tenured(GcValue::new(b"dead-tenured".to_vec()));
-        let live_t = heap.alloc_tenured(GcValue::new(b"live-tenured".to_vec()));
-        heap.add_tenured_root(live_t);
-
-        heap.major_gc();
-
-        assert!(heap.tenured.get(live_t).is_some(), "rooted tenured object must survive");
-        assert!(heap.tenured.get(dead_t).is_none(), "unrooted tenured object must be freed");
+    fn a_small_collection_does_not_look_at_old_objects() {
+        let stop = |old: usize| {
+            let mut heap = Heap::new();
+            for _ in 0..old {
+                let h = heap.alloc("catalog");
+                heap.add_root(h);
+            }
+            heap.collect_all();
+            for _ in 0..10 {
+                heap.alloc("text of one answer");
+            }
+            heap.collect_young();
+            assert_eq!(heap.count(), old);
+            *heap.pauses().last().unwrap()
+        };
+        assert_eq!(stop(100), 10);
+        assert_eq!(stop(1000), 10);
     }
 
+    /// The problem that is left: old garbage waits for the long stop.
     #[test]
-    fn stats_track_minor_vs_major_gc_count() {
-        let mut heap = GenerationalHeap::new();
-        heap.minor_gc();
-        heap.minor_gc();
-        heap.major_gc(); // counts as 1 major + 1 extra minor internally.
+    fn old_garbage_waits_for_a_full_collection() {
+        let mut heap = Heap::new();
+        let shop = old_object(&mut heap, "shop");
+        heap.remove_root(shop);
 
-        // 2 explicit minor + 1 major_gc call (which internally does a minor too) = 3 minors, 1 major
-        assert!(heap.minor_collections >= 2, "at least 2 minor GCs");
-        assert_eq!(heap.major_collections, 1, "exactly 1 major GC");
+        for _ in 0..5 {
+            heap.collect_young();
+        }
+        assert_eq!(heap.name(shop), Some("shop"));
+        heap.collect_all();
+        assert_eq!(heap.name(shop), None);
     }
 }

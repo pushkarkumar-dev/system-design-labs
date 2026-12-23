@@ -1,283 +1,274 @@
-"""
-Tests for comfyui-executor.
+"""One part for each version: what it can do, and the problem it still has.
 
-Run with: pytest tests/test_executor.py -v
-(from labs/comfyui-executor/ with src/ on PYTHONPATH)
+    python -m pytest -q
 """
-from __future__ import annotations
 
-import sys
-import os
+import random
+
 import pytest
 
-# Ensure src/ is on the path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from src import CachingExecutor, Executor, OffloadingExecutor, v1_cached
+from src.gpu import OutOfMemory
+from src.nodes import Model
+from src.v0_dag import check, in_order, is_link, sources
+from src.v2_offload import SharedGpu
 
-# Import v1/v2 to register all node types
-import v1_cached  # noqa: F401
-import v2_offload  # noqa: F401
-import workflow as wf_module
+from .conftest import workflow
 
-from v0_dag import WorkflowGraph, execute_workflow
-from v1_cached import CacheStore, CachingExecutor
-from v2_offload import ModelRegistry, OffloadingExecutor
-from workflow import parse_comfyui_json
+ALL = [Executor, CachingExecutor, OffloadingExecutor]
 
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def make_linear_graph(n: int = 4) -> WorkflowGraph:
-    """n0 -> n1 -> n2 -> ... -> n(n-1) as a LoadText + ToUpperCase chain."""
-    g = WorkflowGraph()
-    g.add_node("n0", "LoadText", {"text": "hello"})
-    for i in range(1, n):
-        g.add_node(f"n{i}", "ToUpperCase", {})
-        g.add_edge(f"n{i-1}", "text", f"n{i}", "text")
-    return g
+# Every setting of the example workflow, with another value.
+CHANGES = [
+    {"ckpt_name": "anime.safetensors"},
+    {"text": "a dog"},
+    {"negative_text": "blurry"},
+    {"seed": 6},
+    {"steps": 3},
+    {"cfg": 4},
+    {"sampler_name": "heun"},
+    {"scheduler": "karras"},
+    {"denoise": 0.5},
+    {"width": 128},
+    {"height": 128},
+]
 
 
-def make_concat_graph() -> WorkflowGraph:
-    g = WorkflowGraph()
-    g.add_node("a", "LoadText", {"text": "foo"})
-    g.add_node("b", "LoadText", {"text": "bar"})
-    g.add_node("c", "ConcatText", {"separator": "-"})
-    g.add_node("d", "SaveResult", {})
-    g.add_edge("a", "text", "c", "text_a")
-    g.add_edge("b", "text", "c", "text_b")
-    g.add_edge("c", "text", "d", "text")
-    return g
+def picture(executor, flow) -> list:
+    return executor.run(flow)["9"][0].pixels
 
 
-# ---------------------------------------------------------------------------
-# Test 1: Topological sort — correct order
-# ---------------------------------------------------------------------------
-
-def test_topological_sort_linear_order():
-    """A linear chain n0->n1->n2->n3 must be sorted in that order."""
-    g = make_linear_graph(4)
-    order = g.topological_order()
-    assert order == ["n0", "n1", "n2", "n3"] or (
-        order.index("n0") < order.index("n1") < order.index("n2") < order.index("n3")
-    ), f"Linear chain not in order: {order}"
+def ran(executor) -> list[str]:
+    return [node_id for what, node_id in executor.log if what == "ran"]
 
 
-def test_topological_sort_diamond():
-    """Diamond graph: A -> B, A -> C, B -> D, C -> D. A must come first, D last."""
-    g = WorkflowGraph()
-    g.add_node("A", "LoadText", {"text": "x"})
-    g.add_node("B", "ToUpperCase", {})
-    g.add_node("C", "ToUpperCase", {})
-    g.add_node("D", "ConcatText", {"separator": ""})
-    g.add_edge("A", "text", "B", "text")
-    g.add_edge("A", "text", "C", "text")
-    g.add_edge("B", "text", "D", "text_a")
-    g.add_edge("C", "text", "D", "text_b")
-
-    order = g.topological_order()
-    assert order.index("A") < order.index("B")
-    assert order.index("A") < order.index("C")
-    assert order.index("B") < order.index("D")
-    assert order.index("C") < order.index("D")
+def moved(executor, way: str) -> list[str]:
+    return [f"{model.file[0]}:{model.part}" for what, model in executor.log if what == way]
 
 
-# ---------------------------------------------------------------------------
-# Test 2: Cycle detection raises ValueError
-# ---------------------------------------------------------------------------
-
-def test_cycle_detection_raises():
-    """A graph with a cycle must raise ValueError from topological_order."""
-    g = WorkflowGraph()
-    g.add_node("x", "LoadText", {"text": "a"})
-    g.add_node("y", "ToUpperCase", {})
-    g.add_node("z", "ToUpperCase", {})
-    g.add_edge("x", "text", "y", "text")
-    g.add_edge("y", "text", "z", "text")
-    # Add back-edge to create cycle
-    g.add_edge("z", "text", "x", "text")  # z -> x creates cycle
-
-    with pytest.raises(ValueError, match="cycle"):
-        g.topological_order()
+# v0: the order
 
 
-# ---------------------------------------------------------------------------
-# Test 3: Cache hit (second run uses cache, no node re-execution)
-# ---------------------------------------------------------------------------
+class TestOrder:
+    def test_a_node_comes_after_the_nodes_it_needs(self):
+        order = in_order(workflow())
+        assert order == ["4", "5", "6", "7", "3", "8", "9"]
 
-def test_cache_hit_on_second_run():
-    """Running the same graph twice: first run is all misses, second is all hits."""
-    g1 = make_concat_graph()
-    g2 = make_concat_graph()
+    def test_the_order_of_the_file_does_not_matter(self):
+        nodes = list(workflow().items())
+        for seed in range(50):
+            random.Random(seed).shuffle(nodes)
+            flow = dict(nodes)
+            order = in_order(flow)
+            assert sorted(order) == sorted(flow)
+            for place, node_id in enumerate(order):
+                assert sources(flow[node_id]) <= set(order[:place])
 
-    cache = CacheStore()
-    executor = CachingExecutor(cache=cache)
+    def test_a_circle_is_an_error(self):
+        flow = workflow()
+        flow["4"]["inputs"]["ckpt_name"] = ["8", 0]
+        with pytest.raises(ValueError, match="never get all their inputs"):
+            in_order(flow)
 
-    executor.run(g1)
-    misses_first = executor.stats["cache_misses"]
-    hits_first = executor.stats["cache_hits"]
+    def test_a_wire_from_nowhere_is_an_error(self):
+        with pytest.raises(ValueError, match=r"nodes \['8', '9'\] never get"):
+            in_order(workflow(vae=["99", 0]))
 
-    executor.reset_stats()
-    executor.run(g2)
-    misses_second = executor.stats["cache_misses"]
-    hits_second = executor.stats["cache_hits"]
-
-    assert misses_first > 0, "First run should have misses"
-    assert hits_first == 0, "First run should have no hits"
-    assert misses_second == 0, "Second run should have no misses"
-    assert hits_second == misses_first, "Second run hits should equal first run misses"
-
-
-# ---------------------------------------------------------------------------
-# Test 4: Cache invalidation (downstream nodes re-run)
-# ---------------------------------------------------------------------------
-
-def test_cache_invalidation_downstream():
-    """After invalidating a node, that node and all its descendants re-execute."""
-    g = make_linear_graph(4)  # n0 -> n1 -> n2 -> n3
-
-    cache = CacheStore()
-    executor = CachingExecutor(cache=cache)
-
-    # First run: populates cache
-    executor.run(g)
-    executor.reset_stats()
-
-    # Second run: all hits
-    g2 = make_linear_graph(4)
-    executor.run(g2)
-    assert executor.stats["cache_hits"] == 4
-
-    # Invalidate n1 — n1, n2, n3 should re-run
-    executor.invalidate_node(g2, "n1")
-    executor.reset_stats()
-    g3 = make_linear_graph(4)
-    executor.run(g3)
-
-    # n0 should still hit (not invalidated), n1-n3 should miss
-    assert executor.stats["cache_hits"] == 1, f"Expected 1 hit (n0), got {executor.stats['cache_hits']}"
-    assert executor.stats["cache_misses"] == 3, f"Expected 3 misses (n1,n2,n3), got {executor.stats['cache_misses']}"
+    def test_what_is_a_wire(self):
+        assert is_link(["4", 0])
+        for setting in ("4", 0, ["4"], [4, 0], ["4", "0"], ["4", True], ["a", 1, 2], None):
+            assert not is_link(setting)
 
 
-# ---------------------------------------------------------------------------
-# Test 5: Model LRU eviction (3rd model evicts 1st when max_gpu_slots=2)
-# ---------------------------------------------------------------------------
+class TestRun:
+    @pytest.mark.parametrize("version", ALL)
+    @pytest.mark.parametrize("change", CHANGES, ids=lambda c: next(iter(c)))
+    def test_every_setting_changes_the_picture(self, version, change):
+        executor = version(20_000)
+        before = picture(executor, workflow())
+        after = picture(executor, workflow(**change))
+        assert after != before
+        assert after == picture(Executor(20_000), workflow(**change))
 
-def test_model_lru_eviction():
-    """Loading 3 models into 2 GPU slots evicts the least recently used first."""
-    registry = ModelRegistry(max_gpu_slots=2)
+    def test_the_wire_brings_the_output_with_the_right_number(self, a_node):
+        a_node("Two", lambda: ("first", "second"))
+        a_node("Same", lambda value: (value,))
+        flow = {"a": {"class_type": "Two", "inputs": {}}, "b": {"class_type": "Same", "inputs": {"value": ["a", 1]}}}
+        assert Executor().run(flow)["b"] == ("second",)
 
-    registry.ensure_loaded("model_a", {"w": [1.0] * 10})
-    registry.ensure_loaded("model_b", {"w": [2.0] * 10})
-
-    assert "model_a" in registry.gpu_resident()
-    assert "model_b" in registry.gpu_resident()
-    assert registry.offload_count == 0
-
-    # Loading model_c should evict model_a (LRU, since model_b was loaded later)
-    registry.ensure_loaded("model_c", {"w": [3.0] * 10})
-
-    assert "model_c" in registry.gpu_resident()
-    assert "model_b" in registry.gpu_resident()
-    assert "model_a" not in registry.gpu_resident(), "model_a should have been evicted"
-    assert registry.offload_count == 1
-    assert registry.load_count == 3
-
-
-def test_model_lru_access_order():
-    """Accessing model_a after model_b makes model_b the LRU; loading model_c evicts model_b."""
-    registry = ModelRegistry(max_gpu_slots=2)
-
-    registry.ensure_loaded("model_a", {"w": [1.0]})
-    registry.ensure_loaded("model_b", {"w": [2.0]})
-    # Re-access model_a → model_b is now LRU
-    registry.ensure_loaded("model_a", {"w": [1.0]})
-    # Load model_c → should evict model_b (LRU)
-    registry.ensure_loaded("model_c", {"w": [3.0]})
-
-    assert "model_a" in registry.gpu_resident()
-    assert "model_c" in registry.gpu_resident()
-    assert "model_b" not in registry.gpu_resident(), "model_b should be LRU-evicted"
+    def test_everything_runs_again_every_time(self):
+        """The problem that v1 solves."""
+        executor = Executor()
+        for flow in (workflow(), workflow(), workflow(seed=6)):
+            executor.run(flow)
+            assert len(ran(executor)) == 7
+            assert moved(executor, "in") == ["p:clip", "p:model", "p:vae"]
 
 
-# ---------------------------------------------------------------------------
-# Test 6: ComfyUI workflow JSON parsing — round-trip
-# ---------------------------------------------------------------------------
+class TestCheck:
+    def test_a_good_workflow(self):
+        check(workflow())
 
-def test_workflow_json_parsing():
-    """parse_comfyui_json produces a graph that executes in valid topological order."""
-    workflow = {
-        "1": {
-            "class_type": "CheckpointLoaderSimple",
-            "inputs": {"ckpt_name": "v1-5.safetensors"},
-        },
-        "2": {
-            "class_type": "CLIPTextEncode",
-            "inputs": {
-                "text": "a cat",
-                "clip": ["1", 1],
-            },
-        },
-        "3": {
-            "class_type": "EmptyLatentImage",
-            "inputs": {"width": 512, "height": 512, "batch_size": 1},
-        },
-        "4": {
-            "class_type": "KSampler",
-            "inputs": {
-                "model": ["1", 0],
-                "positive": ["2", 0],
-                "latent_image": ["3", 0],
-                "seed": 0,
-                "steps": 5,
-                "cfg": 7.0,
-                "sampler_name": "euler",
-                "scheduler": "normal",
-                "denoise": 1.0,
-                "model_name": "v1-5",
-            },
-        },
-        "5": {
-            "class_type": "SaveImage",
-            "inputs": {
-                "images": ["4", 0],
-                "filename": "test_out",
-            },
-        },
-    }
+    def test_a_missing_input_is_an_error(self):
+        flow = workflow()
+        del flow["8"]["inputs"]["vae"]
+        with pytest.raises(ValueError, match=r"node 8 \(VAEDecode\): missing a required argument: 'vae'"):
+            check(flow)
+        with pytest.raises(TypeError, match="vae"):
+            Executor().run(flow)
 
-    graph = parse_comfyui_json(workflow)
-    order = graph.topological_order()
+    def test_an_input_that_does_not_exist_is_an_error(self):
+        flow = workflow()
+        flow["8"]["inputs"]["latent"] = ["3", 0]
+        with pytest.raises(ValueError, match="node 8 .* 'latent'"):
+            check(flow)
 
-    # Node "1" (checkpoint loader) must precede "4" (KSampler)
-    assert "1" in order
-    assert "4" in order
-    assert order.index("1") < order.index("4"), "Checkpoint must come before KSampler"
-
-    # Node "2" (CLIP encode) must precede "4"
-    assert order.index("2") < order.index("4"), "CLIPEncode must come before KSampler"
-
-    # All 5 nodes present
-    assert set(order) == {"1", "2", "3", "4", "5"}
+    def test_an_unknown_kind_of_node_is_an_error(self):
+        flow = workflow()
+        flow["8"]["class_type"] = "Upscale"
+        with pytest.raises(ValueError, match="node 8: there is no Upscale"):
+            check(flow)
 
 
-def test_workflow_params_separated_from_connections():
-    """String params must not be confused with connection references."""
-    workflow = {
-        "1": {
-            "class_type": "LoadText",
-            "inputs": {"text": "hello world"},
-        },
-        "2": {
-            "class_type": "ToUpperCase",
-            "inputs": {"text": ["1", 0]},
-        },
-    }
-    graph = parse_comfyui_json(workflow)
-    # Node 1 params should have text="hello world", not a connection
-    node1 = graph.get_node("1")
-    assert node1.params.get("text") == "hello world"
+# v1: the cache
 
-    # Node 2 should have no params (its text comes from edge)
-    node2 = graph.get_node("2")
-    assert "text" not in node2.params
+
+class TestCache:
+    @pytest.mark.parametrize("change, nodes", [
+        ({}, []),
+        ({"seed": 6}, ["3", "8", "9"]),
+        ({"steps": 3}, ["3", "8", "9"]),
+        ({"text": "a dog"}, ["6", "3", "8", "9"]),
+        ({"width": 128}, ["5", "3", "8", "9"]),
+        ({"filename_prefix": "sofa"}, ["9"]),
+        ({"ckpt_name": "anime.safetensors"}, ["4", "6", "7", "3", "8", "9"]),
+    ], ids=str)
+    def test_only_what_changed_and_what_comes_after_it_runs(self, change, nodes):
+        executor = CachingExecutor(20_000)
+        executor.run(workflow())
+        executor.run(workflow(**change))
+        assert ran(executor) == nodes
+
+    def test_the_names_of_the_nodes_do_not_matter(self):
+        """Two people build the same workflow, with other numbers on the nodes."""
+        flow = {}
+        for node_id, node in workflow().items():
+            inputs = {k: [v[0] + "0", v[1]] if is_link(v) else v for k, v in node["inputs"].items()}
+            flow[node_id + "0"] = {"class_type": node["class_type"], "inputs": inputs}
+        executor = CachingExecutor()
+        executor.run(workflow())
+        executor.run(flow)
+        assert ran(executor) == []
+
+    def test_two_wires_that_change_places_are_a_new_recipe(self):
+        executor = CachingExecutor()
+        before = picture(executor, workflow())
+        assert picture(executor, workflow(positive=["7", 0], negative=["6", 0])) != before
+        assert ran(executor) == ["3", "8", "9"]
+
+    def test_many_paths_do_not_mean_many_recipes(self, a_node):
+        """30 nodes that use the one before them twice: 2 ** 30 ways through the graph."""
+        a_node("Join", lambda a, b: (1,))
+        flow = {"0": {"class_type": "Join", "inputs": {"a": 1, "b": 1}}}
+        for i in range(1, 31):
+            flow[str(i)] = {"class_type": "Join", "inputs": {"a": [str(i - 1), 0], "b": [str(i - 1), 0]}}
+        executor = CachingExecutor()
+        executor.run(flow)
+        assert len(executor.cache) == 31
+
+    def test_a_node_that_failed_runs_again(self, a_node):
+        answers = [RuntimeError("no luck"), "done"]
+
+        def node():
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return (answer,)
+
+        a_node("Luck", node)
+        flow = {"1": {"class_type": "Luck", "inputs": {}}}
+        executor = CachingExecutor()
+        with pytest.raises(RuntimeError):
+            executor.run(flow)
+        assert executor.run(flow)["1"] == ("done",)
+
+    def test_the_cache_does_not_grow_forever(self, monkeypatch):
+        monkeypatch.setattr(v1_cached, "CACHE_SIZE", 20)
+        executor = CachingExecutor()
+        for seed in range(50):
+            executor.run(workflow(seed=seed))
+            assert len(executor.cache) <= 20 + 7
+
+    def test_a_second_checkpoint_does_not_fit(self):
+        """The problem that v2 solves."""
+        executor = CachingExecutor(12_000)
+        executor.run(workflow())
+        with pytest.raises(OutOfMemory, match="needs 5135 MB, 3428 MB are free"):
+            executor.run(workflow(ckpt_name="anime.safetensors"))
+
+
+# v2: the memory of the GPU
+
+
+def model(name: str, mb: int) -> Model:
+    return Model(name, "model", mb)
+
+
+class TestOffloading:
+    def test_the_model_that_was_not_used_for_the_longest_time_moves_out(self):
+        gpu = SharedGpu(10, [])
+        a, b, c = model("a", 4), model("b", 4), model("c", 4)
+        for m in (a, b, a, c):
+            gpu.use(m)
+        assert gpu.models == [a, c]
+        assert gpu.log == [("in", a), ("in", b), ("out", b), ("in", c)]
+
+    def test_as_many_move_out_as_needed(self):
+        gpu = SharedGpu(10, [])
+        small = [model(str(i), 3) for i in range(3)]
+        for m in small + [model("big", 7)]:
+            gpu.use(m)
+        assert [m.file for m in gpu.models] == ["2", "big"]
+
+    def test_a_model_that_is_bigger_than_the_gpu_is_an_error(self):
+        gpu = SharedGpu(10, [])
+        gpu.use(model("a", 4))
+        with pytest.raises(OutOfMemory):
+            gpu.use(model("huge", 11))
+        assert len(gpu.models) == 1
+
+    def test_a_second_checkpoint_finds_its_place(self):
+        executor = OffloadingExecutor(12_000)
+        executor.run(workflow())
+        flow = workflow(ckpt_name="anime.safetensors")
+        assert picture(executor, flow) == picture(Executor(), flow)
+        assert moved(executor, "out") == ["p:clip", "p:model"]
+
+    def test_a_result_from_the_cache_moves_no_model(self):
+        """Two workflows in turn. The cache has both, so their models have nothing to do."""
+        executor = OffloadingExecutor(8_000)
+        moves = []
+        for _ in range(3):
+            for file in ("photo.safetensors", "anime.safetensors"):
+                executor.run(workflow(ckpt_name=file))
+                moves.append(len(moved(executor, "in")))
+        assert moves == [3, 3, 0, 0, 0, 0]
+
+    def test_a_new_seed_does_not_need_the_text_encoder(self):
+        executor = OffloadingExecutor(8_000)
+        executor.run(workflow())
+        executor.run(workflow(ckpt_name="anime.safetensors"))
+        executor.run(workflow(seed=6))
+        assert moved(executor, "in") == ["p:model", "p:vae"]  # p:clip is outside too, and stays there
+
+    @pytest.mark.parametrize("vram_mb", [5_200, 7_000, 8_000, 12_000, 24_000])
+    def test_the_same_pictures_as_without_a_cache(self, vram_mb):
+        """200 runs with random changes. A cache may save work, but nobody may see it."""
+        dice = random.Random(vram_mb)
+        executor = OffloadingExecutor(vram_mb)
+        for _ in range(200):
+            flow = workflow(
+                ckpt_name=dice.choice(["photo", "anime", "sketch"]), text=dice.choice(["cat", "dog"]),
+                seed=dice.randrange(3), steps=dice.choice([1, 2]), width=dice.choice([8, 16]), height=8,
+            )
+            assert picture(executor, flow) == picture(Executor(), flow)
+            assert executor.gpu.used() <= vram_mb

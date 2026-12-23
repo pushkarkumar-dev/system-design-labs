@@ -1,20 +1,18 @@
-// Package cron implements a distributed cron scheduler in three stages.
+// Package cron is a cron for several machines, in four versions.
 //
-// v0: Cron expression parser + local scheduler
-//   - 5-field cron expressions: minute, hour, day-of-month, month, day-of-week
-//   - Supports *, n, */n, n-m, n,m field syntax
-//   - CronSchedule.Next(from) returns next fire time after from
-//   - Scheduler runs jobs in separate goroutines at their scheduled times
+// Cron does things at fixed times. On one machine it does nothing while that
+// machine is down. So we let three of them run, and all three want to send the
+// report at nine. The versions differ in how they agree:
 //
-// v1: Leader election for exactly-once execution
-//   - LeaderElector uses atomic CAS on a shared LeaderLease
-//   - Acquire(nodeID, ttl) — returns true if this node holds the lease
-//   - Renew(nodeID) — extends the lease TTL if still held by nodeID
-//   - DistributedScheduler wraps Scheduler; non-leaders skip job execution
+//	v0.go  Nobody agrees on anything. One report goes out three times.
+//	v1.go  Only the node with the lease works. While nobody has it, a report is lost.
+//	v2.go  What is done gets written down, and the next one catches up. Now a
+//	       report can go out twice, when a node freezes and wakes up again.
+//	v3.go  Every report has a key. The mailbox takes a key only once.
 //
-// v2: Job history + missed-job backfill
-//   - JobRun records scheduled time, start, finish, status, and error
-//   - JobStore keeps an in-memory run history per job
-//   - catchup(job, since) finds and re-runs missed scheduled times
-//   - MaxBackfill caps the number of missed runs executed on startup
+// when.go understands "0 9 * * 1". store.go is what the nodes share. node.go is
+// the loop around the versions. http.go is for nodes on different machines.
+//
+// All of it uses the normal clock of Go. The tests turn that clock by hand
+// (testing/synctest), so a day in a test takes no time.
 package cron

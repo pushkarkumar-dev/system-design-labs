@@ -7,16 +7,13 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
 /**
- * Spring Boot auto-configuration for the gossip cluster integration.
+ * Spring Boot auto-configuration for the gossip node.
  *
- * <p>Any Spring Boot application that includes this module and sets
- * {@code gossip.base-url} in {@code application.yml} gets ready-to-inject
- * {@link GossipClient} and {@link ClusterHealthService} beans with zero
- * extra setup.
- *
- * <p>{@code @ConditionalOnMissingBean} means the application can override
- * either bean by declaring its own — standard Spring Boot customization contract.
- * This is the same pattern Spring Cloud Consul uses for its {@code ConsulClient}.
+ * <p>An application with this module on the classpath can inject
+ * {@link GossipClient} and {@link ClusterHealthService}. Spring Boot finds this
+ * class through the file
+ * {@code META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports}.
+ * Without that file the application does not start.
  */
 @AutoConfiguration
 @EnableScheduling
@@ -31,8 +28,7 @@ public class GossipAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public ClusterHealthService clusterHealthService(GossipClient client,
-                                                     GossipProperties props) {
+    public ClusterHealthService clusterHealthService(GossipClient client, GossipProperties props) {
         return new ClusterHealthService(client, props);
     }
 }
