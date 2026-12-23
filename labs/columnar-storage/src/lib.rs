@@ -1,97 +1,91 @@
-//! # Columnar Storage (Parquet-lite)
+//! # Columnar storage
 //!
-//! Three staged implementations:
+//! One table, written into a file in four ways. A question about the table mostly
+//! needs few of its columns and few of its rows. So: how many bytes have to be
+//! read for the answer?
 //!
-//! - `column`   — v0: Column-oriented in-memory store. `ColumnStore` decomposes
-//!                rows into per-column `Vec<Value>` arrays. Predicate pushdown
-//!                evaluates on a single column rather than full rows.
+//! - `v0` — row after row. Good for one whole row. For one column, all is read.
+//! - `v1` — column after column. An answer needs only its own columns.
+//! - `v2` — the rows are cut into groups, and the file says the smallest and the
+//!   biggest value of each. Groups in which nothing can fit stay closed.
+//! - `v3` — a value that comes again and again is not written again and again.
 //!
-//! - `rowgroup` — v1: Row groups + dictionary encoding. Fixed-size groups of
-//!                65,536 rows with per-column min/max metadata for predicate
-//!                pushdown. Dictionary encoding compresses low-cardinality
-//!                string columns by 10–100×.
+//! All four give the same answers. Parquet files work like v3.
 //!
-//! - `encoding` — v2: RLE + bit-packing for further compression.
-//!
-//! - `file`     — v2: Binary file format (magic header + row groups + footer
-//!                offset table) for durable columnar storage.
-//!
-//! ## Why columnar?
-//!
-//! Analytics queries read a small number of columns from many rows. A row store
-//! reads all columns just to extract one. A column store reads only the target
-//! column — a contiguous array scan that saturates memory bandwidth and benefits
-//! from CPU vectorization.
-//!
-//! | | Row Store | Column Store |
-//! |---|---|---|
-//! | `SELECT SUM(price) FROM orders` | Read every column | Read only `price` |
-//! | Cache efficiency | Poor (row = 64 bytes, 1 useful byte per cache line) | Excellent (all bytes useful) |
-//! | OLTP point reads | Fast (full row in one seek) | Slow (N seeks for N columns) |
-//! | Compression | Poor (mixed types per row) | Excellent (homogeneous type per column) |
+//! The table in memory is in `table`, and how the values of one column become
+//! bytes in `blocks`. `file` has the file itself, and counts what is read.
 
-pub mod column;
-pub mod encoding;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+pub mod blocks;
+pub mod bytes;
 pub mod file;
-pub mod rowgroup;
+pub mod sample;
+pub mod table;
+pub mod v0;
+pub mod v1;
+pub mod v2;
+pub mod v3;
 
-/// A typed value stored in a column cell.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Value {
-    Int(i64),
-    Float(f64),
-    Str(String),
-    Bool(bool),
-    Null,
+pub use table::{equal, greater, less, Column, Filter, Query, Table, Value};
+
+/// The answer, and how much work it was.
+#[derive(Debug)]
+pub struct Answer {
+    pub table: Table,
+    /// So many groups of rows were opened. v0 and v1 have only one.
+    pub groups_read: usize,
+    pub bytes_read: u64,
 }
 
-impl Value {
-    /// Return the integer value if this is `Value::Int`.
-    pub fn as_int(&self) -> Option<i64> {
-        match self {
-            Value::Int(n) => Some(*n),
-            _ => None,
-        }
+/// Writes a table into a file with version 0, 1, 2 or 3. v2 and v3 cut it into
+/// groups of `group_rows` rows.
+///
+/// The file gets its name when it is complete, so nobody can read half of it.
+pub fn write(version: usize, table: &Table, group_rows: usize, path: &Path) -> io::Result<()> {
+    table.check()?;
+    if group_rows == 0 {
+        return Err(refused("a group needs at least one row".into()));
     }
-
-    /// Return `true` if this value is `Value::Null`.
-    pub fn is_null(&self) -> bool {
-        matches!(self, Value::Null)
-    }
+    let bytes = match version {
+        0 => v0::write(table),
+        1 => v1::write(table),
+        2 => v2::write(table, group_rows),
+        3 => v3::write(table, group_rows),
+        _ => return Err(refused("there are only the versions 0 to 3".into())),
+    };
+    let new = path.with_extension("new");
+    fs::write(&new, bytes)?;
+    fs::rename(new, path)
 }
 
-impl std::fmt::Display for Value {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Value::Int(n) => write!(f, "{n}"),
-            Value::Float(v) => write!(f, "{v}"),
-            Value::Str(s) => write!(f, "{s}"),
-            Value::Bool(b) => write!(f, "{b}"),
-            Value::Null => write!(f, "NULL"),
-        }
-    }
+/// Answers a query from a file that the same version has written.
+pub fn read(version: usize, path: &Path, query: &Query) -> io::Result<Answer> {
+    let mut file = file::Reader::open(path)?;
+    let (table, groups_read) = match version {
+        0 => (v0::read(&mut file, query)?, 1),
+        1 => (v1::read(&mut file, query)?, 1),
+        2 | 3 => v2::read(&mut file, query)?,
+        _ => return Err(refused("there are only the versions 0 to 3".into())),
+    };
+    Ok(Answer { table, groups_read, bytes_read: file.bytes_read() })
 }
 
-/// A full column: a `Vec` of `Value` cells, one per row.
-pub type ColumnData = Vec<Value>;
-
-/// A filter predicate applied during column scan.
-#[derive(Debug, Clone)]
-pub enum Predicate {
-    /// Column value equals the given value.
-    Eq(String, Value),
-    /// Column value is less than the given value (integers only).
-    Lt(String, Value),
-    /// Both sub-predicates must match.
-    And(Box<Predicate>, Box<Predicate>),
+/// The row with this number (the first one is 0), with all its columns, from a
+/// file of v0. Only v0 can do that without reading whole columns.
+pub fn read_row(path: &Path, number: usize) -> io::Result<Answer> {
+    let mut file = file::Reader::open(path)?;
+    let table = v0::row(&mut file, number)?;
+    Ok(Answer { table, groups_read: 1, bytes_read: file.bytes_read() })
 }
 
-impl Predicate {
-    /// Return the column name this predicate tests (outermost leaf).
-    pub fn column_name(&self) -> &str {
-        match self {
-            Predicate::Eq(col, _) | Predicate::Lt(col, _) => col,
-            Predicate::And(a, _) => a.column_name(),
-        }
-    }
+/// The caller asked for something that does not work.
+pub(crate) fn refused(what: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what)
+}
+
+pub(crate) fn damaged(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
 }

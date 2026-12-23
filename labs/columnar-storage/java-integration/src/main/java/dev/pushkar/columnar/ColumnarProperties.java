@@ -1,24 +1,22 @@
 package dev.pushkar.columnar;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.util.unit.DataSize;
+
+import java.nio.file.Path;
 
 /**
- * Configuration for the Columnar Storage integration.
+ * The settings under {@code columnar} in application.yml.
  *
- * <p>Bound from {@code columnar.*} in application.yml.
+ * @param file      where the Parquet file is
+ * @param groupSize how big a group of rows gets. Big groups are read faster, small
+ *                  ones can be skipped more often.
  */
-@ConfigurationProperties(prefix = "columnar")
-public class ColumnarProperties {
+@ConfigurationProperties("columnar")
+public record ColumnarProperties(Path file, DataSize groupSize) {
 
-    /** Base URL of the Rust columnar-demo HTTP server (if running). */
-    private String baseUrl = "http://localhost:8080";
-
-    /** Path to a local Parquet file for the parquet-mr comparison demo. */
-    private String parquetFilePath = "/tmp/columnar-demo.parquet";
-
-    public String getBaseUrl() { return baseUrl; }
-    public void setBaseUrl(String baseUrl) { this.baseUrl = baseUrl; }
-
-    public String getParquetFilePath() { return parquetFilePath; }
-    public void setParquetFilePath(String parquetFilePath) { this.parquetFilePath = parquetFilePath; }
+    public ColumnarProperties {
+        if (file == null) file = Path.of("orders.parquet");
+        if (groupSize == null) groupSize = DataSize.ofMegabytes(128); // the default of Parquet
+    }
 }
